@@ -1,5 +1,8 @@
 blank_issues_enabled: true
 contact_links:
+  - name: Discussions / Обсуждения
+    url: https://github.com/xhthc/Barricade/discussions
+    about: Questions, setup help, or protocol RFCs? Start in Discussions.
   - name: Contributing Guide / Руководство для участников
     url: https://github.com/xhthc/Barricade/blob/main/CONTRIBUTING.md
     about: Clean-room rules, 6-crate map, PR checks, and zero-PZ local test setup.

@@ -3,7 +3,35 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::catalog::{ItemDef, get_prop_ci};
+/// One item definition extracted from a script `item <short_name> { ... }` block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemDef {
+    pub full_type: String,
+    pub module: String,
+    pub short_name: String,
+    pub display_name: Option<String>,
+    pub item_type: Option<String>,
+    pub weight: Option<f32>,
+    pub properties: BTreeMap<String, String>,
+}
+
+impl ItemDef {
+    /// Extracts strongly-typed Build 42.23.0 stats from this item definition's properties.
+    #[must_use]
+    pub fn typed_stats(&self) -> ItemTypedStats {
+        ItemTypedStats::from_item_def(self)
+    }
+}
+
+pub(crate) fn get_prop_ci<'a>(props: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    if let Some(exact) = props.get(key) {
+        return Some(exact.as_str());
+    }
+    props
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str())
+}
 
 /// Default Build `42.23.0` `Item.UseDelta` (`1 / 32` -> 32 uses for drainables without explicit `UseDelta`).
 pub const DEFAULT_USE_DELTA: f32 = 0.03125;

@@ -64,8 +64,30 @@ fn collect_server_ref_sprite_ids(raw: &[u8], out: &mut HashSet<i32>) {
     if raw.len() < 36 {
         return;
     }
-    let blend_entries = usize::from(raw[19]);
-    let mut pos = 20 + blend_entries * 4 + 4 + 12;
+    let blend_mod = raw[18];
+    let blend_partial = raw[19];
+    let mut pos = 20usize;
+    if blend_partial != 0 && (blend_mod & 0x0F) != 0x0F {
+        pos += 4;
+    }
+    if pos + 4 > raw.len() {
+        return;
+    }
+    pos += 2; // attachmentsDoneFull + attachmentsState
+    let partial_cnt = i16::from_be_bytes(raw[pos..pos + 2].try_into().unwrap());
+    if partial_cnt < 0 {
+        return;
+    }
+    pos += 2 + (partial_cnt as usize) * 12;
+    if pos + 12 > raw.len() {
+        return;
+    }
+    pos += 8; // max_level + min_level
+    let blood_cnt = i32::from_be_bytes(raw[pos..pos + 4].try_into().unwrap());
+    if !(0..=1000).contains(&blood_cnt) {
+        return;
+    }
+    pos += 4 + (blood_cnt as usize) * 9;
     if pos > raw.len() {
         return;
     }
@@ -79,6 +101,9 @@ fn collect_server_ref_sprite_ids(raw: &[u8], out: &mut HashSet<i32>) {
             if (z_mask & (1u64 << bit)) == 0 {
                 continue;
             }
+            if pos >= raw.len() {
+                return;
+            }
             let ef = raw[pos];
             pos += 1;
             if (ef & 0x01) != 0 {
@@ -87,26 +112,47 @@ fn collect_server_ref_sprite_ids(raw: &[u8], out: &mut HashSet<i32>) {
                     0x00 => 0usize,
                     0x04 => 1,
                     0x08 => 2,
-                    0x0C => 3,
+                    0x10 => 3,
+                    0x20 => 4,
+                    0x40 => {
+                        let c = usize::from(raw[pos]);
+                        pos += 1;
+                        c
+                    }
                     _ => return,
                 };
                 for _ in 0..region_count {
                     let rid = raw[pos];
                     let cid = raw[pos + 1];
-                    pos += 2;
-                    pos += match (rid, cid) {
-                        (0, 0) => {
-                            let b1 = raw[pos + 1];
-                            if (b1 & 0x80) != 0 { 7 } else { 6 }
+                    let cflags = raw[pos + 3];
+                    pos += 4;
+                    if (cflags & 0x80) != 0 {
+                        pos += 1;
+                    }
+                    match (rid, cid) {
+                        (0, 0 | 1) => pos += 4,
+                        (0, 2) => pos += 3,
+                        (0, 3) => pos += 5,
+                        (1, 0) => pos += 9,
+                        (2, 0) => {
+                            pos += 8;
+                            let top = raw[pos];
+                            pos += 1;
+                            if top != 0 {
+                                pos += 7;
+                            }
                         }
-                        (0, 1) => 6,
-                        (0, 2) => 5,
-                        (0, 3) => 7,
-                        (1 | 2, 0) => 11,
-                        (2, 1) => 14,
-                        (3, 0) => 3,
+                        (2, 1) => {
+                            pos += 11;
+                            let top = raw[pos];
+                            pos += 1;
+                            if top != 0 {
+                                pos += 11;
+                            }
+                        }
+                        (3, 0) => pos += 1,
                         _ => return,
-                    };
+                    }
                 }
             }
             let sq_bh = raw[pos];
@@ -125,12 +171,21 @@ fn collect_server_ref_sprite_ids(raw: &[u8], out: &mut HashSet<i32>) {
             };
             for _ in 0..obj_count {
                 let _oflags = raw[pos];
-                let _ser = raw[pos + 1];
-                let cls = raw[pos + 2];
-                pos += 3;
+                let ser = raw[pos + 1];
+                pos += 2;
+                if ser == 0 {
+                    continue;
+                }
+                let cls = raw[pos];
+                pos += 1;
+                if cls == 6 || cls == 27 {
+                    return;
+                }
                 let sp = i32::from_be_bytes(raw[pos..pos + 4].try_into().unwrap());
                 pos += 4;
-                out.insert(sp);
+                if sp >= 0 {
+                    out.insert(sp);
+                }
                 let obh = raw[pos];
                 pos += 1;
                 if (obh & 0x01) != 0 {
@@ -144,9 +199,14 @@ fn collect_server_ref_sprite_ids(raw: &[u8], out: &mut HashSet<i32>) {
                     for _ in 0..cnt {
                         let asp = i32::from_be_bytes(raw[pos..pos + 4].try_into().unwrap());
                         pos += 4;
-                        out.insert(asp);
+                        if asp >= 0 {
+                            out.insert(asp);
+                        }
                         let af = raw[pos];
                         pos += 1;
+                        if (af & 0x02) != 0 {
+                            pos += 15;
+                        }
                         if (af & 0x10) != 0 {
                             pos += 4;
                         }
@@ -163,10 +223,25 @@ fn collect_server_ref_sprite_ids(raw: &[u8], out: &mut HashSet<i32>) {
                             usize::from(u16::from_be_bytes(raw[pos..pos + 2].try_into().unwrap()));
                         pos += 2 + n;
                     }
+                    if (nbh & 0x10) != 0 {
+                        pos += 4;
+                    }
+                    if (nbh & 0x20) != 0 {
+                        let n =
+                            usize::from(u16::from_be_bytes(raw[pos..pos + 2].try_into().unwrap()));
+                        pos += 2 + n;
+                    }
+                }
+                if (obh & 0x08) != 0 {
+                    pos += 3;
                 }
                 if (obh & 0x40) != 0 {
                     let ext = u16::from_be_bytes(raw[pos..pos + 2].try_into().unwrap());
                     pos += 2;
+                    if (ext & 0x0001) != 0 {
+                        let sc = usize::from(raw[pos]);
+                        pos += 1 + sc * 8;
+                    }
                     if (ext & 0x0002) != 0 {
                         let cc = usize::from(raw[pos]);
                         pos += 1;
@@ -190,11 +265,30 @@ fn collect_server_ref_sprite_ids(raw: &[u8], out: &mut HashSet<i32>) {
                             pos += 1 + 4;
                         }
                     }
+                    if (ext & 0x0004) != 0 {
+                        return;
+                    }
                     if (ext & 0x0010) != 0 {
+                        pos += 4;
+                    }
+                    if (ext & 0x0040) != 0 {
                         pos += 4;
                     }
                     if (ext & 0x0080) != 0 {
                         pos += 4;
+                    }
+                    if (ext & 0x0100) != 0 {
+                        if (ext & 0x0200) != 0 {
+                            let n = usize::from(u16::from_be_bytes(
+                                raw[pos..pos + 2].try_into().unwrap(),
+                            ));
+                            pos += 2 + n;
+                        } else {
+                            pos += 4;
+                        }
+                        if (ext & 0x0400) != 0 {
+                            pos += 4;
+                        }
                     }
                     if (ext & 0x1000) != 0 {
                         let cc = usize::from(raw[pos]);
@@ -205,12 +299,21 @@ fn collect_server_ref_sprite_ids(raw: &[u8], out: &mut HashSet<i32>) {
                             pos += 4 + clen;
                         }
                     }
+                    if (ext & 0x2000) != 0 {
+                        let n =
+                            usize::from(u16::from_be_bytes(raw[pos..pos + 2].try_into().unwrap()));
+                        pos += 2 + n;
+                    }
                 }
                 match cls {
-                    0x00 => {}
+                    0x00 | 0x07 | 0x14 | 0x28 => {}
                     0x08 => pos += 14,
+                    0x0D => pos += 1,
+                    0x0E => pos += 5,
+                    0x0F => pos += 13,
                     0x10 => pos += 11,
                     0x11 => pos += 25,
+                    0x17 => pos += 16,
                     0x1A => {
                         pos += 10;
                         for _ in 0..4 {
@@ -224,11 +327,9 @@ fn collect_server_ref_sprite_ids(raw: &[u8], out: &mut HashSet<i32>) {
                     }
                     0x1C => pos += 2,
                     0x1D => {
-                        // lightRoom(1) + roomId(8) + activated(1) + canBeModified(1)
                         let cm = raw[pos + 10];
                         pos += 11;
                         if cm != 0 {
-                            // useBattery(1) + hasBattery(1) + hasBulb(1)
                             let hb = raw[pos + 2];
                             pos += 3;
                             if hb != 0 {
@@ -241,11 +342,17 @@ fn collect_server_ref_sprite_ids(raw: &[u8], out: &mut HashSet<i32>) {
                         }
                         pos += 12;
                     }
+                    0x20 => pos += 47,
+                    0x22 => pos += 7,
+                    0x23 => pos += 6,
                     0x29 => pos += 1,
                     _ => return,
                 }
             }
-            pos += 1; // sq trailer
+            if (sq_bh & 0x40) != 0 {
+                return;
+            }
+            pos += 1; // sq visibility
         }
     }
 }
@@ -550,16 +657,22 @@ fn smoke_muldraugh_169_chunks_spawnpoints_and_external_zlib_verify() {
             let mut ref_containers = 0usize;
             let mut ref_trees = 0usize;
             let mut ref_sprites: HashSet<i32> = HashSet::new();
+            let mut fail_histogram: BTreeMap<String, usize> = BTreeMap::new();
 
             for path in &ref_files {
                 let raw = std::fs::read(path).unwrap();
-                if let Ok(stats) = verify_iso_chunk_42_23(&raw) {
-                    ref_verified += 1;
-                    ref_doors += stats.door_count;
-                    ref_windows += stats.window_count;
-                    ref_containers += stats.container_count;
-                    ref_trees += stats.tree_count;
-                    collect_server_ref_sprite_ids(&raw, &mut ref_sprites);
+                match verify_iso_chunk_42_23(&raw) {
+                    Ok(stats) => {
+                        ref_verified += 1;
+                        ref_doors += stats.door_count;
+                        ref_windows += stats.window_count;
+                        ref_containers += stats.container_count;
+                        ref_trees += stats.tree_count;
+                        collect_server_ref_sprite_ids(&raw, &mut ref_sprites);
+                    }
+                    Err(err) => {
+                        *fail_histogram.entry(err.to_string()).or_insert(0) += 1;
+                    }
                 }
             }
             let matched_ref_sprites = ref_sprites
@@ -569,13 +682,14 @@ fn smoke_muldraugh_169_chunks_spawnpoints_and_external_zlib_verify() {
             let match_pct =
                 (matched_ref_sprites as f64) * 100.0 / (ref_sprites.len().max(1) as f64);
             println!(
-                "SERVER_REF_VERIFY: verified={ref_verified}/{} doors={ref_doors} windows={ref_windows} containers={ref_containers} trees={ref_trees} unique_sprite_ids={matched_ref_sprites}/{} ({match_pct:.2}%)",
+                "SERVER_REF_VERIFY: verified={ref_verified}/{} doors={ref_doors} windows={ref_windows} containers={ref_containers} trees={ref_trees} unique_sprite_ids={matched_ref_sprites}/{} ({match_pct:.2}%) failures={fail_histogram:?}",
                 ref_files.len(),
                 ref_sprites.len(),
             );
-            assert!(
-                ref_verified > 1000,
-                "expected >1000 real server-ref chunks to verify cleanly"
+            assert_eq!(
+                ref_verified,
+                ref_files.len(),
+                "expected 100% of real server-ref chunks to verify cleanly; failures={fail_histogram:?}"
             );
             assert_eq!(matched_ref_sprites, ref_sprites.len());
         }
@@ -814,5 +928,151 @@ fn smoke_build_42_23_item_schema_and_loot_tables() {
                 }
             }
         }
+    }
+}
+
+#[test]
+#[ignore = "read-only 4-town spawn grid smoke test against local Project Zomboid 42.23.0 installation"]
+fn smoke_four_towns_13x13_spawn_grids_and_zombie_intensity() {
+    let game_dir = game_root();
+    let maps = maps_root();
+    let muldraugh_dir = maps.join("Muldraugh, KY");
+    let tile_defs = TileDefinitions::load_from_game_dir(&game_dir).unwrap();
+    let regions = load_vanilla_regions(&game_dir).unwrap();
+    let mut loader = NativeMapLoader::from_game_dir(&game_dir, "Muldraugh, KY").unwrap();
+
+    for region in &regions {
+        let spawn = region
+            .spawnpoints
+            .get("unemployed")
+            .and_then(|pts| pts.first())
+            .expect("each vanilla region must define an unemployed spawnpoint");
+        let pos = spawn.to_world_pos();
+        let center_sq = SquareCoord {
+            x: pos.x.floor() as i32,
+            y: pos.y.floor() as i32,
+            z: pos.z,
+        };
+        let center_chunk = center_sq.chunk_coord();
+
+        let mut verified = 0usize;
+        let mut jumbo_placeholders = 0usize;
+        let mut synth_sprites: HashSet<i32> = HashSet::new();
+        let mut doors = 0usize;
+        let mut windows = 0usize;
+        let mut containers = 0usize;
+        let mut trees = 0usize;
+        let mut zi_min = u8::MAX;
+        let mut zi_max = 0u8;
+        let mut zi_sum = 0u64;
+        let mut zi_nonzero = 0usize;
+        let mut outdoor_walkable_squares = 0usize;
+
+        let mut cell_cache: BTreeMap<(i32, i32), (barricade_formats::LotHeaderFull, Vec<u8>)> =
+            BTreeMap::new();
+
+        for cx in (center_chunk.x - 6)..=(center_chunk.x + 6) {
+            for cy in (center_chunk.y - 6)..=(center_chunk.y + 6) {
+                let coord = ChunkCoord { x: cx, y: cy };
+                let chunk = loader
+                    .load_chunk(coord)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("missing chunk {coord:?} in {}", region.name));
+                let vstats = verify_iso_chunk_42_23(&chunk.raw_iso_chunk).unwrap();
+                assert_eq!(vstats.world_version, WORLD_VERSION_42_23);
+                verified += 1;
+                doors += vstats.door_count;
+                windows += vstats.window_count;
+                containers += vstats.container_count;
+                trees += vstats.tree_count;
+
+                let mut chunk_sprites = HashSet::new();
+                collect_server_ref_sprite_ids(&chunk.raw_iso_chunk, &mut chunk_sprites);
+                if chunk_sprites.contains(&JUMBO_TREE_SYNTHETIC_ID) {
+                    jumbo_placeholders += 1;
+                }
+                synth_sprites.extend(chunk_sprites);
+
+                let zi = loader
+                    .chunk_zombie_intensity(coord)
+                    .unwrap()
+                    .expect("existing cell must return zombie intensity");
+                zi_min = zi_min.min(zi);
+                zi_max = zi_max.max(zi);
+                zi_sum += u64::from(zi);
+                if zi > 0 {
+                    zi_nonzero += 1;
+                }
+
+                // Verify `LotChunkTiles::is_outdoor_walkable` on the center chunk of each town.
+                if coord == center_chunk {
+                    let cell = coord.cell_coord();
+                    let (header, lp_bytes) =
+                        cell_cache.entry((cell.x, cell.y)).or_insert_with(|| {
+                            let lh = std::fs::read(
+                                muldraugh_dir.join(format!("{}_{}.lotheader", cell.x, cell.y)),
+                            )
+                            .unwrap();
+                            let lp = std::fs::read(
+                                muldraugh_dir.join(format!("world_{}_{}.lotpack", cell.x, cell.y)),
+                            )
+                            .unwrap();
+                            (parse_lotheader_full(&lh).unwrap(), lp)
+                        });
+                    let local_cx = coord.x.rem_euclid(32) as u8;
+                    let local_cy = coord.y.rem_euclid(32) as u8;
+                    assert_eq!(header.chunk_zombie_intensity(local_cx, local_cy), zi);
+                    let lot_tiles =
+                        parse_lotpack_chunk(lp_bytes, header, local_cx, local_cy).unwrap();
+                    for lx in 0..8u8 {
+                        for ly in 0..8u8 {
+                            if lot_tiles.is_outdoor_walkable(header, &tile_defs, lx, ly, 0) {
+                                outdoor_walkable_squares += 1;
+                                assert!(
+                                    barricade_formats::room_index_for_square(
+                                        header, &lot_tiles, lx, ly, 0
+                                    )
+                                    .is_none()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let unresolved: Vec<i32> = synth_sprites
+            .iter()
+            .copied()
+            .filter(|&id| tile_defs.get_by_id(id).is_none())
+            .collect();
+        assert_eq!(
+            verified, 169,
+            "{}: expected 169 verified chunks",
+            region.name
+        );
+        assert_eq!(
+            jumbo_placeholders, 0,
+            "{}: expected 0 jumbo_tree_01_0 placeholders",
+            region.name
+        );
+        assert!(
+            unresolved.is_empty(),
+            "{}: unresolved sprite IDs: {unresolved:?}",
+            region.name
+        );
+        assert!(
+            zi_max > 0,
+            "{}: expected non-zero zombie intensity inside 13x13 spawn grid",
+            region.name
+        );
+        println!(
+            "TOWN_GRID: region=\"{}\" center_chunk=({},{}) verified={verified}/169 sprites={} unresolved=0 jumbo_placeholders={jumbo_placeholders} doors={doors} windows={windows} containers={containers} trees={trees} zi=[min={zi_min},max={zi_max},avg={:.2},nonzero={zi_nonzero}/169] center_outdoor_walkable={outdoor_walkable_squares}/64",
+            region.name,
+            center_chunk.x,
+            center_chunk.y,
+            synth_sprites.len(),
+            zi_sum as f64 / 169.0,
+        );
     }
 }

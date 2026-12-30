@@ -4,11 +4,13 @@ use std::collections::BTreeMap;
 
 use barricade_core::{CHUNK_SIZE_SQUARES, ChunkCoord, SquareCoord};
 
+use crate::binary::{format_magic, read_exact_array, read_i32_le, read_u8};
 use crate::error::FormatError;
 use crate::map::{
     LOTHEADER_MAGIC, LOTPACK_MAGIC, LotHeaderSummary, MAX_LOTHEADER_DIMENSION,
     MAX_LOTHEADER_LEVEL_SPAN, MAX_LOTHEADER_ROOMS, MAX_LOTHEADER_TILES, MAX_TILE_NAME_BYTES,
 };
+use crate::tiles::TileDefinitions;
 
 /// Number of chunks along each axis of a Build 42 map cell (`32`).
 pub const LOTPACK_CHUNKS_PER_CELL: usize = 32;
@@ -97,6 +99,22 @@ impl LotHeaderFull {
             tile_names: self.tile_names.clone(),
             room_count: self.rooms.len(),
         }
+    }
+
+    /// Returns the raw vanilla Build `42.23.0` zombie population intensity byte (`0..=255`) for
+    /// cell-local chunk `(local_cx, local_cy)` using X-major (`local_cx * 32 + local_cy`) order.
+    ///
+    /// Returns `0` when coordinates are outside `0..32` or the `.lotheader` omits the 1,024-byte
+    /// intensity grid.
+    #[must_use]
+    pub fn chunk_zombie_intensity(&self, local_cx: u8, local_cy: u8) -> u8 {
+        let cx = usize::from(local_cx);
+        let cy = usize::from(local_cy);
+        if cx >= LOTPACK_CHUNKS_PER_CELL || cy >= LOTPACK_CHUNKS_PER_CELL {
+            return 0;
+        }
+        let slot = cx * LOTPACK_CHUNKS_PER_CELL + cy;
+        self.zombie_intensity.get(slot).copied().unwrap_or(0)
     }
 }
 
@@ -330,6 +348,58 @@ pub struct LotChunkTiles {
     pub squares: Vec<LotSquareTiles>,
     pub doors: Vec<ExtractedDoor>,
     pub containers: Vec<ExtractedContainer>,
+}
+
+impl LotChunkTiles {
+    /// Returns `true` when chunk-local square `(lx, ly, z)` is outside any `.lotheader` room,
+    /// has a resolved `solidfloor` tile, and contains no solid, wall, door, window, tree, or
+    /// water obstacle in `tile_defs`.
+    // korsai-ignore[unwired-code]: additive M3 public API exported for Sprint 9 zombie spawn walkability checks
+    #[must_use]
+    pub fn is_outdoor_walkable(
+        &self,
+        header: &LotHeaderFull,
+        tile_defs: &TileDefinitions,
+        lx: u8,
+        ly: u8,
+        z: i8,
+    ) -> bool {
+        if i32::from(lx) >= CHUNK_SIZE_SQUARES
+            || i32::from(ly) >= CHUNK_SIZE_SQUARES
+            || !SquareCoord::is_valid_z(z)
+        {
+            return false;
+        }
+        if room_index_for_square(header, self, lx, ly, z).is_some() {
+            return false;
+        }
+        let Some(sq) = self
+            .squares
+            .iter()
+            .find(|s| s.local_x == lx && s.local_y == ly && s.z == z)
+        else {
+            return false;
+        };
+        if sq.tile_indices.is_empty() {
+            return false;
+        }
+        let mut has_solid_floor = false;
+        for &tid in &sq.tile_indices {
+            let Some(name) = header.tile_names.get(tid) else {
+                return false;
+            };
+            let Some(def) = tile_defs.get_by_name(name) else {
+                return false;
+            };
+            if def.blocks_walk {
+                return false;
+            }
+            if def.is_solid_floor {
+                has_solid_floor = true;
+            }
+        }
+        has_solid_floor
+    }
 }
 
 /// Parses a complete Build 42 `.lotheader` file including tile table, rooms, and buildings.
@@ -1114,52 +1184,6 @@ fn split_sprite_name(sprite_name: &str) -> Option<(&str, u32)> {
     Some((prefix, index))
 }
 
-fn read_u8(bytes: &[u8], cursor: &mut usize, context: &'static str) -> Result<u8, FormatError> {
-    let remaining = bytes.len().saturating_sub(*cursor);
-    let byte = *bytes.get(*cursor).ok_or(FormatError::UnexpectedEof {
-        context,
-        needed: 1,
-        remaining,
-    })?;
-    *cursor += 1;
-    Ok(byte)
-}
-
-fn read_exact_array<const N: usize>(
-    bytes: &[u8],
-    cursor: &mut usize,
-    context: &'static str,
-) -> Result<[u8; N], FormatError> {
-    let remaining = bytes.len().saturating_sub(*cursor);
-    let end = cursor.checked_add(N).ok_or(FormatError::UnexpectedEof {
-        context,
-        needed: N,
-        remaining,
-    })?;
-    let slice = bytes.get(*cursor..end).ok_or(FormatError::UnexpectedEof {
-        context,
-        needed: N,
-        remaining,
-    })?;
-    let arr: [u8; N] = slice.try_into().map_err(|_| FormatError::UnexpectedEof {
-        context,
-        needed: N,
-        remaining,
-    })?;
-    *cursor = end;
-    Ok(arr)
-}
-
-fn read_i32_le(
-    bytes: &[u8],
-    cursor: &mut usize,
-    context: &'static str,
-) -> Result<i32, FormatError> {
-    Ok(i32::from_le_bytes(read_exact_array::<4>(
-        bytes, cursor, context,
-    )?))
-}
-
 fn read_bounded_count(
     bytes: &[u8],
     cursor: &mut usize,
@@ -1242,17 +1266,6 @@ fn read_bounded_line(
     let text = std::str::from_utf8(line_slice).map_err(|_| FormatError::InvalidUtf8 { context })?;
     *cursor = start + nl_offset + 1;
     Ok(text.to_owned())
-}
-
-fn format_magic(bytes: &[u8; 4]) -> String {
-    if bytes.iter().all(|b| b.is_ascii_graphic()) {
-        String::from_utf8_lossy(bytes).into_owned()
-    } else {
-        format!(
-            "{:02X} {:02X} {:02X} {:02X}",
-            bytes[0], bytes[1], bytes[2], bytes[3]
-        )
-    }
 }
 
 #[cfg(test)]
@@ -1673,5 +1686,171 @@ mod tests {
         assert_eq!(room_name_for_square(&header, &tiles, 5, 5, 0), None);
         assert_eq!(room_name_for_square(&header, &tiles, 8, 0, 0), None);
         assert_eq!(room_name_for_square(&header, &tiles, 0, 0, 32), None);
+    }
+
+    #[test]
+    fn chunk_zombie_intensity_uses_x_major_index_and_bounds_checks() {
+        let mut grid = vec![0u8; LOTPACK_CHUNK_COUNT];
+        grid[3 * 32 + 7] = 180;
+        grid[7 * 32 + 3] = 42;
+
+        let header = LotHeaderFull {
+            magic: LOTHEADER_MAGIC,
+            version: 1,
+            min_level: 0,
+            max_level: 0,
+            width: 8,
+            height: 8,
+            tile_names: Vec::new(),
+            rooms: Vec::new(),
+            buildings: Vec::new(),
+            zombie_intensity: grid,
+        };
+        assert_eq!(header.chunk_zombie_intensity(3, 7), 180);
+        assert_eq!(header.chunk_zombie_intensity(7, 3), 42);
+        assert_eq!(header.chunk_zombie_intensity(0, 0), 0);
+        assert_eq!(header.chunk_zombie_intensity(32, 0), 0);
+        assert_eq!(header.chunk_zombie_intensity(0, 32), 0);
+
+        let empty_header = LotHeaderFull {
+            zombie_intensity: Vec::new(),
+            ..header
+        };
+        assert_eq!(empty_header.chunk_zombie_intensity(3, 7), 0);
+    }
+
+    #[test]
+    fn is_outdoor_walkable_rejects_rooms_walls_trees_water_and_missing_floors() {
+        let mut tiles_blob = Vec::new();
+        tiles_blob.extend_from_slice(&crate::tiles::TILES_MAGIC);
+        tiles_blob.extend_from_slice(&1i32.to_le_bytes());
+        tiles_blob.extend_from_slice(&5i32.to_le_bytes());
+        type TestTileProps<'a> = &'a [(&'a str, &'a str)];
+        type TestSheet<'a> = (&'a str, i32, &'a [TestTileProps<'a>]);
+        let sheets: &[TestSheet<'_>] = &[
+            ("blends_street_01", 1, &[&[("solidfloor", "")]]),
+            ("walls_exterior_01", 2, &[&[("WallN", "")]]),
+            ("e_maple_1", 3, &[&[("tree", "4")]]),
+            (
+                "blends_natural_02",
+                4,
+                &[&[("solidfloor", ""), ("water", "")]],
+            ),
+            ("overlay_grime_floor_01", 5, &[&[("FloorOverlay", "")]]),
+        ];
+        for &(name, sheet_id, tiles) in sheets {
+            tiles_blob.extend_from_slice(name.as_bytes());
+            tiles_blob.push(b'\n');
+            tiles_blob.extend_from_slice(format!("{name}.png\n").as_bytes());
+            tiles_blob.extend_from_slice(&1i32.to_le_bytes());
+            tiles_blob.extend_from_slice(&1i32.to_le_bytes());
+            tiles_blob.extend_from_slice(&sheet_id.to_le_bytes());
+            tiles_blob.extend_from_slice(&(tiles.len() as i32).to_le_bytes());
+            for props in tiles {
+                tiles_blob.extend_from_slice(&(props.len() as i32).to_le_bytes());
+                for &(k, v) in *props {
+                    tiles_blob.extend_from_slice(k.as_bytes());
+                    tiles_blob.push(b'\n');
+                    tiles_blob.extend_from_slice(v.as_bytes());
+                    tiles_blob.push(b'\n');
+                }
+            }
+        }
+        let defs = TileDefinitions::parse_tiles_bytes(&tiles_blob).unwrap();
+
+        let header = LotHeaderFull {
+            magic: LOTHEADER_MAGIC,
+            version: 1,
+            min_level: 0,
+            max_level: 0,
+            width: 8,
+            height: 8,
+            tile_names: vec![
+                "blends_street_01_0".to_owned(),
+                "walls_exterior_01_0".to_owned(),
+                "e_maple_1_0".to_owned(),
+                "blends_natural_02_0".to_owned(),
+                "overlay_grime_floor_01_0".to_owned(),
+            ],
+            rooms: vec![LotRoom {
+                name: "kitchen".to_owned(),
+                layer: 0,
+                rects: vec![LotRoomRect {
+                    x: 4,
+                    y: 4,
+                    width: 2,
+                    height: 2,
+                }],
+                meta_objects: Vec::new(),
+            }],
+            buildings: Vec::new(),
+            zombie_intensity: Vec::new(),
+        };
+
+        let chunk = LotChunkTiles {
+            local_cx: 0,
+            local_cy: 0,
+            squares: vec![
+                // (0,0): outdoor solid floor + non-blocking grime overlay -> walkable
+                LotSquareTiles {
+                    local_x: 0,
+                    local_y: 0,
+                    z: 0,
+                    room_id: None,
+                    tile_indices: vec![0, 4],
+                },
+                // (1,0): floor + wall -> blocked
+                LotSquareTiles {
+                    local_x: 1,
+                    local_y: 0,
+                    z: 0,
+                    room_id: None,
+                    tile_indices: vec![0, 1],
+                },
+                // (2,0): floor + tree -> blocked
+                LotSquareTiles {
+                    local_x: 2,
+                    local_y: 0,
+                    z: 0,
+                    room_id: None,
+                    tile_indices: vec![0, 2],
+                },
+                // (3,0): water tile -> blocked
+                LotSquareTiles {
+                    local_x: 3,
+                    local_y: 0,
+                    z: 0,
+                    room_id: None,
+                    tile_indices: vec![3],
+                },
+                // (4,4): indoor room floor -> blocked (not outdoor)
+                LotSquareTiles {
+                    local_x: 4,
+                    local_y: 4,
+                    z: 0,
+                    room_id: Some(0),
+                    tile_indices: vec![0],
+                },
+                // (5,0): overlay only without solidfloor -> blocked
+                LotSquareTiles {
+                    local_x: 5,
+                    local_y: 0,
+                    z: 0,
+                    room_id: None,
+                    tile_indices: vec![4],
+                },
+            ],
+            doors: Vec::new(),
+            containers: Vec::new(),
+        };
+
+        assert!(chunk.is_outdoor_walkable(&header, &defs, 0, 0, 0));
+        assert!(!chunk.is_outdoor_walkable(&header, &defs, 1, 0, 0));
+        assert!(!chunk.is_outdoor_walkable(&header, &defs, 2, 0, 0));
+        assert!(!chunk.is_outdoor_walkable(&header, &defs, 3, 0, 0));
+        assert!(!chunk.is_outdoor_walkable(&header, &defs, 4, 4, 0));
+        assert!(!chunk.is_outdoor_walkable(&header, &defs, 5, 0, 0));
+        assert!(!chunk.is_outdoor_walkable(&header, &defs, 7, 7, 0));
+        assert!(!chunk.is_outdoor_walkable(&header, &defs, 8, 0, 0));
     }
 }

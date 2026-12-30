@@ -22,7 +22,8 @@
   <a href="#roadmap">Roadmap</a> ·
   <a href="docs/ARCHITECTURE.md">Architecture</a> ·
   <a href="CONTRIBUTING.md">Contributing</a> ·
-  <a href="https://github.com/xhthc/Barricade/issues/new?template=bug_report.yml">Issues</a>
+  <a href="https://github.com/xhthc/Barricade/issues/new?template=bug_report.yml">Issues</a> ·
+  <a href="https://github.com/xhthc/Barricade/discussions">Discussions</a>
 </p>
 
 </div>
@@ -158,6 +159,8 @@ The workspace is organized into six `barricade-*` crates:
 **Protocol coverage:** `66 / 306` Build `42.23.0` `0x86` opcodes registered in [crates/barricade-protocol/src/registry.rs](crates/barricade-protocol/src/registry.rs), plus `2` RakVoice (`0x2C` / `0x2D`) negotiation frames.
 
 More docs: [Architecture](docs/ARCHITECTURE.md) · [Protocol notes](docs/PROTOCOL.md) · [Known issues](docs/KNOWN_ISSUES.md) · [Status log](docs/STATUS.md) · [Benchmarks](docs/BENCHMARKS.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md).
+
+For Q&A, protocol RFCs, and testing notes, join [Welcome Discussion #15](https://github.com/xhthc/Barricade/discussions/15).
 
 ## Clean room and license
 

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use barricade_core::{CellCoord, ChunkCoord};
 
+use crate::binary::{format_magic, read_exact_array, read_i32_be, read_i32_le, read_u8};
 use crate::error::FormatError;
 
 /// Magic bytes for Project Zomboid Build 42 `.lotheader` files (`LOTH`).
@@ -75,6 +76,7 @@ pub struct LotHeaderSummary {
 }
 
 /// Parses a Build 42 `.lotheader` binary header prefix with strict bounds checks.
+// korsai-ignore[unwired-code]: backwards-compatible public API whose baseline group shrunk after binary reader deduplication
 pub fn parse_lotheader_summary(bytes: &[u8]) -> Result<LotHeaderSummary, FormatError> {
     let mut cursor = 0usize;
     let magic = read_exact_array::<4>(bytes, &mut cursor, "lotheader magic")?;
@@ -274,62 +276,6 @@ pub fn parse_chunk_bin_header(bytes: &[u8]) -> Result<ChunkBinHeader, FormatErro
     })
 }
 
-fn read_u8(bytes: &[u8], cursor: &mut usize, context: &'static str) -> Result<u8, FormatError> {
-    let remaining = bytes.len().saturating_sub(*cursor);
-    let byte = *bytes.get(*cursor).ok_or(FormatError::UnexpectedEof {
-        context,
-        needed: 1,
-        remaining,
-    })?;
-    *cursor += 1;
-    Ok(byte)
-}
-
-fn read_exact_array<const N: usize>(
-    bytes: &[u8],
-    cursor: &mut usize,
-    context: &'static str,
-) -> Result<[u8; N], FormatError> {
-    let remaining = bytes.len().saturating_sub(*cursor);
-    let end = cursor.checked_add(N).ok_or(FormatError::UnexpectedEof {
-        context,
-        needed: N,
-        remaining,
-    })?;
-    let slice = bytes.get(*cursor..end).ok_or(FormatError::UnexpectedEof {
-        context,
-        needed: N,
-        remaining,
-    })?;
-    let arr: [u8; N] = slice.try_into().map_err(|_| FormatError::UnexpectedEof {
-        context,
-        needed: N,
-        remaining,
-    })?;
-    *cursor = end;
-    Ok(arr)
-}
-
-fn read_i32_le(
-    bytes: &[u8],
-    cursor: &mut usize,
-    context: &'static str,
-) -> Result<i32, FormatError> {
-    Ok(i32::from_le_bytes(read_exact_array::<4>(
-        bytes, cursor, context,
-    )?))
-}
-
-fn read_i32_be(
-    bytes: &[u8],
-    cursor: &mut usize,
-    context: &'static str,
-) -> Result<i32, FormatError> {
-    Ok(i32::from_be_bytes(read_exact_array::<4>(
-        bytes, cursor, context,
-    )?))
-}
-
 fn read_bounded_line(
     bytes: &[u8],
     cursor: &mut usize,
@@ -390,17 +336,6 @@ fn read_bounded_line(
     let text = std::str::from_utf8(line_slice).map_err(|_| FormatError::InvalidUtf8 { context })?;
     *cursor = start + nl_offset + 1;
     Ok(text.to_owned())
-}
-
-fn format_magic(bytes: &[u8; 4]) -> String {
-    if bytes.iter().all(|b| b.is_ascii_graphic()) {
-        String::from_utf8_lossy(bytes).into_owned()
-    } else {
-        format!(
-            "{:02X} {:02X} {:02X} {:02X}",
-            bytes[0], bytes[1], bytes[2], bytes[3]
-        )
-    }
 }
 
 #[cfg(test)]

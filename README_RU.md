@@ -22,7 +22,8 @@
   <a href="#план-разработки">План разработки</a> ·
   <a href="docs/ARCHITECTURE.md">Архитектура</a> ·
   <a href="CONTRIBUTING.md">Участие</a> ·
-  <a href="https://github.com/xhthc/Barricade/issues/new?template=bug_report.yml">Сообщить об ошибке</a>
+  <a href="https://github.com/xhthc/Barricade/issues/new?template=bug_report.yml">Сообщить об ошибке</a> ·
+  <a href="https://github.com/xhthc/Barricade/discussions">Обсуждения</a>
 </p>
 
 </div>
@@ -158,6 +159,8 @@ cargo build --release --locked -p barricade-server
 **Покрытие протокола:** `66 / 306` игровых опкодов `0x86` Build `42.23.0` зарегистрированы в [crates/barricade-protocol/src/registry.rs](crates/barricade-protocol/src/registry.rs), плюс `2` кадра согласования RakVoice (`0x2C` / `0x2D`).
 
 Дополнительные документы: [Архитектура](docs/ARCHITECTURE.md) · [Протокол](docs/PROTOCOL.md) · [Известные проблемы](docs/KNOWN_ISSUES.md) · [Журнал статуса](docs/STATUS.md) · [Замеры](docs/BENCHMARKS.md) · [История изменений](CHANGELOG.md) · [Участие в разработке](CONTRIBUTING.md) · [Безопасность](SECURITY.md).
+
+Вопросы, предложения по протоколу (RFC) и заметки по тестированию собираем в [приветственном обсуждении #15](https://github.com/xhthc/Barricade/discussions/15).
 
 ## Чистая разработка и лицензия
 

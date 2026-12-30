@@ -6,32 +6,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::FormatError;
-use crate::item_schema::{ItemClass, ItemTypedStats};
+pub use crate::item_schema::ItemDef;
+use crate::item_schema::{ItemClass, get_prop_ci};
 use crate::script::{MAX_SCRIPT_BYTES, parse_script};
 
 const MAX_DIR_WALK_DEPTH: usize = 32;
 const MAX_SCANNED_FILES: usize = 65_536;
 const STOCK_42_23_HASHMAP_MASK: usize = 8192 - 1;
-
-/// One item definition extracted from a script `item <short_name> { ... }` block.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ItemDef {
-    pub full_type: String,
-    pub module: String,
-    pub short_name: String,
-    pub display_name: Option<String>,
-    pub item_type: Option<String>,
-    pub weight: Option<f32>,
-    pub properties: BTreeMap<String, String>,
-}
-
-impl ItemDef {
-    /// Extracts strongly-typed Build 42.23.0 stats from this item definition's properties.
-    #[must_use]
-    pub fn typed_stats(&self) -> ItemTypedStats {
-        ItemTypedStats::from_item_def(self)
-    }
-}
 
 /// Non-fatal per-file warning recorded while walking a script directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -318,16 +299,6 @@ fn is_txt_file(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
-}
-
-pub(crate) fn get_prop_ci<'a>(props: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
-    if let Some(exact) = props.get(key) {
-        return Some(exact.as_str());
-    }
-    props
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(key))
-        .map(|(_, v)| v.as_str())
 }
 
 #[cfg(test)]
