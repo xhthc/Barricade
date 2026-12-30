@@ -35,7 +35,7 @@ impl ChunkProvider for House {
                         y: 9383.5,
                         z: 0,
                     },
-                    17 + i,
+                    0x0040_0011 + i,
                 )
             })
             .collect()
@@ -229,10 +229,19 @@ async fn native_muldraugh_zombies_reach_the_owner_over_udp() {
         .records;
     assert_eq!(ids.len(), 32);
     assert_eq!(ids, zombies.iter().map(|z| z.zombie_id).collect::<Vec<_>>());
+    let mut outfits = std::collections::BTreeSet::new();
     for z in zombies {
+        // PersistentOutfits.getOutfit: sex, Generic01..05, intact hat, PSTZ slot.
+        let [sex, outfit, hi, lo] = z.outfit.to_be_bytes();
+        assert!(matches!(sex, 0 | 0x80) && (64..=68).contains(&outfit));
+        assert!((1..=500).contains(&u16::from_be_bytes([hi, lo])));
+        outfits.insert((sex, outfit));
         assert_eq!(z.health, 1000);
         assert!((z.x - 10695.5).hypot(z.y - 9383.5) > 8.0);
     }
+    assert!(outfits.iter().any(|&(sex, _)| sex == 0));
+    assert!(outfits.iter().any(|&(sex, _)| sex == 0x80));
+    assert!(outfits.len() > 2);
     server.stop().await;
 }
 
@@ -256,6 +265,7 @@ async fn ownership_simulation_spoof_rejection_kill_and_single_owner_corpse_loot(
     owner.expect_remote("watch", other).await;
     observer.game_reply(ZOMBIE_SYNCHRONIZATION_RELIABLE).await;
     records[0].x += 0.25;
+    records[0].state = Some(29); // NetworkVariables.ZombieState.StaggerBack
     let sim = ZombieSimulationPacket { records };
     let payload = sim.encode(ZOMBIE_SIMULATION_UNRELIABLE).unwrap().encode();
     observer.send(&payload).await;
@@ -270,26 +280,61 @@ async fn ownership_simulation_spoof_rejection_kill_and_single_owner_corpse_loot(
             .x,
         10694.75
     );
-    let swing = PlayerHitPacket {
-        player_ref: 0,
-        weapon_id: 1,
-        entries: vec![zombie_hit(0)],
-    }
-    .encode()
-    .unwrap()
-    .encode();
+    // PlayerHitPacket.write: slot, axe, count, i32 ordinal, PlayerHit, Zombie, Fall.
+    let mut swing = [0; 115];
+    swing[..17].copy_from_slice(&[0x86, 0, 0x98, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0x9c, 0, 0, 1]);
+    swing[35..40].copy_from_slice(&[0x3f, 0x80, 0, 0, 6]);
+    swing[58..60].copy_from_slice(&[1, 1]); // repeated weapon ID, hit count
+    swing[77..81].copy_from_slice(&0.9_f32.to_be_bytes());
+    swing[84] = 2; // character ID 0, type ZOMBIE
+    swing[99..107].copy_from_slice(&[0x46, 0x27, 0x1b, 0, 0x46, 0x12, 0x9e, 0]);
     observer.send(&swing).await;
     barrier(&mut observer).await;
+
+    // The observer can hit bare-handed, but cannot swing the owner's axe.
+    let mut punch = swing;
+    punch[8] = 7;
+    punch[14..16].copy_from_slice(&other.to_be_bytes());
+    punch[40] = 1; // AttackVars.isBareHeadsWeapon
+    punch[58] = 7;
+    punch[77..81].copy_from_slice(&0.1_f32.to_be_bytes());
+    observer.send(&punch).await;
+    punch[3..5].copy_from_slice(&other.to_be_bytes()); // ConnectionPlayer on relay
+    for (client, neighbor) in [(&mut owner, 0), (&mut observer, 1)] {
+        let echo = client.game_reply(PLAYER_HIT).await;
+        assert_eq!(&echo.payload[..], &punch[3..]);
+        let sync = client.game_reply(ZOMBIE_SYNCHRONIZATION_RELIABLE).await;
+        // One record, state mask, XY, outfit, 0.900 HP, walk, facing, stagger, skin.
+        assert_eq!(
+            &sync.payload[..],
+            &[
+                neighbor, 0, 1, 0, 0, 1, 0x46, 0x27, 0x1b, 0, 0x46, 0x12, 0x9e, 0, 0, 0x40, 0, 17,
+                0x03, 0x84, 0, 0, 0, 0, 0, 29, 0, 0, 0, 0,
+            ]
+        );
+    }
     owner.send(&swing).await;
     for client in [&mut owner, &mut observer] {
-        client.game_reply(PLAYER_HIT).await;
-        let death =
-            ZombieDeathPacket::decode(&client.game_reply(ZOMBIE_DEATH).await.payload).unwrap();
+        let echo = client.game_reply(PLAYER_HIT).await;
+        assert_eq!(&echo.payload[..], &swing[3..]);
+        let frame = client.game_reply(ZOMBIE_DEATH).await;
+        // DeadZombiePacket.write: 32-byte DeathRecord immediately followed by inventory.
+        assert_eq!(
+            &frame.payload[..32],
+            &[
+                0x46, 0x27, 0x1b, 0, 0x46, 0x12, 0x9e, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 2, 0, 0, 1, 0,
+                0, 0, 0, 0, 0xbf, 0x80, 0, 0, 0, 0,
+            ]
+        );
+        assert_eq!(&frame.payload[32..50], b"\0\rinventorymale\0\0\x01");
+        assert!(frame.payload.ends_with(&[0, 0, 0, 0, 12, 0, 0]));
+        let death = ZombieDeathPacket::decode(&frame.payload).unwrap();
         assert_eq!(death.death.victim, CharacterId::Zombie(0));
         assert_eq!(death.inventory.items.len(), 1);
-        client.game_reply(ZOMBIE_DELETE_ON_CLIENT).await;
     }
-    owner.game_reply(ZOMBIE_LIST).await;
+    // The next tick revokes authority without deleting the pending corpse on either peer.
+    assert_eq!(&owner.game_reply(ZOMBIE_LIST).await.payload[..], &[0, 0]);
+    barrier(&mut observer).await;
     let body = ContainerId::DeadBody {
         square: SquareCoord { x: 10694, ..SPAWN },
         index: 0,

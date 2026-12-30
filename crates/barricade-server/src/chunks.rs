@@ -252,6 +252,14 @@ impl NativeMapChunkProvider {
     }
 }
 
+fn zombie_outfit(roll: u32) -> i32 {
+    // 42.23 PersistentOutfits registers sorted female names first. Generic01..05 fit both sexes.
+    let female = (roll & 1) << 31;
+    let outfit = 64 + (roll / 2) % 5;
+    let seed = 1 + (roll / 10) % 500;
+    (female | (outfit << 16) | seed) as i32
+}
+
 impl ChunkProvider for NativeMapChunkProvider {
     fn region_flags(&self, coord: ChunkCoord) -> Option<Vec<u8>> {
         self.with_tiles(coord, |tiles, header, defs, _| {
@@ -335,7 +343,7 @@ impl ChunkProvider for NativeMapChunkProvider {
                     y: y as f32 + 0.5,
                     z: 0,
                 };
-                spawns.push((pos, (seed.wrapping_add(slot) % 500 + 1) as i32));
+                spawns.push((pos, zombie_outfit(seed.wrapping_add(slot))));
                 if spawns.len() == usize::from(intensity) {
                     break;
                 }
@@ -432,6 +440,14 @@ fn flat_chunk() -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_outfits_use_both_sexes_and_one_based_seed_slots() {
+        assert_eq!(zombie_outfit(0).to_be_bytes(), [0, 0x40, 0, 1]);
+        assert_eq!(zombie_outfit(1).to_be_bytes(), [0x80, 0x40, 0, 1]);
+        assert_eq!(zombie_outfit(4999).to_be_bytes(), [0x80, 0x44, 1, 0xf4]);
+        assert_eq!(zombie_outfit(5000), zombie_outfit(0));
+    }
 
     #[test]
     fn native_wire_cache_shares_hits_and_evicts_the_least_recently_used() {

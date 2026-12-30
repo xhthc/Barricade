@@ -113,6 +113,20 @@ impl Replication {
         Some(zombie)
     }
 
+    pub(super) fn broadcast_death(
+        &mut self,
+        id: ZombieId,
+        frame: GamePacketFrame,
+        out: &mut Vec<ServerCommand>,
+    ) {
+        for (&peer, view) in &mut self.views {
+            // DeadZombiePacket postpones corpse creation. A subsequent delete removes its victim.
+            if view.visible.remove(&id) {
+                out.push(game(peer, frame.clone()));
+            }
+        }
+    }
+
     pub(super) fn load_chunk(&mut self, coord: ChunkCoord, provider: &dyn ChunkProvider) {
         let remaining = self.capacity.saturating_sub(self.authority.active_count());
         if remaining == 0 || self.seeded.contains(&coord) {

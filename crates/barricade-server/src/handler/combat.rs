@@ -405,10 +405,7 @@ impl ProtocolHandler {
         }
         let killer = CharacterId::Player(actor.0);
         for (id, damage) in undead {
-            let Some(zombies) = &mut self.zombies else {
-                continue;
-            };
-            let Some(z) = zombies.damage(id, damage) else {
+            let Some(z) = self.zombies.as_mut().and_then(|zs| zs.damage(id, damage)) else {
                 continue;
             };
             if z.health > 0 {
@@ -428,15 +425,15 @@ impl ProtocolHandler {
                     )
                     .map_err(|_| ProtocolError::InvalidField("corpse loot"))?;
             }
-            let (death, inventory, square) =
+            let (death, inventory, _) =
                 self.death(world, body_id, CharacterId::Zombie(id.0), killer)?;
-            broadcast(
-                sessions,
-                world,
-                square,
-                ZombieDeathPacket { death, inventory }.encode()?,
-                &mut out,
-            );
+            if let Some(zombies) = &mut self.zombies {
+                zombies.broadcast_death(
+                    id,
+                    ZombieDeathPacket { death, inventory }.encode()?,
+                    &mut out,
+                );
+            }
         }
         for (target, victim, damage) in players {
             if let Some(s) = sessions.get_mut(target)
