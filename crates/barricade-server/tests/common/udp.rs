@@ -96,6 +96,7 @@ pub struct Client {
     in_world: bool,
     pending: std::collections::VecDeque<WireEnvelope>,
     pub joined_clothing: std::collections::BTreeMap<i16, SyncClothingPacket>,
+    pub native_muldraugh: bool,
 }
 
 impl Client {
@@ -114,6 +115,7 @@ impl Client {
             in_world: false,
             pending: Default::default(),
             joined_clothing: Default::default(),
+            native_muldraugh: false,
         };
         let request = OfflinePacket::OpenConnectionRequest1(OpenConnectionRequest1 {
             protocol_version: DEFAULT_PROTOCOL_VERSION,
@@ -373,6 +375,7 @@ impl Client {
                                     | 20
                                     | 28
                                     | 149
+                                    | 180
                                     | 183
                                     | 198
                                     | 25
@@ -496,10 +499,14 @@ impl Client {
     }
 
     pub async fn begin_login(&mut self, username: &str, pipelined: bool) {
+        self.login_as(username, &"x".repeat(60), pipelined).await;
+    }
+
+    pub async fn login_as(&mut self, username: &str, credential: &str, pipelined: bool) {
         self.send(&[44, 0, 0, 0, 0]).await;
         let login = LoginRequest {
             username: username.into(),
-            password: "x".repeat(60),
+            password: credential.into(),
             client_version: "42.23.0".into(),
             auth_type: 1,
         }
@@ -527,6 +534,9 @@ impl Client {
             assert_eq!(part.section, section);
             received += part.data.len();
             let total = part.total_size;
+            if part.ends_window() {
+                self.send(&[0x86, 0, 0x2b, 4, section as u8]).await;
+            }
             parts.push(part);
             if received >= total {
                 break;
@@ -537,7 +547,21 @@ impl Client {
 
     pub async fn phase_one(&mut self, username: &str, pipelined: bool) -> Option<Vec<u8>> {
         self.begin_login(username, pipelined).await;
-        for expected in ServerBootstrapChunk::vanilla() {
+        let saved = self.load_through_world_map(username).await;
+        self.load_after_world_map().await;
+        saved
+    }
+
+    /// The stock checksum exchange happens after resource 4 and before resource 5.
+    pub async fn load_through_world_map(&mut self, username: &str) -> Option<Vec<u8>> {
+        for mut expected in ServerBootstrapChunk::vanilla() {
+            if self.native_muldraugh {
+                if expected.index != 1 {
+                    break;
+                }
+                expected.points[0].1[0] =
+                    [f64::from(SPAWN.x), f64::from(SPAWN.y), f64::from(SPAWN.z)];
+            }
             let reply = self.game_reply(packet_id::SPAWN_REGION).await;
             assert_eq!(
                 ServerBootstrapChunk::decode(&reply.payload).unwrap(),
@@ -602,24 +626,7 @@ impl Client {
                 .payload[..],
             &[1]
         );
-        for id in 1..=5 {
-            if id == 5 {
-                self.send(&[134, 0, 194]).await;
-                self.game_reply(PacketId(193)).await;
-                self.game_reply(PacketId(144)).await;
-                self.send(&[134, 1, 38]).await;
-                let radio = self.game_reply(packet_id::RADIO_SERVER_DATA).await;
-                assert_eq!(
-                    RadioServerData::decode(&radio.payload).unwrap(),
-                    RadioServerData::Reply(vec![])
-                );
-                self.send(&[134, 0, 218]).await;
-                let fishing = self.game_reply(packet_id::FISHING_DATA).await;
-                assert!(matches!(
-                    FishingData::decode(&fishing.payload),
-                    Ok(FishingData::Reply(_))
-                ));
-            }
+        for id in 1..=4 {
             self.send(&[134, 0, 43, 1, id]).await;
             let data = self.receive_resource(id.try_into().unwrap()).await;
             match id {
@@ -630,15 +637,33 @@ impl Client {
                 2 => assert_eq!(data, [0; 2]),
                 3 => assert_eq!(data, [0; 4]),
                 4 => assert_eq!(data, [0; 5]),
-                5 => {
-                    assert_eq!(data.len(), 3921);
-                    assert_eq!(&data[..4], &4016016i32.to_be_bytes());
-                    assert_eq!(&data[4..8], &3913i32.to_be_bytes());
-                }
                 _ => unreachable!(),
             }
         }
         saved
+    }
+
+    pub async fn load_after_world_map(&mut self) {
+        self.send(&[134, 0, 194]).await;
+        self.game_reply(PacketId(193)).await;
+        self.game_reply(PacketId(144)).await;
+        self.send(&[134, 1, 38]).await;
+        let radio = self.game_reply(packet_id::RADIO_SERVER_DATA).await;
+        assert_eq!(
+            RadioServerData::decode(&radio.payload).unwrap(),
+            RadioServerData::Reply(vec![])
+        );
+        self.send(&[134, 0, 218]).await;
+        let fishing = self.game_reply(packet_id::FISHING_DATA).await;
+        assert!(matches!(
+            FishingData::decode(&fishing.payload),
+            Ok(FishingData::Reply(_))
+        ));
+        self.send(&[134, 0, 43, 1, 5]).await;
+        let data = self.receive_resource(5.try_into().unwrap()).await;
+        assert_eq!(data.len(), 3921);
+        assert_eq!(&data[..4], &4016016i32.to_be_bytes());
+        assert_eq!(&data[4..8], &3913i32.to_be_bytes());
     }
 
     pub async fn finish_loading(&mut self) {
@@ -726,6 +751,18 @@ impl Client {
         chunks: i32,
         grid_width: u8,
     ) -> i16 {
+        self.enter_world_with_role(name, x, chunks, grid_width, "user")
+            .await
+    }
+
+    pub async fn enter_world_with_role(
+        &mut self,
+        name: &str,
+        x: f32,
+        chunks: i32,
+        grid_width: u8,
+        expected_role: &str,
+    ) -> i16 {
         let saved = self.phase_one(name, true).await;
         self.stream_chunks(chunks).await;
         if saved.is_none() {
@@ -807,8 +844,13 @@ impl Client {
         assert_eq!(&local.payload[..3], &[255, 255, 0]);
         let id = i16::from_be_bytes(local.payload[3..5].try_into().unwrap());
         let role = self.game_reply(packet_id::PLAYER_ROLE).await;
-        assert_eq!(role.payload.len(), 54);
-        assert_eq!(&role.payload[..2], &id.to_be_bytes());
+        let decoded = PlayerRolePacket::decode(&role.payload).unwrap();
+        assert_eq!(decoded.online_id, OnlineId(id));
+        assert_eq!(decoded.role.name, expected_role);
+        if expected_role == "user" {
+            assert_eq!(role.payload.len(), 54);
+            assert_eq!(decoded.role, WireRole::user());
+        }
         let server_map = self.game_reply(packet_id::SERVER_MAP).await;
         assert_eq!(server_map.payload.len() + 3, 26);
         let decoded_map = ServerMapPacket::decode(&server_map.payload).unwrap();

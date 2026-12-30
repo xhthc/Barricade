@@ -4,6 +4,9 @@
 mod house_extension;
 
 use super::storage_codec::write_square;
+#[path = "outfit_snapshot.rs"]
+mod outfits;
+
 use std::collections::BTreeMap;
 use std::io;
 
@@ -316,6 +319,7 @@ pub(crate) fn encode(world: &WorldState, world_name: &str) -> Result<PacketWrite
         w.write_i32_be(window.health);
     }
     world.write_house_extension(&mut w)?;
+    world.write_outfit_items(&mut w)?;
     Ok(w)
 }
 
@@ -668,9 +672,17 @@ pub(crate) fn decode(payload: &[u8], version: u16) -> Result<LoadedWorld, Storag
     if version >= 5 {
         world.validate_characters()?;
         read_interactables(&mut r, &mut world)?;
-        if r.remaining() > 0 {
+        if r.remaining() > 0
+            && !payload
+                .get(r.position()..)
+                .ok_or(StorageError::InvalidLength)?
+                .starts_with(outfits::TAG)
+        {
             world.read_house_extension(&mut r)?;
             world.validate_characters()?;
+        }
+        if r.remaining() > 0 {
+            world.read_outfit_items(&mut r)?;
         }
     }
     r.ensure_eof()?;

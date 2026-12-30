@@ -5,6 +5,7 @@ use std::time::Instant;
 use tracing::{debug, info, warn};
 
 use super::{DispatchError, ProtocolHandler, ServerCommand, game, game_ordered_ch0, send};
+use crate::auth::{Admission, Attempt, CompletedLogin};
 use crate::session::{LoadingStage, PeerSession, SessionManager, SessionState};
 use crate::world::WorldState;
 
@@ -16,10 +17,7 @@ impl ProtocolHandler {
         start: usize,
         out: &mut Vec<ServerCommand>,
     ) -> Result<(), ProtocolError> {
-        let windows = self
-            .resources
-            .get(section as usize)
-            .ok_or(ProtocolError::InvalidField("resource section"))?;
+        let windows = self.resource_windows(session, section)?;
         let peer = session.peer_id;
         let window = windows
             .get(start)
@@ -43,6 +41,81 @@ impl ProtocolHandler {
             session.loading = LoadingStage::Request(section as u8 + 1);
         }
         Ok(())
+    }
+
+    fn finish_login(
+        &mut self,
+        sessions: &mut SessionManager,
+        peer: PeerId,
+        name: String,
+        proof: Admission,
+    ) -> Result<Vec<ServerCommand>, DispatchError> {
+        if sessions.iter().any(|s| {
+            s.username
+                .as_ref()
+                .is_some_and(|used| used.eq_ignore_ascii_case(&name))
+        }) {
+            return Err(DispatchError::AccessDenied("AlreadyConnected".into()));
+        }
+        let session = sessions
+            .get_mut(peer)
+            .ok_or(ProtocolError::InvalidField("missing login peer"))?;
+        let (role, verified) = self
+            .accounts
+            .complete(&self.auth_policy, &name, proof)
+            .map_err(|why| DispatchError::AccessDenied(why.into()))?;
+        let canonical = self.accounts.display_name(&name).unwrap_or(&name);
+        session.username = Some(canonical.to_owned());
+        session.account_role = role;
+        session.account_verified = verified;
+        session.checksum_verified = !self.auth_policy.requires_checksum();
+        session.state = SessionState::LoadingWorld;
+        info!(peer_id=peer.0,build=%TARGET_BUILD,"login accepted; sending spawn regions and connection details");
+        let mut out = self
+            .bootstrap
+            .iter()
+            .cloned()
+            .map(|frame| game(peer, frame))
+            .collect();
+        self.send_window(session, DataSection::ConnectionDetails, 0, &mut out)?;
+        Ok(out)
+    }
+
+    pub(super) fn poll_logins(&mut self, sessions: &mut SessionManager) -> Vec<ServerCommand> {
+        let mut out = Vec::new();
+        for CompletedLogin {
+            peer,
+            generation,
+            name,
+            admission,
+        } in self.login_jobs.finished()
+        {
+            if !sessions.get(peer).is_some_and(|s| {
+                s.session_generation == generation
+                    && matches!(
+                        s.state,
+                        SessionState::Authenticating | SessionState::Handshaking
+                    )
+                    && s.username.is_none()
+            }) {
+                continue;
+            }
+            match self.finish_login(sessions, peer, name, admission) {
+                Ok(commands) => out.extend(commands),
+                Err(error) => {
+                    if let Some(session) = sessions.get_mut(peer) {
+                        session.state = SessionState::Disconnecting;
+                    }
+                    let reason = match error {
+                        DispatchError::AccessDenied(reason) => reason,
+                        _ => "AccessDenied".into(),
+                    };
+                    info!(peer_id = peer.0, "account login rejected");
+                    out.extend(super::deny_login(peer, reason));
+                }
+            }
+        }
+        out
     }
 
     pub(super) fn handle_auth(
@@ -89,35 +162,45 @@ impl ProtocolHandler {
                     return Err(DispatchError::AccessDenied("AccessDenied".into()));
                 }
                 let name = login.username;
-                if name.is_empty()
-                    || !name
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
-                {
-                    return Err(DispatchError::AccessDenied("InvalidUsername".into()));
-                }
-                if sessions.iter().any(|s| {
-                    s.username
-                        .as_ref()
-                        .is_some_and(|used| used.eq_ignore_ascii_case(&name))
-                }) {
+                let generation = session.session_generation;
+                if self.login_jobs.contains(peer, generation) {
                     return Err(DispatchError::AccessDenied("AlreadyConnected".into()));
                 }
-                let session = sessions.get_mut(peer).ok_or_else(invalid)?;
-                session.username = Some(name);
-                session.state = SessionState::LoadingWorld;
-                info!(
-                    peer_id = peer.0, build = %TARGET_BUILD,
-                    "login accepted; sending spawn regions and connection details"
-                );
-                let mut out = self
-                    .bootstrap
-                    .iter()
-                    .cloned()
-                    .map(|frame| game(peer, frame))
-                    .collect();
-                self.send_window(session, DataSection::ConnectionDetails, 0, &mut out)?;
-                return Ok(out);
+                let attempt = self
+                    .accounts
+                    .prepare(&self.auth_policy, &name, login.password)
+                    .map_err(|why| DispatchError::AccessDenied(why.into()))?;
+                return match attempt {
+                    Attempt::Ready(proof) => self.finish_login(sessions, peer, name, proof),
+                    Attempt::Verify(work) => {
+                        self.login_jobs
+                            .submit(peer, generation, name, work)
+                            .map_err(|why| DispatchError::AccessDenied(why.into()))?;
+                        session.state = SessionState::Authenticating;
+                        Ok(Vec::new())
+                    }
+                };
+            }
+            CHECKSUM => {
+                if !self.auth_policy.requires_checksum()
+                    || session.checksum_verified
+                    || session.state != SessionState::LoadingWorld
+                    || session.loading != LoadingStage::Request(DataSection::PlayerVisited as u8)
+                {
+                    return Err(DispatchError::AccessDenied("AccessDenied".into()));
+                }
+                let ok = matches!(ChecksumPacket::decode(body,ChecksumSender::Client),Ok(ChecksumPacket::Totals { lua,script,animation })
+                    if self.auth_policy.matches_totals(&lua,&script,&animation));
+                if !ok {
+                    return Err(DispatchError::AccessDenied("AccessDenied".into()));
+                }
+                session.checksum_verified = true;
+                ChecksumPacket::Result {
+                    lua: true,
+                    script: true,
+                    animation: true,
+                }
+                .encode()?
             }
             LOAD_PLAYER_PROFILE => {
                 let slot = LoadPlayerProfileRequest::decode(body)?.slot;
@@ -208,6 +291,12 @@ impl ProtocolHandler {
             }
             REQUEST_DATA => match WorldDataRequest::decode(body)? {
                 WorldDataRequest::Request(section) => {
+                    if section == DataSection::PlayerVisited
+                        && self.auth_policy.requires_checksum()
+                        && !session.checksum_verified
+                    {
+                        return Err(DispatchError::AccessDenied("AccessDenied".into()));
+                    }
                     if session.loading != LoadingStage::Request(section as u8) {
                         return Err(invalid().into());
                     }
@@ -259,6 +348,9 @@ impl ProtocolHandler {
                 return Ok(result);
             }
             PLAYER_CONNECT => {
+                if self.auth_policy.requires_checksum() && !session.checksum_verified {
+                    return Err(DispatchError::AccessDenied("AccessDenied".into()));
+                }
                 let connect = PlayerConnectRequest::decode(body)?;
                 let player = session.appearance.as_ref().ok_or_else(invalid)?;
                 if session.state != SessionState::LoadingWorld
@@ -272,12 +364,12 @@ impl ProtocolHandler {
                 let username = session.username.clone().ok_or_else(invalid)?;
                 let pos = player.pos;
                 let mut out: Vec<_> = initial_chat()?.into_iter().map(|f| game(peer, f)).collect();
-                out.push(game(
-                    peer,
-                    ConnectedPlayerPacket::local(connect.slot, online_id, pos, &username)
-                        .encode()?,
-                ));
-                out.push(game(peer, PlayerRolePacket { online_id }.encode()?));
+                let role = super::admin::wire_role(session.account_role);
+                let mut local =
+                    ConnectedPlayerPacket::local(connect.slot, online_id, pos, &username);
+                local.role = role.clone();
+                out.push(game(peer, local.encode()?));
+                out.push(game(peer, PlayerRolePacket { online_id, role }.encode()?));
                 out.push(game(
                     peer,
                     ServerMapPacket {
@@ -290,6 +382,7 @@ impl ProtocolHandler {
                 out.push(game(peer, MetaDataPacket.encode()?));
                 let mut newcomer =
                     ConnectedPlayerPacket::remote(online_id, pos, &username, player)?;
+                newcomer.role = super::admin::wire_role(session.account_role);
                 newcomer.attachments = session.connected_attachments(world)?;
                 let newcomer = newcomer.encode()?;
                 if let Some(profile) = world.profile(&username) {
@@ -352,6 +445,7 @@ impl ProtocolHandler {
                         &entity.username,
                         other.appearance.as_ref().ok_or_else(invalid)?,
                     )?;
+                    existing.role = super::admin::wire_role(other.account_role);
                     existing.attachments = other.connected_attachments(world)?;
                     out.push(game(peer, existing.encode()?));
                     out.push(game(peer, Self::clothing_frame(other)?));

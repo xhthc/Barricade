@@ -1,16 +1,26 @@
 //! Multiplayer runtime driven by transport events.
 
+pub mod auth;
 pub mod chunks;
+#[path = "simulation/combat.rs"]
 mod combat;
+#[path = "runtime/config.rs"]
 pub mod config;
+#[path = "runtime/engine.rs"]
 pub mod engine;
 mod handler;
 pub mod item_factory;
+#[path = "runtime/rate_limit.rs"]
 pub mod rate_limit;
+#[path = "runtime/session.rs"]
 pub mod session;
+#[path = "runtime/spatial.rs"]
+mod spatial;
 pub mod storage;
+#[path = "runtime/transport.rs"]
 pub mod transport;
 pub mod world;
+#[path = "simulation/zombies.rs"]
 mod zombies;
 
 pub use transport::BoundServer;

@@ -180,9 +180,10 @@ impl ProtocolHandler {
         }
         if clothing_changed && let Some(actor) = sessions.get(pending.peer) {
             let frame = Self::clothing_frame(actor)?;
-            for s in sessions.in_world().filter(|s| {
-                super::player_sync::player_relevant(world, s.online_id, pending.online_id)
-            }) {
+            for s in sessions
+                .in_world()
+                .filter(|s| super::player_relevant(world, s.online_id, pending.online_id))
+            {
                 out.push(game(s.peer_id, frame.clone()));
             }
         }

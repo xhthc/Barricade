@@ -4,7 +4,7 @@ use barricade_core::{OnlineId, SquareCoord, WorldPos};
 use bytes::Bytes;
 
 use super::chunks::{LuaTable, read_table, write_table};
-use super::{MAX_ITEM_BLOB_BYTES, frame, packet_id, require};
+use super::{MAX_ITEM_BLOB_BYTES, WireRole, frame, packet_id, require};
 
 mod medical_body;
 use medical_body::read_body_part;
@@ -1368,50 +1368,6 @@ impl PlayerConnectRequest {
     }
 }
 
-fn user_role(w: &mut PacketWriter) -> Result<(), ProtocolError> {
-    write_text(w, "user")?;
-    write_text(w, "Have no capabilities.")?;
-    floats(w, &[0.9, 0.9, 0.9, 1.0])?;
-    w.write_i32_be(2000);
-    w.write_bytes(&[1, 1, 1]); // LoginOnServer, read-only
-    Ok(())
-}
-
-fn read_user_role(r: &mut PacketReader<'_>) -> Result<(), ProtocolError> {
-    let mut role = PacketWriter::new();
-    user_role(&mut role)?;
-    require(
-        r.read_bytes_exact(role.len())? == role.as_slice(),
-        "default player role",
-    )
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PlayerRolePacket {
-    pub online_id: OnlineId,
-}
-
-impl super::PacketDecode for PlayerRolePacket {
-    fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
-        let mut r = PacketReader::new(payload);
-        let online_id = OnlineId(r.read_i16_be()?);
-        require(online_id.0 >= 0, "online id")?;
-        read_user_role(&mut r)?;
-        r.ensure_eof()?;
-        Ok(Self { online_id })
-    }
-}
-
-impl PlayerRolePacket {
-    pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
-        require(self.online_id.0 >= 0, "online id")?;
-        let mut w = PacketWriter::new();
-        w.write_i16_be(self.online_id.0);
-        user_role(&mut w)?;
-        Ok(frame(packet_id::PLAYER_ROLE, w))
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct LocalPlayerClock {
     pub slot: u8,
@@ -1492,6 +1448,7 @@ pub struct ConnectedPlayerPacket {
     pub kind: ConnectedPlayerKind,
     pub online_id: OnlineId,
     pub bare_hands_id: i32,
+    pub role: WireRole,
     pub pos: WorldPos,
     pub username: String,
     pub display_name: String,
@@ -1514,6 +1471,7 @@ impl ConnectedPlayerPacket {
                 mod_data: Some(Vec::new()),
             }),
             online_id,
+            role: WireRole::user(),
             bare_hands_id: STARTER_ITEM_BASE.saturating_add(i32::from(online_id.0) * 128),
             pos,
             username: username.into(),
@@ -1561,7 +1519,7 @@ impl ConnectedPlayerPacket {
         }
         w.write_bytes(&[1, 1]); // Safety enabled, last value
         w.write_bytes(&[0; 12]); // Safety timers and empty cheat list
-        user_role(&mut w)?;
+        self.role.write(&mut w)?;
         w.write_u32_be(0); // Extra flags
         if let ConnectedPlayerKind::Remote(appearance) = &self.kind {
             write_strings(&mut w, &appearance.traits)?;
@@ -1631,7 +1589,7 @@ impl super::PacketDecode for ConnectedPlayerPacket {
             r.read_bytes_exact(2)? == [1, 1] && r.read_bytes_exact(12)? == [0; 12],
             "initial safety",
         )?;
-        read_user_role(&mut r)?;
+        let role = WireRole::read(&mut r)?;
         require(r.read_u32_be()? == 0, "extra info flags")?;
         if let ConnectedPlayerKind::Remote(appearance) = &mut kind {
             let n = r.read_u32_be()? as usize;
@@ -1673,6 +1631,7 @@ impl super::PacketDecode for ConnectedPlayerPacket {
             kind,
             online_id,
             bare_hands_id,
+            role,
             pos,
             username,
             display_name,

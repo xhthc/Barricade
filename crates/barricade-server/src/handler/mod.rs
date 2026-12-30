@@ -1,32 +1,40 @@
+#[path = "player_actions/actions.rs"]
 mod actions;
+mod admin;
+pub(crate) mod notices;
+pub(crate) use notices::{deny_login, kick, transport_auth_key};
 mod auth;
+#[path = "house_actions/barricades.rs"]
 mod barricades;
 mod chat;
 mod chunks;
 #[path = "house_actions/clothing.rs"]
 mod clothing;
+#[path = "simulation/combat.rs"]
 mod combat;
 #[path = "house_actions/curtains.rs"]
 mod curtains;
 mod delivery;
+#[path = "player_actions/hotbar.rs"]
 mod hotbar;
 #[path = "house_actions/house.rs"]
 mod house;
 #[path = "house_actions/house_replay.rs"]
 mod house_replay;
+#[path = "player_actions/inventory.rs"]
 mod inventory;
+#[path = "player_actions/medical.rs"]
 mod medical;
 mod player_sync;
 #[path = "house_actions/survival.rs"]
 mod survival;
 mod world_objects;
+#[path = "simulation/zombies.rs"]
 mod zombies;
 
 use actions::ScheduledActionKind;
-pub(crate) use player_sync::player_relevant;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
-use world_objects::door_sync;
 
 use barricade_core::{ChannelId, OnlineId, PeerId, Reliability, WorldPos};
 use barricade_formats::{ItemCatalog, LootTables};
@@ -41,7 +49,7 @@ use crate::config::{PvpSettings, ServerConfig};
 use crate::item_factory::ItemFactory;
 use crate::session::{SessionManager, SessionState};
 use crate::storage::StorageError;
-use crate::world::{ContainerKey, ItemId, WorldState};
+use crate::world::{ContainerKey, DoorKey, DoorState, ItemId, WorldState};
 
 fn tagged(def: &barricade_formats::ItemDef, tag: &str) -> bool {
     def.property("Tags").is_some_and(|s| {
@@ -97,6 +105,10 @@ struct PmChatRoom {
 }
 
 pub(crate) struct ProtocolHandler {
+    accounts: crate::auth::AccountStore,
+    auth_policy: crate::auth::AuthPolicy,
+    login_jobs: crate::auth::LoginJobs,
+    outfits: Option<barricade_formats::OutfitCatalog>,
     chunks: Box<dyn ChunkProvider>,
     loot_tables_override: Option<LootTables>,
     spawn: WorldPos,
@@ -110,6 +122,7 @@ pub(crate) struct ProtocolHandler {
     started: Instant,
     bootstrap: Vec<GamePacketFrame>,
     resources: Vec<Vec<Vec<GamePacketFrame>>>,
+    role_resources: [Vec<Vec<GamePacketFrame>>; 2],
     pending_data: HashMap<PeerId, (DataSection, usize)>,
     pending_chunks: HashMap<PeerId, Vec<ZipRequest>>,
     items: ItemFactory,
@@ -133,6 +146,48 @@ impl From<ProtocolError> for DispatchError {
     fn from(error: ProtocolError) -> Self {
         Self::Invalid(error)
     }
+}
+
+pub(crate) fn player_relevant(world: &WorldState, viewer: OnlineId, subject: OnlineId) -> bool {
+    world
+        .player(subject)
+        .and_then(|player| world.subscribers_for_chunk(player.chunk()))
+        .is_some_and(|ids| ids.contains(&viewer))
+}
+
+fn door_sync(
+    world: &WorldState,
+    key: DoorKey,
+    door: &DoorState,
+    parts: Vec<NetObjectRef>,
+) -> SyncIsoObjectPacket {
+    SyncIsoObjectPacket {
+        square: key.square,
+        object_index: world.wire_object_index(key.square, door.object_index),
+        is_open: door.is_open,
+        locked: door.is_locked,
+        locked_by_key: false,
+        was_trying_toggle_locked_door: false,
+        was_trying_toggle_barricaded_door: false,
+        health: door.health,
+        last_player_online_id: door.last_actor.map_or(-1, |id| id.0),
+        parts,
+    }
+}
+
+fn resource_frames(parts: Vec<WorldDataChunk>) -> Result<Vec<Vec<GamePacketFrame>>, ProtocolError> {
+    let mut windows = Vec::new();
+    let mut frames = Vec::new();
+    for part in parts {
+        frames.push(part.encode()?);
+        if part.ends_window() {
+            windows.push(std::mem::take(&mut frames));
+        }
+    }
+    if !frames.is_empty() {
+        windows.push(frames);
+    }
+    Ok(windows)
 }
 
 impl ProtocolHandler {
@@ -211,19 +266,35 @@ impl ProtocolHandler {
             _ => 1.0,
         };
         info!(preset = %sandbox.preset, options = sandbox.wire_entries().len(), day_seconds, stats_decrease, "loaded sandbox");
-        let details = connection_details_with_options(
-            &config.server_name,
-            config.max_players,
-            items.next_dict_info_id(),
-            items.wire_dict_entries()?,
-            ConnectionOptions {
-                preset: &sandbox.preset,
-                sandbox: &sandbox.wire_entries().collect::<Vec<_>>(),
-                pvp: pvp.enabled,
-                safety_system: pvp.safety,
-                safety_disconnect_delay: pvp.disconnect_delay,
-            },
-        )?;
+        let wire_sandbox: Vec<_> = sandbox.wire_entries().collect();
+        let details_for = |role: &WireRole| {
+            connection_details_with_options(
+                &config.server_name,
+                config.max_players,
+                items.next_dict_info_id(),
+                items.wire_dict_entries()?,
+                ConnectionOptions {
+                    preset: &sandbox.preset,
+                    sandbox: &wire_sandbox,
+                    pvp: pvp.enabled,
+                    do_lua_checksum: config.do_lua_checksum,
+                    role,
+                    safety_system: pvp.safety,
+                    safety_disconnect_delay: pvp.disconnect_delay,
+                },
+            )
+        };
+        let details = details_for(&WireRole::user())?;
+        let role_resources = [
+            resource_frames(WorldDataChunk::split(
+                DataSection::ConnectionDetails,
+                details_for(&admin::wire_role(crate::auth::AccountRole::Moderator))?,
+            )?)?,
+            resource_frames(WorldDataChunk::split(
+                DataSection::ConnectionDetails,
+                details_for(&admin::wire_role(crate::auth::AccountRole::Admin))?,
+            )?)?,
+        ];
         let bootstrap = ServerBootstrapChunk::vanilla()
             .filter(|region| config.game_dir.is_none() || region.index == 1)
             .map(|mut region| {
@@ -250,20 +321,21 @@ impl ProtocolHandler {
             } else {
                 initial_resource(section)?
             };
-            let mut windows = Vec::new();
-            let mut frames = Vec::new();
-            for part in WorldDataChunk::split(section, bytes)? {
-                frames.push(part.encode()?);
-                if part.ends_window() {
-                    windows.push(std::mem::take(&mut frames));
-                }
-            }
-            if !frames.is_empty() {
-                windows.push(frames);
-            }
-            resources.push(windows);
+            resources.push(resource_frames(WorldDataChunk::split(section, bytes)?)?);
         }
+        let outfits = config
+            .game_dir
+            .as_deref()
+            .map(|dir| barricade_formats::OutfitCatalog::load_from_game_dir(dir, items.catalog()))
+            .transpose()?;
+        let accounts =
+            crate::auth::AccountStore::open(&config.save_dir).map_err(StorageError::from)?;
+        let auth_policy = config.auth_policy()?;
         Ok(Self {
+            accounts,
+            auth_policy,
+            login_jobs: Default::default(),
+            outfits,
             chunks,
             loot_tables_override: None,
             max_players: config.max_players as i32,
@@ -277,6 +349,7 @@ impl ProtocolHandler {
             started: Instant::now(),
             bootstrap,
             resources,
+            role_resources,
             pending_data: HashMap::new(),
             pending_chunks: HashMap::new(),
             items,
@@ -291,6 +364,23 @@ impl ProtocolHandler {
                 .zombies_enabled
                 .then(|| zombies::Replication::new(config.max_active_zombies, sandbox)),
         })
+    }
+
+    fn resource_windows(
+        &self,
+        session: &crate::session::PeerSession,
+        section: DataSection,
+    ) -> Result<&Vec<Vec<GamePacketFrame>>, ProtocolError> {
+        if section == DataSection::ConnectionDetails && session.account_verified {
+            match session.account_role {
+                crate::auth::AccountRole::Moderator => return Ok(&self.role_resources[0]),
+                crate::auth::AccountRole::Admin => return Ok(&self.role_resources[1]),
+                crate::auth::AccountRole::User => {}
+            }
+        }
+        self.resources
+            .get(section as usize)
+            .ok_or(ProtocolError::InvalidField("resource section"))
     }
 
     pub(crate) fn set_chunk_provider(&mut self, provider: impl ChunkProvider + 'static) {
@@ -350,6 +440,7 @@ impl ProtocolHandler {
     ) -> Vec<ServerCommand> {
         let mut out = Vec::new();
 
+        out.extend(self.poll_logins(sessions));
         self.flush_chunks(sessions, world, &mut out);
 
         let due_tx: Vec<_> = self
@@ -420,7 +511,8 @@ impl ProtocolHandler {
             return Ok(Vec::new());
         }
         let reply = match frame.id {
-            PLAYER_HIT
+            WORLD_SOUND
+            | PLAYER_HIT
             | ZOMBIE_HIT_PLAYER
             | ZOMBIE_HIT_THUMPABLE
             | ATTACK_COLLISION_CHECK
@@ -456,8 +548,8 @@ impl ProtocolHandler {
                 }
                 .encode()?
             }
-            LOGIN | LOAD_PLAYER_PROFILE | LOGIN_QUEUE_REQUEST | REQUEST_DATA | CREATE_PLAYER
-            | PLAYER_CONNECT | LOGIN_QUEUE_DONE => {
+            CHECKSUM | LOGIN | LOAD_PLAYER_PROFILE | LOGIN_QUEUE_REQUEST | REQUEST_DATA
+            | CREATE_PLAYER | PLAYER_CONNECT | LOGIN_QUEUE_DONE => {
                 return self.handle_auth(sessions, world, peer, frame);
             }
             ISO_REGION_CLIENT_REQUEST_FULL_UPDATE
@@ -477,6 +569,13 @@ impl ProtocolHandler {
             | PLAYER_UPDATE_RELIABLE
             | PLAYER_UPDATE_UNRELIABLE => {
                 return self.handle_player_sync(sessions, world, peer, frame);
+            }
+            RECEIVE_COMMAND
+            | NETWORK_USER_ACTION
+            | BAN_UNBAN_USER_ACTION
+            | TELEPORT_USER_ACTION
+            | TELEPORT_TO_HIM_USER_ACTION => {
+                return self.handle_admin(sessions, world, peer, frame);
             }
             GAME_CHARACTER_ATTACHED_ITEM => {
                 return self.handle_hotbar_sync(peer, body, sessions, world);
@@ -710,6 +809,15 @@ mod tests {
         )
         .unwrap();
         std::fs::write(&file, "module Base { item SyntheticItem { Weight = 1, } }").unwrap();
+        // This synthetic game root still needs the required outfit input. No
+        // zombies are spawned by this test; the valid empty catalog is sufficient.
+        let clothing = dir.0.join("media/clothing");
+        std::fs::create_dir_all(clothing.join("clothingItems")).unwrap();
+        std::fs::write(
+            clothing.join("clothing.xml"),
+            "<outfitManager></outfitManager>",
+        )
+        .unwrap();
         let config = ServerConfig {
             game_dir: Some(dir.0.clone()),
             ..ServerConfig::default()

@@ -13,10 +13,16 @@ use tokio::time::{self, Interval, MissedTickBehavior};
 
 use crate::config::DEFAULT_WORLD_SEED;
 
+#[path = "world/house/barricades.rs"]
 pub(crate) mod barricades;
 mod character;
+#[path = "world/house/curtains.rs"]
 pub(crate) mod curtains;
+#[path = "world/house/house_objects.rs"]
 mod house_objects;
+mod loot_match;
+use loot_match::container_loot_seed;
+pub use loot_match::{match_container_room, match_container_room_exact};
 mod storage_codec;
 pub(crate) mod survival;
 pub use barricades::{MapObjectSpec, TreeSpec};
@@ -24,6 +30,7 @@ pub(crate) use house_objects::{AppendedObject, HouseObjectKey};
 pub use survival::SurvivalState;
 mod damage;
 mod doors;
+mod outfit_items;
 mod transfers;
 pub(crate) use damage::{CorpsePose, CorpseRecord, HealthChange};
 pub(crate) mod snapshot;
@@ -81,6 +88,8 @@ impl ServerClock {
         self.interval.tick().await;
     }
 }
+
+mod residents;
 
 pub type ChunkInterest = HashSet<ChunkCoord>;
 
@@ -472,6 +481,7 @@ pub struct WorldState {
     next_dict_info_id: i16,
     players: HashMap<OnlineId, PlayerEntity>,
     chunk_subscribers: HashMap<ChunkCoord, HashSet<OnlineId>>,
+    resident_counts: residents::ResidentCounts,
     registered_chunks: HashSet<ChunkCoord>,
     seeded_loot_chunks: BTreeSet<(i32, i32)>,
     containers: HashMap<ContainerKey, String>,
@@ -485,6 +495,7 @@ pub struct WorldState {
     curtains: curtains::CurtainsState,
     barricades: barricades::BarricadeStore,
     survival_items: BTreeMap<ItemId, survival::SurvivalItem>,
+    outfit_items: BTreeMap<ItemId, outfit_items::OutfitVisual>,
     profiles: BTreeMap<String, PlayerProfile>,
     profile_names: Vec<String>,
     items: BTreeMap<ItemId, ItemRecord>,
@@ -507,6 +518,7 @@ impl Default for WorldState {
             next_dict_info_id: 0,
             players: HashMap::new(),
             chunk_subscribers: HashMap::new(),
+            resident_counts: Default::default(),
             registered_chunks: HashSet::new(),
             seeded_loot_chunks: BTreeSet::new(),
             containers: HashMap::new(),
@@ -520,6 +532,7 @@ impl Default for WorldState {
             curtains: Default::default(),
             barricades: Default::default(),
             survival_items: BTreeMap::new(),
+            outfit_items: BTreeMap::new(),
             profiles: BTreeMap::new(),
             profile_names: Vec::new(),
             items: BTreeMap::new(),
@@ -778,21 +791,21 @@ impl WorldState {
             self.changed();
             (username, pos)
         };
-        self.players.insert(
+        let player = PlayerEntity {
             online_id,
-            PlayerEntity {
-                online_id,
-                peer_id,
-                username: canonical_username,
-                pos,
-                loaded_chunks: HashSet::new(),
-            },
-        );
+            peer_id,
+            username: canonical_username,
+            pos,
+            loaded_chunks: HashSet::new(),
+        };
+        self.resident_counts.enter(player.chunk());
+        self.players.insert(online_id, player);
         true
     }
 
     pub fn despawn_player(&mut self, id: OnlineId) -> Option<PlayerEntity> {
         let player = self.players.remove(&id)?;
+        self.resident_counts.leave(player.chunk());
         if let Some(profile) = self.profile(&player.username) {
             self.rebind_inventory(ContainerKey::PlayerInventory(id), profile.offline_key);
         }
@@ -826,10 +839,20 @@ impl WorldState {
                 return false;
             };
             profile.last_pos = pos;
+            let old = player.chunk();
             player.pos = pos;
+            let new = player.chunk();
+            if new != old {
+                self.resident_counts.leave(old);
+                self.resident_counts.enter(new);
+            }
             self.changed();
         }
         true
+    }
+
+    pub(crate) fn residents_in(&self, chunk: ChunkCoord) -> usize {
+        self.resident_counts.get(chunk)
     }
 
     pub fn set_chunk_interest(
@@ -842,8 +865,8 @@ impl WorldState {
             return false;
         };
         if interested {
-            player.loaded_chunks.insert(chunk);
-            self.chunk_subscribers.entry(chunk).or_default().insert(id)
+            player.loaded_chunks.insert(chunk)
+                && self.chunk_subscribers.entry(chunk).or_default().insert(id)
         } else if player.loaded_chunks.remove(&chunk) {
             self.unsubscribe(id, chunk);
             true
@@ -863,11 +886,12 @@ impl WorldState {
                 wanted.insert(ChunkCoord { x, y });
             }
         }
+        let added: Vec<_> = wanted.difference(&player.loaded_chunks).copied().collect();
         let removed: Vec<_> = player.loaded_chunks.difference(&wanted).copied().collect();
         for chunk in removed {
             self.set_chunk_interest(id, chunk, false);
         }
-        for chunk in wanted {
+        for chunk in added {
             self.set_chunk_interest(id, chunk, true);
         }
     }
@@ -1773,8 +1797,17 @@ impl WorldState {
         self.unindex_item(item_id, expected_container);
         self.ammo.remove(&item_id);
         self.survival_items.remove(&item_id);
+        self.outfit_items.remove(&item_id);
         self.changed();
         Ok(removed)
+    }
+
+    pub(crate) fn wear_item(&mut self, id: ItemId) -> Option<u16> {
+        let item = self.items.get_mut(&id)?;
+        item.condition = item.condition.checked_sub(1)?;
+        let c = item.condition;
+        self.changed();
+        Some(c)
     }
 
     pub fn get_item(&self, item_id: ItemId) -> Option<&ItemRecord> {
@@ -1935,64 +1968,4 @@ fn double_door_offsets(north: bool, open: bool) -> [(i32, i32); 4] {
         (false, false) => [(0, 0), (0, -1), (0, -2), (0, -3)],
         (false, true) => [(0, 0), (1, 0), (1, -3), (0, -3)],
     }
-}
-
-/// Uses the exact per-square room when available, otherwise [`match_container_room`].
-#[must_use]
-pub fn match_container_room_exact<'a>(
-    container: &ExtractedContainer,
-    square_rooms: &'a HashMap<SquareCoord, String>,
-    rooms: &'a [ExtractedRoom],
-    loot_tables: Option<&LootTables>,
-) -> &'a str {
-    if let Some(exact) = square_rooms.get(&container.square)
-        && !exact.is_empty()
-    {
-        return exact.as_str();
-    }
-    match_container_room(container, rooms, loot_tables)
-}
-
-/// Prefers an explicit loot entry, then the largest room on this floor, then the lowest room ID.
-#[must_use]
-pub fn match_container_room<'a>(
-    container: &ExtractedContainer,
-    rooms: &'a [ExtractedRoom],
-    loot_tables: Option<&LootTables>,
-) -> &'a str {
-    rooms
-        .iter()
-        .filter(|room| room.z == container.square.z && !room.name.is_empty())
-        .max_by_key(|room| {
-            let exact = loot_tables.is_some_and(|tables| {
-                has_exact_room_container(tables, &room.name, &container.container_type)
-            });
-            (exact, room.square_count, std::cmp::Reverse(room.room_id))
-        })
-        .map_or("all", |room| room.name.as_str())
-}
-
-fn has_exact_room_container(tables: &LootTables, room: &str, container: &str) -> bool {
-    if tables
-        .rooms
-        .contains_key(&(room.to_owned(), container.to_owned()))
-    {
-        return true;
-    }
-    let room_lc = room.to_ascii_lowercase();
-    let container_lc = container.to_ascii_lowercase();
-    (room_lc != room || container_lc != container)
-        && tables.rooms.contains_key(&(room_lc, container_lc))
-}
-
-fn container_loot_seed(world_seed: u64, container: &ExtractedContainer) -> u64 {
-    let mut x = world_seed
-        ^ (u64::from(container.square.x as u32) << 32)
-        ^ u64::from(container.square.y as u32);
-    x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(
-        (u64::from(container.square.z as u8) << 32)
-            | (u64::from(container.obj_index) << 16)
-            | u64::from(container.index),
-    );
-    barricade_formats::loot::mix64(x)
 }

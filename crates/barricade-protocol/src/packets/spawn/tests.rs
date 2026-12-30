@@ -1,5 +1,5 @@
 use super::*;
-use crate::packets::PacketDecode;
+use crate::packets::{PacketDecode, PlayerRolePacket};
 
 const POS: WorldPos = WorldPos {
     x: 17.5,
@@ -334,7 +334,12 @@ fn join_distinguishes_local_clock_from_remote_appearance() {
             assert!(ConnectedPlayerPacket::decode(&frame.payload[..n]).is_err());
         }
     }
-    let role = PlayerRolePacket { online_id: id }.encode().unwrap();
+    let role = PlayerRolePacket {
+        online_id: id,
+        role: WireRole::user(),
+    }
+    .encode()
+    .unwrap();
     assert_eq!(role.payload.len(), 54);
     assert!(PlayerRolePacket::decode(&role.payload[..53]).is_err());
     let mut bad = role.payload.to_vec();

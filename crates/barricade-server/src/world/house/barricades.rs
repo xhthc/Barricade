@@ -319,13 +319,6 @@ impl WorldState {
             .and_then(|n| self.next_item_id.checked_add(n))
             .is_some_and(|end| end <= i32::MAX as u64 + 1)
     }
-    pub(crate) fn wear_axe(&mut self, id: super::ItemId) -> Option<u16> {
-        let item = self.items.get_mut(&id)?;
-        item.condition = item.condition.checked_sub(1)?;
-        let c = item.condition;
-        self.changed();
-        Some(c)
-    }
     fn opening_north(&self, key: ObjectKey) -> Option<bool> {
         self.window_state(key).map(|w| w.north).or_else(|| {
             let k = self.door_for_object(key.square, key.object_index)?;

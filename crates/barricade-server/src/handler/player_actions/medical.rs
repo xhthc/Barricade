@@ -1,5 +1,5 @@
 //! First aid: resolve the patient and inventory again at completion.
-use super::player_sync::player_relevant;
+use super::player_relevant;
 use super::{ProtocolHandler, ServerCommand, game, tagged};
 use crate::session::{SessionManager, SessionState};
 use crate::world::{ContainerKey, ItemId, WorldState};

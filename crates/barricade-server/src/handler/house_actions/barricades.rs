@@ -435,7 +435,7 @@ impl ProtocolHandler {
         if let Some(f) = equip {
             for v in sessions
                 .in_world()
-                .filter(|p| super::player_sync::player_relevant(world, p.online_id, actor))
+                .filter(|p| super::player_relevant(world, p.online_id, actor))
             {
                 out.push(game(v.peer_id, f.clone()))
             }
@@ -536,7 +536,7 @@ impl ProtocolHandler {
             .saturating_mul(2)
             .saturating_add(weapon_skill + maintenance / 2);
         if seed.is_multiple_of(chance)
-            && let Some(condition) = world.wear_axe(id)
+            && let Some(condition) = world.wear_item(id)
         {
             let mut pkt = SyncItemFieldsPacket::plain(
                 actor.0,

@@ -1,6 +1,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
+#[path = "zombie_hearing.rs"]
+mod hearing;
+
 use barricade_core::{ChunkCoord, OnlineId, PeerId, WorldPos};
 use barricade_protocol::packet_id::*;
 use barricade_protocol::packets::*;
@@ -20,11 +23,13 @@ struct View {
     visible: BTreeSet<ZombieId>,
     owned: Vec<i16>,
     refreshed: Duration,
+    last_snapshot: HashMap<ZombieId, Duration>,
 }
 
 pub(super) struct Replication {
     authority: ZombieAuthorityManager,
     last_hit: HashMap<ZombieId, u64>,
+    heard: HashMap<ZombieId, (barricade_core::SquareCoord, Duration)>,
     capacity: usize,
     density: f32,
     toughness: Option<i32>,
@@ -33,7 +38,7 @@ pub(super) struct Replication {
     views: HashMap<PeerId, View>,
 }
 
-fn record(entity: ZombieEntity) -> ZombiePacketRecord {
+fn record(entity: ZombieEntity, goal: Option<barricade_core::SquareCoord>) -> ZombiePacketRecord {
     ZombiePacketRecord {
         zombie_id: entity.id.0,
         x: entity.pos.x,
@@ -41,6 +46,7 @@ fn record(entity: ZombieEntity) -> ZombiePacketRecord {
         z: (entity.pos.z != 0).then_some(entity.pos.z),
         outfit: entity.outfit_id,
         health: entity.health,
+        goal: goal.map(|p| ZombieGoal::Sound([p.x as f32, p.y as f32, f32::from(p.z)])),
         walk: entity.walk_type,
         facing: entity.facing,
         state: (entity.state != 0).then_some(entity.state),
@@ -66,7 +72,8 @@ fn zombie_attack_interval_is_per_entity() {
     };
     let first = z.authority.spawn_zombie(pos, 1).unwrap();
     let second = z.authority.spawn_zombie(pos, 2).unwrap();
-    z.record_hit(first, 10);
+    assert!(z.try_contact::<()>(first, 9, None, |_, _| None).is_none());
+    assert!(z.try_contact(first, 10, None, |_, _| Some(())).is_some());
     for now in [10, 410, 1009] {
         assert!(z.attacker(first, now).is_none(), "{now}");
         assert!(z.attacker(second, now).is_some());
@@ -78,12 +85,16 @@ fn sync(
     peer: PeerId,
     entities: &[ZombieEntity],
     id: PacketId,
+    heard: &HashMap<ZombieId, (barricade_core::SquareCoord, Duration)>,
 ) -> Result<ServerCommand, ProtocolError> {
     let packet = ZombieSynchronizationPacket {
         neighbor: entities
             .iter()
             .any(|e| e.owner_peer.is_some_and(|owner| owner != peer)),
-        records: entities.iter().copied().map(record).collect(),
+        records: entities
+            .iter()
+            .map(|e| record(*e, heard.get(&e.id).map(|(p, _)| *p)))
+            .collect(),
     };
     Ok(game(peer, packet.encode(id)?))
 }
@@ -94,6 +105,7 @@ impl Replication {
         Self {
             authority: ZombieAuthorityManager::default(),
             last_hit: HashMap::new(),
+            heard: HashMap::new(),
             capacity,
             density: factor("ZombieConfig.PopulationMultiplier")
                 * factor("ZombieConfig.PopulationStartMultiplier"),
@@ -110,7 +122,7 @@ impl Replication {
         tx
     }
 
-    pub(super) fn attacker(&self, id: ZombieId, now: u64) -> Option<ZombieEntity> {
+    fn attacker(&self, id: ZombieId, now: u64) -> Option<ZombieEntity> {
         if self
             .last_hit
             .get(&id)
@@ -121,7 +133,7 @@ impl Replication {
         self.authority.snapshot(id)
     }
 
-    pub(super) fn surrounding_thumpers(&self, owner: PeerId, pos: WorldPos) -> i32 {
+    fn surrounding_thumpers(&self, owner: PeerId, pos: WorldPos) -> i32 {
         // IsoMovingObject.getSurroundingThumpers counts horizontal distance, including self.
         self.authority
             .relevant_ids(owner)
@@ -130,8 +142,21 @@ impl Replication {
             .count() as i32
     }
 
-    pub(super) fn record_hit(&mut self, id: ZombieId, now: u64) {
+    /// Commit the per-zombie contact cooldown only when the authoritative contact succeeds.
+    /// A thump also needs the nearby crowd count; bites do not scan that crowd.
+    pub(super) fn try_contact<T>(
+        &mut self,
+        id: ZombieId,
+        now: u64,
+        thumper_owner: Option<PeerId>,
+        apply: impl FnOnce(ZombieEntity, i32) -> Option<T>,
+    ) -> Option<T> {
+        let zombie = self.attacker(id, now)?;
+        let surrounding =
+            thumper_owner.map_or(0, |peer| self.surrounding_thumpers(peer, zombie.pos));
+        let effect = apply(zombie, surrounding)?;
         self.last_hit.insert(id, now);
+        Some(effect)
     }
 
     pub(super) fn target(&self, peer: PeerId, id: ZombieId) -> Option<ZombieEntity> {
@@ -144,6 +169,7 @@ impl Replication {
         let mut zombie = self.authority.snapshot(id)?;
         if crate::combat::damage_zombie(&mut zombie, amount)? {
             self.last_hit.remove(&id);
+            self.heard.remove(&id);
         }
         self.authority.set_health(id, zombie.health);
         Some(zombie)
@@ -208,7 +234,22 @@ impl Replication {
         world: &mut WorldState,
         out: &mut Vec<ServerCommand>,
     ) -> Result<(), ProtocolError> {
-        let peers = sessions
+        self.heard.retain(|_, (_, until)| elapsed < *until);
+        let peers = Self::participants(sessions, world);
+        self.authority
+            .update_authority(elapsed.as_millis() as u64, peers);
+        self.apply_events(sessions, world, out)?;
+        for session in sessions.in_world() {
+            self.sync_view(session.peer_id, elapsed, out)?;
+        }
+        Ok(())
+    }
+
+    fn participants<'a>(
+        sessions: &'a SessionManager,
+        world: &'a WorldState,
+    ) -> impl Iterator<Item = ZombiePeer> + 'a {
+        sessions
             .in_world()
             .filter(|s| !s.character.dead)
             .filter_map(|s| {
@@ -218,9 +259,15 @@ impl Replication {
                     pos: world.player(s.online_id)?.pos,
                     relevant_range: super::CHUNK_GRID_WIDTH / 2 + 2,
                 })
-            });
-        self.authority
-            .update_authority(elapsed.as_millis() as u64, peers);
+            })
+    }
+
+    fn apply_events(
+        &mut self,
+        sessions: &SessionManager,
+        world: &mut WorldState,
+        out: &mut Vec<ServerCommand>,
+    ) -> Result<(), ProtocolError> {
         if let Some(events) = &mut self.combat {
             for _ in 0..events.len() {
                 let Ok(event) = events.try_recv() else { break };
@@ -247,6 +294,7 @@ impl Replication {
                     }
                     ZombieEvent::Died(id) => {
                         self.authority.died(id);
+                        self.heard.remove(&id);
                         self.last_hit.remove(&id);
                     }
                     ZombieEvent::Slow {
@@ -275,36 +323,63 @@ impl Replication {
                 }
             }
         }
-        for session in sessions.in_world() {
-            let peer = session.peer_id;
-            let view = self.views.entry(peer).or_default();
-            let visible: BTreeSet<_> = self.authority.relevant_ids(peer).collect();
-            let removed: Vec<_> = view.visible.difference(&visible).map(|id| id.0).collect();
-            if !removed.is_empty() {
-                out.push(game(
-                    peer,
-                    ZombieDeleteOnClientPacket { ids: removed }.encode()?,
-                ));
+        Ok(())
+    }
+
+    fn sync_view(
+        &mut self,
+        peer: PeerId,
+        elapsed: Duration,
+        out: &mut Vec<ServerCommand>,
+    ) -> Result<(), ProtocolError> {
+        let view = self.views.entry(peer).or_default();
+        let visible: BTreeSet<_> = self.authority.relevant_ids(peer).collect();
+        let removed: Vec<_> = view.visible.difference(&visible).map(|id| id.0).collect();
+        if !removed.is_empty() {
+            out.push(game(
+                peer,
+                ZombieDeleteOnClientPacket { ids: removed }.encode()?,
+            ));
+        }
+        let owned: Vec<_> = self.authority.owner_ids(peer).map(|id| id.0).collect();
+        if view.owned != owned
+            || (!owned.is_empty()
+                && elapsed.saturating_sub(view.refreshed) >= Duration::from_secs(3))
+        {
+            // A former observer needs fresh state before it can simulate its new authority.
+            for &id in &owned {
+                if view.owned.binary_search(&id).is_err() {
+                    view.last_snapshot.remove(&ZombieId(id));
+                }
             }
-            let owned: Vec<_> = self.authority.owner_ids(peer).map(|id| id.0).collect();
-            if view.owned != owned
-                || (!owned.is_empty()
-                    && elapsed.saturating_sub(view.refreshed) >= Duration::from_secs(3))
+            let packet = ZombieListPacket { ids: owned };
+            out.push(game(peer, packet.encode()?));
+            view.owned = packet.ids;
+            view.refreshed = elapsed;
+        }
+        view.last_snapshot.retain(|id, _| visible.contains(id));
+        // Include observers, not just owners. A 3s refresh leaves 500ms for scheduler jitter.
+        // Client requests are still budgeted; they cannot starve the periodic snapshot.
+        let mut snapshots = self.authority.drain_requests(peer);
+        for z in &snapshots {
+            view.last_snapshot.insert(z.id, elapsed);
+        }
+        for &id in &visible {
+            if heartbeat_due(view.last_snapshot.get(&id).copied(), elapsed)
+                && let Some(z) = self.authority.snapshot(id)
             {
-                let packet = ZombieListPacket { ids: owned };
-                out.push(game(peer, packet.encode()?));
-                self.authority
-                    .queue_requests(peer, packet.ids.iter().copied().map(ZombieId));
-                view.owned = packet.ids;
-                view.refreshed = elapsed;
+                snapshots.push(z);
+                view.last_snapshot.insert(id, elapsed);
             }
-            self.authority
-                .queue_requests(peer, visible.difference(&view.visible).copied());
-            view.visible = visible;
-            let snapshots = self.authority.drain_requests(peer);
-            if !snapshots.is_empty() {
-                out.push(sync(peer, &snapshots, ZOMBIE_SYNCHRONIZATION_RELIABLE)?);
-            }
+        }
+        view.visible = visible;
+        for batch in snapshots.chunks(300) {
+            out.push(sync(
+                peer,
+                batch,
+                ZOMBIE_SYNCHRONIZATION_RELIABLE,
+                &self.heard,
+            )?);
         }
         Ok(())
     }
@@ -441,6 +516,13 @@ impl Replication {
                         .encode()?,
                     ));
                 }
+                if z.target.is_some()
+                    || self.heard.get(&id).is_some_and(|(p, _)| {
+                        (p.x as f32 - z.pos.x).hypot(p.y as f32 - z.pos.y) < 1.0
+                    })
+                {
+                    self.heard.remove(&id);
+                }
                 accepted.push(z);
             }
         }
@@ -453,7 +535,7 @@ impl Replication {
                 .filter(|z| self.authority.relevant(other, z.pos))
                 .collect();
             for batch in updates.chunks(300) {
-                out.push(sync(other, batch, opcode)?);
+                out.push(sync(other, batch, opcode, &self.heard)?);
             }
             for (pos, control) in &targets {
                 if self.authority.relevant(other, *pos) {
@@ -463,4 +545,20 @@ impl Replication {
         }
         Ok(out)
     }
+}
+
+fn heartbeat_due(last: Option<Duration>, now: Duration) -> bool {
+    last.is_none_or(|last| now.saturating_sub(last) >= Duration::from_secs(3))
+}
+
+#[test]
+fn stationary_zombie_deadline_uses_monotonic_time_not_visible_movement() {
+    let last = Duration::from_secs(8);
+    assert!(heartbeat_due(None, Duration::ZERO));
+    assert!(!heartbeat_due(Some(last), Duration::from_secs(3)));
+    assert!(!heartbeat_due(
+        Some(last),
+        last + Duration::from_millis(2999)
+    ));
+    assert!(heartbeat_due(Some(last), last + Duration::from_secs(3)));
 }

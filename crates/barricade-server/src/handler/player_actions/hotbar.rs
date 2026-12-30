@@ -5,7 +5,7 @@ use barricade_protocol::packets::{
 };
 use barricade_protocol::{GamePacketFrame, ProtocolError};
 
-use super::player_sync::player_relevant;
+use super::player_relevant;
 use super::{DispatchError, ProtocolHandler, ServerCommand, game};
 use crate::session::{PeerSession, SessionManager};
 use crate::world::{ContainerKey, HotbarAttachment, ItemId, WorldState};

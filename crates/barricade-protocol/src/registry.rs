@@ -65,13 +65,51 @@ impl PacketRegistry {
         use crate::packet_id::*;
         use crate::packets::{
             LoginRequest, MAX_REGION_BYTES, MAX_ZOMBIE_BATCH_BYTES, PingProbePacket,
-            PlayerHealthPacket, PlayerStatsPacket, ZombieDeleteOnClientPacket, ZombieListPacket,
-            ZombieRequestPacket,
+            PlayerHealthPacket, PlayerRolePacket, PlayerStatsPacket, ZombieDeleteOnClientPacket,
+            ZombieListPacket, ZombieRequestPacket,
         };
         use AuthPolicy::{AuthenticatedOnly, InWorldOnly, PreAuthAllowed};
         use DirectionPolicy::{Bidirectional, ClientToServerOnly, ServerToClientOnly};
         let mut registry = Self::new(allow_unknown);
         for (id, name, direction, max_payload_bytes, rate_cost) in [
+            (CHECKSUM, "Checksum", Bidirectional, 392, 3),
+            (WORLD_SOUND, "WorldSound", Bidirectional, 36, 3),
+            (
+                RECEIVE_COMMAND,
+                "ReceiveCommand",
+                ClientToServerOnly,
+                514,
+                4,
+            ),
+            (
+                NETWORK_USER_ACTION,
+                "NetworkUserAction",
+                ClientToServerOnly,
+                325,
+                4,
+            ),
+            (
+                BAN_UNBAN_USER_ACTION,
+                "BanUnbanUserAction",
+                ClientToServerOnly,
+                325,
+                4,
+            ),
+            (
+                TELEPORT_USER_ACTION,
+                "TeleportUserAction",
+                ClientToServerOnly,
+                325,
+                4,
+            ),
+            (
+                TELEPORT_TO_HIM_USER_ACTION,
+                "TeleportToHimUserAction",
+                ClientToServerOnly,
+                325,
+                4,
+            ),
+            (TELEPORT, "Teleport", ServerToClientOnly, 14, 1),
             (
                 LOGIN,
                 "Login",
@@ -168,7 +206,13 @@ impl PacketRegistry {
                 65536,
                 1,
             ),
-            (PLAYER_ROLE, "PlayerRole", ServerToClientOnly, 54, 1),
+            (
+                PLAYER_ROLE,
+                "PlayerRole",
+                ServerToClientOnly,
+                PlayerRolePacket::MAX_BYTES,
+                1,
+            ),
             (
                 INIT_PLAYER_CHAT,
                 "InitPlayerChat",
@@ -475,7 +519,8 @@ impl PacketRegistry {
         ] {
             let auth = match id {
                 LOGIN | ACCESS_DENIED | PING => PreAuthAllowed,
-                LOGIN_QUEUE_REQUEST
+                CHECKSUM
+                | LOGIN_QUEUE_REQUEST
                 | KICKED
                 | LOGIN_QUEUE_DONE
                 | LOAD_PLAYER_PROFILE

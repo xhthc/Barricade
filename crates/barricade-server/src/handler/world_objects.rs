@@ -5,7 +5,7 @@ use tracing::debug;
 
 use super::{DispatchError, ProtocolHandler, ServerCommand, can_access, game, within_reach};
 use crate::session::SessionManager;
-use crate::world::{ContainerKey, DoorKey, DoorState, ObjectKey, WorldState};
+use crate::world::{ContainerKey, ObjectKey, WorldState};
 
 impl ProtocolHandler {
     pub(super) fn handle_client_command(
@@ -210,7 +210,7 @@ impl ProtocolHandler {
     }
 
     pub(super) fn handle_smash_window(
-        &self,
+        &mut self,
         sessions: &SessionManager,
         world: &mut WorldState,
         peer: PeerId,
@@ -263,6 +263,9 @@ impl ProtocolHandler {
                     out.push(game(s.peer_id, glass.clone()));
                 }
             }
+        }
+        if !remove_glass {
+            self.window_noise(world, pkt.square, &mut out)?;
         }
         Ok(out)
     }
@@ -337,23 +340,4 @@ fn stove_args(mut r: PacketReader<'_>) -> Result<(SquareCoord, i32, f32), Protoc
         return Err(invalid());
     }
     Ok((square, integer(timer)?, temp as f32))
-}
-pub(super) fn door_sync(
-    world: &WorldState,
-    key: DoorKey,
-    door: &DoorState,
-    parts: Vec<NetObjectRef>,
-) -> SyncIsoObjectPacket {
-    SyncIsoObjectPacket {
-        square: key.square,
-        object_index: world.wire_object_index(key.square, door.object_index),
-        is_open: door.is_open,
-        locked: door.is_locked,
-        locked_by_key: false,
-        was_trying_toggle_locked_door: false,
-        was_trying_toggle_barricaded_door: false,
-        health: door.health,
-        last_player_online_id: door.last_actor.map_or(-1, |id| id.0),
-        parts,
-    }
 }

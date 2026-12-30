@@ -10,6 +10,9 @@ use crate::world::{
 };
 use crate::zombies::ZombieEntity;
 
+#[path = "combat_armor.rs"]
+mod armor;
+
 const MELEE_MS: u64 = 400;
 
 fn within(from: WorldPos, to: WorldPos, range: f32) -> bool {
@@ -170,6 +173,32 @@ impl Attack {
     }
 
     /// Consuming `self` prevents one call per pellet or target. Recheck equipment and cooldown.
+    pub(crate) fn sound(
+        &self,
+        world: &WorldState,
+        items: &ItemFactory,
+    ) -> Option<(barricade_core::SquareCoord, i32, i32)> {
+        if self.interval_ms == MELEE_MS {
+            return None;
+        }
+        let weapon = world.get_item(self.weapon?)?;
+        let def = items.catalog().get(&weapon.full_type)?;
+        let radius = def.property("SoundRadius")?.parse::<i32>().ok()?;
+        let volume = def.property("SoundVolume")?.parse::<i32>().ok()?;
+        if !(1..=1000).contains(&radius) || !(0..=1000).contains(&volume) {
+            return None;
+        }
+        Some((
+            barricade_core::SquareCoord {
+                x: self.origin.x.floor() as i32,
+                y: self.origin.y.floor() as i32,
+                z: self.origin.z,
+            },
+            radius,
+            volume,
+        ))
+    }
+
     pub(crate) fn commit(self, world: &mut WorldState, session: &mut PeerSession) -> bool {
         if !self.ready(world, session) || live_pos(session, world) != Some(self.origin) {
             return false;
@@ -231,6 +260,15 @@ pub(crate) fn general_damage(parts: &mut [BodyPartState; 17], mut damage: f32) {
     }
 }
 
+fn severity(strength: i32, roll: u64) -> i32 {
+    (roll % 100) as i32
+        + match strength {
+            1 => 12,
+            3 => -12,
+            _ => 0,
+        }
+}
+
 fn wound(part: &mut BodyPartState, strength: i32, transmission: i32, roll: u64) {
     if part.bandaged {
         // SetBitten/setCut/setScratched remove any existing dressing before a new wound.
@@ -250,12 +288,7 @@ fn wound(part: &mut BodyPartState, strength: i32, transmission: i32, roll: u64) 
         _ => 1.0,
     };
     // Server policy: bound contact damage to the stock 0..19 part-HP envelope.
-    let severity = (roll % 100) as i32
-        + match strength {
-            1 => 12,
-            3 => -12,
-            _ => 0,
-        };
+    let severity = severity(strength, roll);
     let (base, risk, bleed) = match severity {
         ..=49 => {
             part.scratched = true;
@@ -283,6 +316,12 @@ fn wound(part: &mut BodyPartState, strength: i32, transmission: i32, roll: u64) 
         3 => true,
         _ => false,
     };
+}
+
+#[derive(Debug)]
+pub(crate) enum Contact {
+    Blocked { part: usize, gear: ItemId },
+    Wound { part: usize, death: Option<i16> },
 }
 
 /// Commit health and wound state together, including the lethal transition.
@@ -389,16 +428,13 @@ pub(crate) fn bite(
     target: &mut PeerSession,
     sender: PeerId,
     zombie: &ZombieEntity,
-    defended: bool,
     now: u64,
-) -> Result<Option<(usize, Option<i16>)>, WorldError> {
+    items: &ItemFactory,
+) -> Result<Contact, WorldError> {
     if target.peer_id != sender
         || !live_pos(target, world).is_some_and(|pos| can_hit(zombie, sender, pos))
     {
         return Err(WorldError::InvalidDamage);
-    }
-    if defended {
-        return Ok(None);
     }
     let random =
         barricade_formats::loot::mix64(world.world_seed() ^ ((zombie.id.0 as u64) << 32) ^ now);
@@ -415,10 +451,20 @@ pub(crate) fn bite(
         4 => 1 + ((random >> 48) % 3) as i32,
         n => n,
     };
+    if let Some(gear) = armor::guard(
+        items,
+        world,
+        target,
+        index,
+        severity(strength, random >> 8) >= 80,
+        barricade_formats::loot::mix64(random),
+    ) {
+        return Ok(Contact::Blocked { part: index, gear });
+    }
     wound(part, strength, transmission, random >> 8);
     let death = injure(world, target, parts)?;
     target.next_bleed_ms.get_or_insert(now.saturating_add(1000));
-    Ok(Some((index, death)))
+    Ok(Contact::Wound { part: index, death })
 }
 
 pub(crate) enum ThumpEffect {
@@ -716,9 +762,17 @@ mod tests {
             let mut p = player(&mut world, 1);
             let peer = p.peer_id;
             let z = zombie(peer);
-            let (i, death) = bite(&mut world, &mut p, peer, &z, false, 0)
-                .unwrap()
-                .unwrap();
+            let Contact::Wound { part: i, death } = bite(
+                &mut world,
+                &mut p,
+                peer,
+                &z,
+                0,
+                &ItemFactory::fallback_minimal().unwrap(),
+            )
+            .unwrap() else {
+                panic!("no worn layers");
+            };
             assert!(death.is_none());
             outcomes.push(overall(&p.parts));
             assert_eq!(p.parts[i].infected, transmission == 2 && p.parts[i].bitten);
@@ -759,15 +813,32 @@ mod tests {
             z.owner_peer = Some(owner);
             z.pos.x = x;
             assert!(thump(&mut world, peer, &z, key, 1).is_err());
-            assert!(bite(&mut world, &mut p, peer, &z, false, 10).is_err());
+            assert!(
+                bite(
+                    &mut world,
+                    &mut p,
+                    peer,
+                    &z,
+                    10,
+                    &ItemFactory::fallback_minimal().unwrap()
+                )
+                .is_err()
+            );
         }
         z.pos.x = 10.5;
         assert_eq!(world.window_state(key).unwrap().health, 50);
         thump(&mut world, peer, &z, key, 1).unwrap();
         assert_eq!(world.window_state(key).unwrap().health, 47);
-        bite(&mut world, &mut p, peer, &z, true, 10).unwrap();
         assert_eq!(world.player_health(p.online_id), Some(100.0));
-        bite(&mut world, &mut p, peer, &z, false, 10).unwrap();
+        bite(
+            &mut world,
+            &mut p,
+            peer,
+            &z,
+            10,
+            &ItemFactory::fallback_minimal().unwrap(),
+        )
+        .unwrap();
         assert_eq!(world.player_health(p.online_id), Some(overall(&p.parts)));
         assert!((86.0..100.0).contains(&overall(&p.parts)));
         assert_eq!(p.parts.iter().filter(|p| p.health < 100.0).count(), 1);
@@ -780,5 +851,53 @@ mod tests {
         assert_eq!(z.health, 0);
         assert_eq!(damage_zombie(&mut z, 1.0), None);
         assert!(thump(&mut world, peer, &z, key, 1).is_err());
+    }
+    #[test]
+    #[ignore = "reads installed vanilla body armor from PZ_GAME_DIR"]
+    fn installed_riot_helmet_blocks_only_the_covered_head_with_same_hit_seed() {
+        let root =
+            std::path::PathBuf::from(std::env::var_os("PZ_GAME_DIR").expect("set PZ_GAME_DIR"));
+        let items = ItemFactory::from_catalog(
+            barricade_formats::ItemCatalog::load_dir(&root.join("media/scripts"))
+                .unwrap()
+                .catalog,
+        )
+        .unwrap();
+        let ty = "Base.Hat_RiotHelmet";
+        let stats = items.typed_stats(ty).unwrap();
+        assert_eq!((stats.bite_defense, stats.scratch_defense), (100.0, 100.0));
+        let slot = items.body_location_for_type(ty).unwrap();
+        let mut world = WorldState::default();
+        let mut session = player(&mut world, 1);
+        let peer = session.peer_id;
+        let z = zombie(peer);
+        let id = world
+            .mint_item(ty, 5, ContainerKey::PlayerInventory(session.online_id))
+            .unwrap();
+        session
+            .character
+            .worn_items
+            .insert(slot.clone(), (id, ty.into()));
+        let seed = world.world_seed() ^ ((z.id.0 as u64) << 32);
+        let for_part = |part: u64| {
+            (0..10000u64)
+                .find(|&n| barricade_formats::loot::mix64(seed ^ n) % 17 == part)
+                .unwrap()
+        };
+        assert!(
+            matches!(bite(&mut world,&mut session,peer,&z,for_part(8),&items).unwrap(),
+            Contact::Blocked{part:8, gear} if gear==id)
+        );
+        assert_eq!(world.player_health(session.online_id), Some(100.0));
+        assert!(matches!(
+            bite(&mut world, &mut session, peer, &z, for_part(0), &items).unwrap(),
+            Contact::Wound { part: 0, .. }
+        ));
+        session.character.worn_items.remove(&slot);
+        assert!(matches!(
+            bite(&mut world, &mut session, peer, &z, for_part(8), &items).unwrap(),
+            Contact::Wound { part: 8, .. }
+        ));
+        println!("{} head=blocked bare_head=wound uncovered_hand=wound", ty);
     }
 }

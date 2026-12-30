@@ -229,6 +229,8 @@ pub fn connection_details_for_server<'a>(
             preset: "Apocalypse",
             sandbox: OFFLINE_SANDBOX,
             pvp: true,
+            do_lua_checksum: false,
+            role: &super::WireRole::user(),
             safety_system: true,
             safety_disconnect_delay: 60,
         },
@@ -261,6 +263,8 @@ pub struct ConnectionOptions<'a> {
     pub preset: &'a str,
     pub sandbox: &'a [(&'a str, &'a str)],
     pub pvp: bool,
+    pub do_lua_checksum: bool,
+    pub role: &'a super::WireRole,
     pub safety_system: bool,
     pub safety_disconnect_delay: u8,
 }
@@ -282,15 +286,7 @@ pub fn connection_details_with_options<'a>(
     w.write_i32_be(max_players as i32);
     w.write_u8(0);
     w.write_u8(0);
-    w.write_pz_string_i16("user")?;
-    w.write_pz_string_i16("Have no capabilities.")?;
-    for component in [0.9, 0.9, 0.9, 1.0] {
-        w.write_f32_be(component);
-    }
-    w.write_i32_be(2000);
-    for _ in 0..3 {
-        w.write_bool(true);
-    }
+    settings.role.write(&mut w)?;
     w.write_pz_string_i16(MAP)?;
     w.write_i32_be(0); // mods
     for coord in [10745, 9412, 0] {
@@ -304,7 +300,14 @@ pub fn connection_details_with_options<'a>(
             ("AllowNonAsciiUsername", "false"),
             ("ChatStreams", "s,r,a,w,y,sh,f,all"),
             ("DisplayUserName", "true"),
-            ("DoLuaChecksum", "false"),
+            (
+                "DoLuaChecksum",
+                if settings.do_lua_checksum {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
             ("FastForwardMultiplier", "40.0"),
             ("GlobalChat", "true"),
             ("LoginQueueEnabled", "false"),

@@ -1,11 +1,9 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fmt;
 use std::time::{Duration, Instant};
 
 use barricade_core::{OnlineId, PeerId, ServerTick, WorldPos};
-use barricade_protocol::packets::{
-    AccessDeniedPacket, KickedPacket, PlayerTimeoutPacket, ServerQuitPacket,
-};
+use barricade_protocol::packets::{PlayerTimeoutPacket, ServerQuitPacket};
 use barricade_protocol::{
     IncomingPacketPolicy, PacketId, PacketRegistry, ProtocolError, WireEnvelope,
 };
@@ -16,14 +14,23 @@ use tokio::time;
 use tracing::{debug, error, info};
 
 use crate::ServerError;
+use crate::auth::steam::{
+    AuthProof, AuthProvider, AuthResult, NoSteamBackend, NoSteamLoopbackAuth, SteamTicketAuth,
+};
 use crate::chunks::{ChunkProvider, FlatWorldChunkProvider, NativeMapChunkProvider};
 use crate::config::ServerConfig;
 pub use crate::handler::ServerCommand;
-use crate::handler::{DispatchError, ProtocolHandler, game};
+use crate::handler::{DispatchError, ProtocolHandler, deny_login, game, kick, transport_auth_key};
 use crate::rate_limit::{PeerRateLimiter, RateLimitVerdict};
 use crate::session::{PeerSession, SessionManager, SessionState};
 use crate::storage::{StorageError, WorldStore};
 use crate::world::{ServerClock, WorldState, snapshot};
+#[path = "engine/direct.rs"]
+mod direct;
+#[path = "engine/outlet.rs"]
+mod outlet;
+pub use direct::DispatchStats;
+pub use outlet::Outlet;
 
 const MAX_PROTOCOL_VIOLATIONS: u64 = 3;
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
@@ -35,6 +42,7 @@ type PendingSave = Option<JoinHandle<Result<(), StorageError>>>;
 #[derive(Debug, Default)]
 pub struct EngineStats {
     pub ticks_executed: u64,
+    pub outbound: DispatchStats,
     pub admitted_peers: u64,
     pub rejected_peers: u64,
     pub accepted_packets: u64,
@@ -53,6 +61,8 @@ pub struct EngineSummary {
 }
 
 pub struct ServerEngine {
+    transport_auth: Box<dyn AuthProvider>,
+    started_at: Instant,
     config: ServerConfig,
     registry: PacketRegistry,
     protocol: ProtocolHandler,
@@ -61,8 +71,30 @@ pub struct ServerEngine {
     stats: EngineStats,
 }
 
+/// Validate the actual transport before opening account/world files or a network socket.
+pub(crate) fn stock_transport_auth(
+    config: &ServerConfig,
+) -> Result<Box<dyn AuthProvider>, crate::config::ConfigError> {
+    use crate::config::ConfigError;
+    if config.steam_auth_required {
+        let provider = SteamTicketAuth::new(NoSteamBackend).map_err(|_| {
+            ConfigError::Invalid(
+                "SteamAuthNotConfigured: this transport cannot authenticate Steam tickets",
+            )
+        })?;
+        return Ok(Box::new(provider));
+    }
+    let local = NoSteamLoopbackAuth::for_bind(config.bind_addr, config.allow_insecure_nosteam_bind)
+        .map_err(|_| ConfigError::Invalid("NoSteam requires a loopback bind; use --allow-insecure-nosteam-bind only on a trusted network"))?;
+    Ok(Box::new(local))
+}
+
 impl ServerEngine {
     pub fn new(config: ServerConfig) -> Result<Self, ServerError> {
+        let transport_auth = stock_transport_auth(&config)?;
+        if !config.bind_addr.ip().is_loopback() {
+            tracing::warn!(addr = %config.bind_addr, "INSECURE NOSTEAM BIND: remote peers have no verified Steam identity");
+        }
         config.validate()?;
         info!(server = %config.server_name, world = %config.world_name, "starting server");
         let mut world = match WorldStore::new(&config.save_dir).load()? {
@@ -105,6 +137,8 @@ impl ServerEngine {
         };
         let protocol = ProtocolHandler::new(&config, chunks, spawn, &mut world)?;
         Ok(Self {
+            started_at: Instant::now(),
+            transport_auth,
             registry: PacketRegistry::build_42_23_default(!config.strict_unknown_packets),
             protocol,
             sessions: SessionManager::new(config.max_players)?,
@@ -157,33 +191,34 @@ impl ServerEngine {
         }
     }
 
+    /// A transport handle sends directly; a channel can receive the same command stream for replay.
     pub async fn run(
         mut self,
         mut rx_events: mpsc::Receiver<PeerEvent>,
-        tx_commands: mpsc::Sender<ServerCommand>,
+        output: impl Into<Outlet>,
         mut shutdown: watch::Receiver<bool>,
     ) -> EngineSummary {
+        let mut outlet = output.into();
         let mut clock = ServerClock::new(self.config.tick_rate_hz);
         let autosave = Duration::from_secs(self.config.autosave_interval_secs);
         let mut last_save = Instant::now();
         let mut last_silent_check = Instant::now();
         let mut save = None;
-        // At most one bounded transfer window. Ticks and shutdown stay responsive.
-        let mut pending: VecDeque<ServerCommand> = VecDeque::new();
         while !*shutdown.borrow_and_update() {
+            let accepts_events = outlet.accepts_input(rx_events.capacity());
             tokio::select! {
                 biased;
                 changed = shutdown.changed() => {
                     if changed.is_err() { break; }
                 }
-                _ = tx_commands.closed() => break,
                 result = finish_save(&mut save), if save.is_some() => self.autosave_result(result),
                 _ = clock.tick() => {
                     self.world.advance_tick();
                     self.stats.ticks_executed += 1;
                     let now = Instant::now();
                     let mut due = self.protocol.poll_pending(now, &mut self.sessions, &mut self.world);
-                    pending.extend(self.finish_combat_logouts(now));
+                    let logouts = self.finish_combat_logouts(now);
+                    outlet.extend(logouts, None);
                     self.protocol.advance_stats(&mut self.sessions, self.world.tick(), self.config.tick_rate_hz, &mut due);
                     for command in &due {
                         if let ServerCommand::Send(packet) = command
@@ -196,10 +231,11 @@ impl ServerEngine {
                                 .saturating_add(packet.payload.len() as u64);
                         }
                     }
-                    pending.extend(due);
+                    outlet.extend(due, None);
                     if now.duration_since(last_silent_check) >= SILENT_PLAYER_CHECK_INTERVAL {
                         last_silent_check = now;
-                        pending.extend(self.poll_silent_player_heartbeats(now));
+                        let beats = self.poll_silent_player_heartbeats(now);
+                        outlet.extend(beats, None);
                     }
                     if !autosave.is_zero() && save.is_none() && last_save.elapsed() >= autosave {
                         last_save = now;
@@ -207,23 +243,18 @@ impl ServerEngine {
                         self.autosave_result(result);
                     }
                 }
-                permit = tx_commands.reserve(), if !pending.is_empty() => {
-                    let Ok(permit) = permit else { break };
-                    if let Some(command) = pending.pop_front() {
-                        permit.send(command);
-                    }
-                }
-                event = rx_events.recv(), if pending.is_empty() => {
+                open = outlet.progress() => { if !open { break; } }
+                event = rx_events.recv(), if accepts_events => {
                     let Some(event) = event else { break };
                     if let Some(commands) = self.handle_event(event, Instant::now()) {
-                        pending.extend(commands);
+                        outlet.extend(commands, Some(&self.world));
                     }
                 }
             }
         }
         drop(rx_events);
         self.autosave_result(finish_save(&mut save).await);
-        self.drain(tx_commands, pending).await
+        self.drain(outlet).await
     }
 
     fn handle_event(&mut self, event: PeerEvent, now: Instant) -> Option<Vec<ServerCommand>> {
@@ -255,6 +286,33 @@ impl ServerEngine {
                     self.world.tick(),
                     limiter,
                 )?;
+                let session = self.sessions.get_mut(peer)?;
+                let key = transport_auth_key(session);
+                let elapsed = now.saturating_duration_since(self.started_at);
+                if self
+                    .transport_auth
+                    .begin_auth_session(key, AuthProof::NoSteam, elapsed)
+                    .is_err()
+                {
+                    self.sessions.remove_peer(peer);
+                    self.stats.rejected_peers += 1;
+                    return Some(deny_login(peer, "AccessDenied".into()));
+                }
+                let (result, commands) = self.protocol.poll_transport_auth(
+                    self.transport_auth.as_mut(),
+                    session,
+                    elapsed,
+                );
+                if result != AuthResult::NoSteam {
+                    self.transport_auth.end_auth_session(key);
+                    self.sessions.remove_peer(peer);
+                    self.stats.rejected_peers += 1;
+                    return Some(if commands.is_empty() {
+                        deny_login(peer, "AccessDenied".into())
+                    } else {
+                        commands
+                    });
+                }
                 self.stats.admitted_peers += 1;
                 None
             }
@@ -502,29 +560,25 @@ impl ServerEngine {
         if stale.is_empty() {
             return Vec::new();
         }
-        let recipients: Vec<_> = self
-            .sessions
-            .in_world()
-            .map(|s| (s.peer_id, s.online_id))
-            .collect();
         let mut commands = Vec::new();
         for (sender, frame) in stale {
-            for &(target_peer, viewer) in &recipients {
-                if viewer == sender || !crate::handler::player_relevant(&self.world, viewer, sender)
-                {
-                    continue;
-                }
-                let cmd = game(target_peer, frame.clone());
-                if let ServerCommand::Send(ref packet) = cmd
-                    && let Some(target_session) = self.sessions.get_mut(target_peer)
-                {
-                    target_session.metrics.tx_packets += 1;
-                    target_session.metrics.tx_bytes = target_session
-                        .metrics
-                        .tx_bytes
-                        .saturating_add(packet.payload.len() as u64);
-                }
-                commands.push(cmd);
+            ProtocolHandler::relay_player(
+                &self.sessions,
+                &self.world,
+                sender,
+                frame,
+                &mut commands,
+            );
+        }
+        for command in &commands {
+            if let ServerCommand::Send(packet) = command
+                && let Some(viewer) = self.sessions.get_mut(packet.peer)
+            {
+                viewer.metrics.tx_packets += 1;
+                viewer.metrics.tx_bytes = viewer
+                    .metrics
+                    .tx_bytes
+                    .saturating_add(packet.payload.len() as u64);
             }
         }
         commands
@@ -532,6 +586,8 @@ impl ServerEngine {
 
     fn remove_peer(&mut self, peer: PeerId) -> Option<PeerSession> {
         let mut session = self.sessions.remove_peer(peer)?;
+        self.transport_auth
+            .end_auth_session(transport_auth_key(&session));
         if let Err(error) = session.checkpoint(&mut self.world) {
             error!(%error, peer_id = peer.0, "keeping previous character snapshot");
         }
@@ -539,17 +595,13 @@ impl ServerEngine {
         Some(session)
     }
 
-    async fn drain(
-        mut self,
-        tx: mpsc::Sender<ServerCommand>,
-        pending: VecDeque<ServerCommand>,
-    ) -> EngineSummary {
+    async fn drain(mut self, mut outlet: Outlet) -> EngineSummary {
         let peers_at_shutdown: HashMap<_, _> = self
             .sessions
             .iter()
             .map(|s| (s.peer_id, s.online_id))
             .collect();
-        let mut commands: Vec<_> = pending.into_iter().collect();
+        let mut commands = Vec::new();
         // Broadcast 0x006C ServerQuit to all connected InWorld peers before RakNet disconnects.
         let in_world_peers: Vec<PeerId> = self.sessions.in_world().map(|s| s.peer_id).collect();
         if !in_world_peers.is_empty()
@@ -569,18 +621,18 @@ impl ServerEngine {
                 });
             }
         }
+        outlet.extend(commands, None);
         let deadline = time::Instant::now() + SHUTDOWN_GRACE;
-        let mut unsent_commands = commands.len();
-        for command in commands {
+        while outlet.pending() > 0 {
             if !matches!(
-                time::timeout_at(deadline, tx.send(command)).await,
-                Ok(Ok(()))
+                time::timeout_at(deadline, outlet.progress()).await,
+                Ok(true)
             ) {
                 break;
             }
-            unsent_commands -= 1;
         }
-        drop(tx);
+        let unsent_commands = outlet.pending();
+        self.stats.outbound = outlet.into_stats();
         let mut save = None;
         let save_error = match self.save_if_dirty(&mut save) {
             Ok(()) => finish_save(&mut save).await.err(),
@@ -643,41 +695,6 @@ fn violation(session: &mut PeerSession, stats: &mut EngineStats) -> Option<Vec<S
         ));
     }
     None
-}
-
-fn deny_login(peer: PeerId, reason: String) -> Vec<ServerCommand> {
-    close_with_notice(
-        peer,
-        DisconnectReason::Kicked,
-        AccessDeniedPacket { reason }.encode(),
-    )
-}
-
-fn kick(session: &mut PeerSession, reason: DisconnectReason, message: &str) -> Vec<ServerCommand> {
-    session.state = SessionState::Disconnecting;
-    close_with_notice(
-        session.peer_id,
-        reason,
-        KickedPacket {
-            description: "UI_Policy_Kick".into(),
-            reason: message.into(),
-        }
-        .encode(),
-    )
-}
-
-fn close_with_notice(
-    peer: PeerId,
-    reason: DisconnectReason,
-    notice: Result<barricade_protocol::GamePacketFrame, ProtocolError>,
-) -> Vec<ServerCommand> {
-    let mut commands = Vec::with_capacity(2);
-    match notice {
-        Ok(frame) => commands.push(game(peer, frame)),
-        Err(error) => error!(%error, "cannot encode disconnect notice"),
-    }
-    commands.push(ServerCommand::Disconnect { peer, reason });
-    commands
 }
 
 #[cfg(test)]

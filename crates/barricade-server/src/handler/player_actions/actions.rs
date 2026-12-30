@@ -5,7 +5,7 @@ use barricade_protocol::packets::*;
 use std::time::{Duration, Instant};
 use tracing::debug;
 
-use super::player_sync::player_relevant;
+use super::player_relevant;
 use super::{
     DispatchError, PendingTimedAction, ProtocolHandler, ServerCommand, can_access, door_sync, game,
     within_reach,

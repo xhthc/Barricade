@@ -2,6 +2,7 @@
 pub mod packet_id {
     use crate::PacketId;
 
+    pub const CHECKSUM: PacketId = PacketId(0);
     pub const LOGIN: PacketId = PacketId(1);
     pub const LOGIN_QUEUE_REQUEST: PacketId = PacketId(2);
     pub const LOGIN_QUEUE_DONE: PacketId = PacketId(3);
@@ -52,6 +53,7 @@ pub mod packet_id {
     pub const SYNC_CLOCK: PacketId = PacketId(106);
     pub const SERVER_QUIT: PacketId = PacketId(108);
     pub const META_DATA: PacketId = PacketId(110);
+    pub const RECEIVE_COMMAND: PacketId = PacketId(113);
     pub const KICKED: PacketId = PacketId(115);
     pub const PING: PacketId = PacketId(116);
     pub const SPAWN_REGION: PacketId = PacketId(117);
@@ -84,6 +86,7 @@ pub mod packet_id {
     pub const PLAYER_HEALTH: PacketId = PacketId(169);
     pub const ATTACK_COLLISION_CHECK: PacketId = PacketId(173);
     pub const PLAYER_EMPTY_SHOT: PacketId = PacketId(174);
+    pub const WORLD_SOUND: PacketId = PacketId(180);
     pub const PLAY_SOUND: PacketId = PacketId(177);
     pub const STOP_SOUND: PacketId = PacketId(184);
     pub const SCOREBOARD_UPDATE: PacketId = PacketId(187);
@@ -96,6 +99,11 @@ pub mod packet_id {
     pub const SYNC_PERKS: PacketId = PacketId(209);
     pub const SYNC_EQUIPPED_RADIO_FREQ: PacketId = PacketId(210);
     pub const CHUNK_OBJECT_STATE_REQUEST: PacketId = PacketId(216);
+    pub const TELEPORT: PacketId = PacketId(223);
+    pub const NETWORK_USER_ACTION: PacketId = PacketId(231);
+    pub const BAN_UNBAN_USER_ACTION: PacketId = PacketId(232);
+    pub const TELEPORT_USER_ACTION: PacketId = PacketId(233);
+    pub const TELEPORT_TO_HIM_USER_ACTION: PacketId = PacketId(234);
     pub const FISHING_DATA: PacketId = PacketId(218);
     pub const INIT_PLAYER_CHAT: PacketId = PacketId(269);
     pub const PLAYER_JOIN_CHAT: PacketId = PacketId(270);

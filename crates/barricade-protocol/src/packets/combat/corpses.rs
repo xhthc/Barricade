@@ -9,6 +9,10 @@ use crate::packets::{
 };
 use crate::{GamePacketFrame, PacketReader, PacketWriter, ProtocolError};
 
+#[path = "world_sound.rs"]
+mod world_sound;
+pub use world_sound::WorldSoundPacket;
+
 const MAX_BYTES: usize = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

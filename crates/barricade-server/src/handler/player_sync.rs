@@ -4,18 +4,38 @@ use barricade_protocol::{GamePacketFrame, ProtocolError, packet_id};
 use std::time::Instant;
 use tracing::debug;
 
-use super::{DispatchError, ProtocolHandler, ServerCommand, game};
+use super::{DispatchError, ProtocolHandler, ServerCommand, game, player_relevant};
 use crate::session::{SessionManager, SessionState};
 use crate::world::{ContainerKey, ItemId, WorldState};
 
-pub(crate) fn player_relevant(world: &WorldState, viewer: OnlineId, subject: OnlineId) -> bool {
-    world
-        .player(subject)
-        .and_then(|player| world.subscribers_for_chunk(player.chunk()))
-        .is_some_and(|ids| ids.contains(&viewer))
-}
-
 impl ProtocolHandler {
+    pub(crate) fn relay_player(
+        sessions: &SessionManager,
+        world: &WorldState,
+        subject: OnlineId,
+        frame: GamePacketFrame,
+        out: &mut Vec<ServerCommand>,
+    ) {
+        let Some(player) = world.player(subject) else {
+            return;
+        };
+        let mut peers = crate::spatial::viewers_at(world, player.chunk()).filter(|&peer| {
+            peer != player.peer_id
+                && sessions
+                    .get(peer)
+                    .is_some_and(|s| s.state == SessionState::InWorld)
+        });
+        let Some(first) = peers.next() else { return };
+        if let ServerCommand::Send(template) = game(first, frame) {
+            // Each target shares the immutable encoded bytes, including the game envelope.
+            out.extend(std::iter::once(first).chain(peers).map(|peer| {
+                let mut packet = template.clone();
+                packet.peer = peer;
+                ServerCommand::Send(packet)
+            }));
+        }
+    }
+
     pub(crate) fn advance_stats(
         &self,
         sessions: &mut SessionManager,
@@ -112,6 +132,7 @@ impl ProtocolHandler {
                 let mut player =
                     ConnectedPlayerPacket::remote(id, other.pos, &other.username, appearance)?;
                 player.attachments = remote.connected_attachments(world)?;
+                player.role = super::admin::wire_role(remote.account_role);
                 return Ok(vec![game(peer, player.encode()?)]);
             }
             HUMAN_VISUAL => {
@@ -212,11 +233,7 @@ impl ProtocolHandler {
             }
             _ => return Ok(Vec::new()),
         };
-        for viewer in sessions.in_world() {
-            if viewer.peer_id != peer && player_relevant(world, viewer.online_id, online_id) {
-                out.push(game(viewer.peer_id, relay.clone()));
-            }
-        }
+        Self::relay_player(sessions, world, online_id, relay, &mut out);
         Ok(out)
     }
     pub(super) fn build_equip_sync(

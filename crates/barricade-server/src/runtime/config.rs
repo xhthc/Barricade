@@ -33,11 +33,23 @@ pub const DEFAULT_WORLD_SEED: u64 = 0x4B4E_4F58_4234_3233;
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
     pub bind_addr: SocketAddr,
+    /// Reject startup unless a verified Steam transport has been wired.
+    pub steam_auth_required: bool,
+    /// Deliberate process-local opt-in; cannot be enabled by a TOML file.
+    #[serde(skip)]
+    pub allow_insecure_nosteam_bind: bool,
     pub max_players: usize,
     pub tick_rate_hz: u32,
     pub world_name: String,
     pub world_seed: u64,
     pub save_dir: PathBuf,
+    pub auth_mode: crate::auth::AuthMode,
+    pub allow_empty_password: bool,
+    pub do_lua_checksum: bool,
+    /// Trusted totals for this game build and exact mod loadout, never learned from a client.
+    pub lua_checksum: Option<String>,
+    pub script_checksum: Option<String>,
+    pub animation_checksum: Option<String>,
     /// Optional stock game root containing media/scripts.
     pub game_dir: Option<PathBuf>,
     pub sandbox_preset: String,
@@ -65,11 +77,19 @@ impl Default for ServerConfig {
         let transport = RakNetConfig::default();
         Self {
             bind_addr: transport.bind_addr,
+            steam_auth_required: false,
+            allow_insecure_nosteam_bind: false,
             max_players: transport.max_connections,
             tick_rate_hz: 20,
             world_name: "barricade".into(),
             world_seed: DEFAULT_WORLD_SEED,
             save_dir: "data/world".into(),
+            auth_mode: crate::auth::AuthMode::Open,
+            allow_empty_password: true,
+            do_lua_checksum: false,
+            lua_checksum: None,
+            script_checksum: None,
+            animation_checksum: None,
             game_dir: None,
             sandbox_preset: "Apocalypse".into(),
             sandbox: BTreeMap::new(),
@@ -234,7 +254,18 @@ impl ServerConfig {
         Ok(config)
     }
 
+    pub(crate) fn auth_policy(&self) -> Result<crate::auth::AuthPolicy, ConfigError> {
+        let pins = self.do_lua_checksum.then_some([
+            self.lua_checksum.as_deref(),
+            self.script_checksum.as_deref(),
+            self.animation_checksum.as_deref(),
+        ]);
+        crate::auth::AuthPolicy::new(self.auth_mode, self.allow_empty_password, pins)
+            .map_err(ConfigError::Invalid)
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.auth_policy()?;
         validate_max_players(self.max_players)?;
         if self.safety_disconnect_delay > 60 {
             return Err(ConfigError::Invalid(

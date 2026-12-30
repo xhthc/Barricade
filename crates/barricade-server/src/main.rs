@@ -1,3 +1,6 @@
+#[path = "auth/account_cli.rs"]
+mod account_cli;
+
 use std::error::Error;
 use std::io::IsTerminal;
 use std::net::SocketAddr;
@@ -17,12 +20,20 @@ use tracing_subscriber::EnvFilter;
     about = "Barricade UDP server for Project Zomboid Build 42.23"
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<account_cli::Command>,
     /// Load settings from a TOML file.
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
     /// Override the configured bind address.
     #[arg(long, value_name = "ADDR")]
     bind: Option<SocketAddr>,
+    /// Allow remote UDP clients without verified Steam identities (trusted networks only).
+    #[arg(long)]
+    allow_insecure_nosteam_bind: bool,
+    /// Require Steam authentication; fail closed if no compatible adapter is linked.
+    #[arg(long)]
+    steam_auth_required: bool,
     /// Load the vanilla Muldraugh map, spawnpoints and item catalog.
     #[arg(long, value_name = "PATH")]
     game_dir: Option<PathBuf>,
@@ -84,6 +95,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .try_init()?;
 
     let mut config = ServerConfig::load(cli.config.as_deref(), cli.bind)?;
+    config.steam_auth_required |= cli.steam_auth_required;
+    config.allow_insecure_nosteam_bind = cli.allow_insecure_nosteam_bind;
     config.zombies_enabled |= cli.zombies;
     if let Some(path) = cli.game_dir {
         config.game_dir = Some(path);
@@ -91,13 +104,17 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     if let Some(name) = cli.sandbox_preset {
         config.sandbox_preset = name;
     }
+    if let Some(path) = cli.save_dir {
+        config.save_dir = path;
+    }
+    if let Some(command) = cli.command {
+        tokio::task::spawn_blocking(move || command.run(&config.save_dir)).await??;
+        return Ok(());
+    }
     if config.game_dir.is_none() {
         return Err(
             "provide --game-dir or game_dir in the server configuration to load the sandbox".into(),
         );
-    }
-    if let Some(path) = cli.save_dir {
-        config.save_dir = path;
     }
     let bound = BoundServer::bind(config).await?;
     info!(build = %TARGET_BUILD, local_addr = %bound.local_addr(), "barricade-server listening on UDP");

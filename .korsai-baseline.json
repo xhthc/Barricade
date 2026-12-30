@@ -53,36 +53,6 @@
     },
     {
       "rule": "panic-reachable-from-pub",
-      "key": "barricade_formats::catalog::ItemCatalog::load_dir",
-      "fingerprint": "72ba44f1e721548c"
-    },
-    {
-      "rule": "panic-reachable-from-pub",
-      "key": "barricade_formats::chunk::encode_iso_chunk_v253",
-      "fingerprint": "214845fe30961d7f"
-    },
-    {
-      "rule": "panic-reachable-from-pub",
-      "key": "barricade_formats::item_schema::ItemClass::from_item_type",
-      "fingerprint": "25393b51af8a8ea8"
-    },
-    {
-      "rule": "panic-reachable-from-pub",
-      "key": "barricade_formats::loot::read_string",
-      "fingerprint": "96f97129aa90c5f3"
-    },
-    {
-      "rule": "panic-reachable-from-pub",
-      "key": "barricade_formats::loot::roll_items_itempicker",
-      "fingerprint": "b5cf5507460471eb"
-    },
-    {
-      "rule": "panic-reachable-from-pub",
-      "key": "barricade_formats::loot::tokenize",
-      "fingerprint": "56d954512c929a50"
-    },
-    {
-      "rule": "panic-reachable-from-pub",
       "key": "barricade_protocol::codec::PacketReader::array",
       "fingerprint": "3065e427a9a8b80b"
     },
@@ -540,11 +510,6 @@
       "rule": "pub-without-workspace-user",
       "key": "barricade_protocol::packets::chat::CHAT_TYPE_SAFEHOUSE",
       "fingerprint": "e3befe9207dd0103"
-    },
-    {
-      "rule": "pub-without-workspace-user",
-      "key": "barricade_protocol::packets::chat::CHAT_TYPE_SERVER",
-      "fingerprint": "9467993d74abd25b"
     },
     {
       "rule": "pub-without-workspace-user",
@@ -1353,11 +1318,6 @@
     },
     {
       "rule": "repeated-logic",
-      "key": "barricade_formats::chunk::read_bounded_file_optional,barricade_formats::tiles::read_bounded_file",
-      "fingerprint": "fa4e3d32ab85a341"
-    },
-    {
-      "rule": "repeated-logic",
       "key": "barricade_formats::lotpack::extract_chunk_features,barricade_formats::lotpack::parse_lotpack_chunk_indexed",
       "fingerprint": "50424f66a3e8f3b5"
     },
@@ -1463,11 +1423,6 @@
     },
     {
       "rule": "unwired-code",
-      "key": "barricade_formats::catalog::ItemCatalog::iter",
-      "fingerprint": "d51bb18794f20258"
-    },
-    {
-      "rule": "unwired-code",
       "key": "barricade_formats::catalog::ItemCatalog::sorted_full_types",
       "fingerprint": "b20a956a4d8c101f"
     },
@@ -1545,11 +1500,6 @@
       "rule": "unwired-code",
       "key": "barricade_protocol::codec::PacketWriter::is_empty",
       "fingerprint": "ea07b459da0a2c52"
-    },
-    {
-      "rule": "unwired-code",
-      "key": "barricade_protocol::codec::PacketWriter::write_bytes_u16_be",
-      "fingerprint": "fba9a10f5b74fa5c"
     },
     {
       "rule": "unwired-code",

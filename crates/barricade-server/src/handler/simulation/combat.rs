@@ -1,4 +1,6 @@
 use std::collections::HashSet;
+#[path = "combat_sounds.rs"]
+mod sounds;
 
 use barricade_core::{ChunkCoord, OnlineId, PeerId, SquareCoord, WorldPos};
 use barricade_protocol::packet_id::*;
@@ -251,6 +253,12 @@ impl ProtocolHandler {
         let mut out = Vec::new();
         let body = &frame.payload;
         match frame.id {
+            WORLD_SOUND => {
+                let packet = WorldSoundPacket::decode(body)?;
+                if let Some(sender) = sessions.get_mut(peer) {
+                    self.player_callout(world, sender, packet, now, &mut out)?;
+                }
+            }
             PLAYER_HIT => {
                 return self.player_hit(sessions, world, peer, PlayerHitPacket::decode(body)?, now);
             }
@@ -260,22 +268,36 @@ impl ProtocolHandler {
                 let Some(zombies) = &mut self.zombies else {
                     return Ok(out);
                 };
-                let Some(z) = zombies.attacker(id, now) else {
-                    return Ok(out);
-                };
                 if hit.target.character.id != actor.0 {
                     return Ok(out);
                 }
                 let Some(target) = sessions.get_mut(peer) else {
                     return Ok(out);
                 };
-                let defended = hit.bite.flags & 4 != 0;
                 let dressings = target.parts.each_ref().map(|part| part.bandaged);
-                let Ok(injury) = combat::bite(world, target, peer, &z, defended, now) else {
+                let Some(injury) = zombies.try_contact(id, now, None, |z, _| {
+                    combat::bite(world, target, peer, &z, now, &self.items).ok()
+                }) else {
                     return Ok(out);
                 };
-                zombies.record_hit(id, now);
-                if let Some((index, death)) = injury {
+                if let combat::Contact::Blocked { part, gear } = injury {
+                    hit.bite.body_part = part as i8;
+                    hit.bite.flags = (hit.bite.flags & 1) | 4;
+                    if let Some(condition) = world.wear_item(gear)
+                        && let Some(item) = world.get_item(gear)
+                    {
+                        let sync = SyncItemFieldsPacket::plain(
+                            actor.0,
+                            ContainerId::PlayerInventory(actor.0),
+                            i32::try_from(gear.0)
+                                .map_err(|_| ProtocolError::InvalidField("armor item ID"))?,
+                            i32::from(condition),
+                            self.items.item_weight(&item.full_type),
+                        );
+                        out.push(game(peer, sync.encode()?));
+                    }
+                }
+                if let combat::Contact::Wound { part: index, death } = injury {
                     let part = target
                         .parts
                         .get(index)
@@ -349,16 +371,16 @@ impl ProtocolHandler {
                 let mut changed = Vec::new();
                 packet.hits.retain(|hit| {
                     let id = ZombieId(hit.zombie_id);
-                    let (Some(z), Some(key)) =
-                        (zombies.attacker(id, now), targets.next().flatten())
+                    let Some(key) = targets.next().flatten() else {
+                        return false;
+                    };
+                    let Some(updates) =
+                        zombies.try_contact(id, now, Some(peer), |z, surrounding| {
+                            combat::thump(world, peer, &z, key, surrounding).ok()
+                        })
                     else {
                         return false;
                     };
-                    let surrounding = zombies.surrounding_thumpers(peer, z.pos);
-                    let Ok(updates) = combat::thump(world, peer, &z, key, surrounding) else {
-                        return false;
-                    };
-                    zombies.record_hit(id, now);
                     match updates {
                         combat::ThumpEffect::Opening(keys) => changed.extend(keys),
                         combat::ThumpEffect::Barricade(update) => barricade_changes.push(update),
@@ -580,11 +602,16 @@ impl ProtocolHandler {
         }
         packet.player_ref = actor.0;
         let relay = packet.encode()?;
+        let gunshot = attack.sound(world, &self.items);
         if !sessions
             .get_mut(peer)
             .is_some_and(|s| attack.commit(world, s))
         {
             return Ok(out);
+        }
+        if let Some((square, radius, volume)) = gunshot {
+            let sound = sounds::sound(square, CharacterId::Player(actor.0), radius, volume);
+            self.world_noise(world, sound, now, &mut out)?;
         }
         for session in sessions
             .in_world()
@@ -616,18 +643,7 @@ impl ProtocolHandler {
             let body_id = world
                 .create_corpse(pos, id.0, pose)
                 .map_err(|_| ProtocolError::InvalidField("corpse capacity"))?;
-            if !self.remove_zombie_loot
-                && self.items.is_mintable("Base.Bandage")
-                && let Some(body) = world.corpse(body_id)
-            {
-                world
-                    .mint_item(
-                        "Base.Bandage",
-                        self.items.default_condition("Base.Bandage"),
-                        body.key(),
-                    )
-                    .map_err(|_| ProtocolError::InvalidField("corpse loot"))?;
-            }
+            self.populate_body(world, body_id, pose.outfit_id)?;
             let (death, inventory, _) =
                 self.death(world, body_id, CharacterId::Zombie(id.0), killer)?;
             if let Some(zombies) = &mut self.zombies {
@@ -647,6 +663,42 @@ impl ProtocolHandler {
             }
         }
         Ok(out)
+    }
+
+    /// Called only on the confirmed live -> dead transition, never while replaying a corpse.
+    fn populate_body(
+        &self,
+        world: &mut WorldState,
+        body_id: i16,
+        outfit_id: i32,
+    ) -> Result<(), ProtocolError> {
+        let Some(body) = world.corpse(body_id) else {
+            return Err(ProtocolError::InvalidField("corpse ID"));
+        };
+        if self.remove_zombie_loot || !body.was_zombie || !body.container_items.is_empty() {
+            return Ok(());
+        }
+        let key = body.key();
+        if let Some(outfits) = &self.outfits {
+            for piece in outfits.resolve_outfit_id(outfit_id) {
+                if self.items.is_mintable(&piece.full_type) {
+                    let condition = self.items.default_condition(&piece.full_type);
+                    world
+                        .mint_outfit_item(piece, condition, key)
+                        .map_err(|_| ProtocolError::InvalidField("corpse outfit"))?;
+                }
+            }
+        }
+        if self.items.is_mintable("Base.Bandage") {
+            world
+                .mint_item(
+                    "Base.Bandage",
+                    self.items.default_condition("Base.Bandage"),
+                    key,
+                )
+                .map_err(|_| ProtocolError::InvalidField("corpse loot"))?;
+        }
+        Ok(())
     }
 
     fn death(
@@ -678,6 +730,13 @@ impl ProtocolHandler {
         }
         for item in world.container_items(body.key()) {
             if let Some(wire) = self.items.encode_wire_item(item, world)? {
+                if body.was_zombie
+                    && let Some(v) = world.outfit_visual(item.id)
+                {
+                    let ix = i16::try_from(inventory.items.len())
+                        .map_err(|_| ProtocolError::InvalidField("corpse worn index"))?;
+                    inventory.worn.push((v.slot.clone(), ix));
+                }
                 inventory.items.push(wire);
             }
         }
@@ -724,3 +783,7 @@ impl ProtocolHandler {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "combat_outfit_tests.rs"]
+mod outfit_tests;

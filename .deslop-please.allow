@@ -11,9 +11,6 @@ field-leak barricade_raknet::server::PeerSession::split
 field-leak barricade_raknet::server::PeerSession::state
 field-leak barricade_server::item_factory::ItemFactory::catalog
 field-leak barricade_server::world::WorldState::world_dict
-wide-directory crates/barricade-server/src/
-long-file crates/barricade-formats/src/chunk.rs
-long-file crates/barricade-server/tests/udp_e2e.rs
 time-in-test barricade_formats::catalog::tests::load_dir_is_resilient_to_one_malformed_script
 time-in-test barricade_formats::catalog::tests::load_dir_warns_on_modded_base_keyring_item_type
 time-in-test barricade_formats::chunk::tests::native_map_loader_caches_cells_handles_missing_and_loads_save_blobs

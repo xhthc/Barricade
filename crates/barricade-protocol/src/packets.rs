@@ -1,5 +1,7 @@
 //! Stock 42.23.0, non-Steam. Decoders receive the body after the wire header.
 
+mod auth;
+#[path = "packets/connection/bootstrap.rs"]
 mod bootstrap;
 mod chat;
 mod chunks;
@@ -20,15 +22,20 @@ pub use object_change::*;
 pub use world_events::*;
 mod item_codec;
 mod items;
+#[path = "packets/connection/lifecycle.rs"]
 mod lifecycle;
+#[path = "packets/connection/login.rs"]
 mod login;
 mod movement;
 mod player_sync;
+mod roles;
 mod spawn;
 mod transfer;
+#[path = "packets/connection/znet.rs"]
 mod znet;
 
 pub use crate::frame::ZNET_CLIENT_HELLO;
+pub use auth::*;
 pub use bootstrap::*;
 pub use chat::*;
 pub use chunks::*;
@@ -42,6 +49,7 @@ pub use lifecycle::*;
 pub use login::*;
 pub use movement::*;
 pub use player_sync::*;
+pub use roles::*;
 pub use spawn::*;
 pub use transfer::*;
 pub use znet::*;

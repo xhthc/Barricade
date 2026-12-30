@@ -543,11 +543,19 @@ fn replication_registry_enforces_direction_phase_and_budgets() {
     use DirectionPolicy::*;
     use IncomingPacketPolicy::*;
     let registry = PacketRegistry::build_42_23_default(false);
-    assert_eq!(registry.len(), 100);
+    assert_eq!(registry.len(), 108);
     for nested in 0x99..=0x9e {
         assert!(registry.get(PacketId(nested)).is_none());
     }
     for (id, direction, auth, limit) in [
+        (0x00, Bidirectional, AuthenticatedOnly, 392),
+        (0x71, ClientToServerOnly, InWorldOnly, 514),
+        (0xb4, Bidirectional, InWorldOnly, 36),
+        (0xdf, ServerToClientOnly, InWorldOnly, 14),
+        (0xe7, ClientToServerOnly, InWorldOnly, 325),
+        (0xe8, ClientToServerOnly, InWorldOnly, 325),
+        (0xe9, ClientToServerOnly, InWorldOnly, 325),
+        (0xea, ClientToServerOnly, InWorldOnly, 325),
         (0x14, ServerToClientOnly, InWorldOnly, 15),
         (0x1c, ServerToClientOnly, InWorldOnly, 60_000),
         (0x95, Bidirectional, InWorldOnly, 60_000),

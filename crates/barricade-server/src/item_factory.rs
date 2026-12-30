@@ -511,6 +511,7 @@ module Base {
             body_location: stats.body_location,
             clothing_item: stats.clothing_item,
             visual_tint: None,
+            visual_textures: [None; 2],
             key_id: -1,
             number_of_key: if stats.is_padlock { 2 } else { 0 },
             world_sprite: get_non_empty_prop_ci(def, "WorldObjectSprite"),
@@ -619,6 +620,10 @@ module Base {
         let Some(mut spec) = self.build_wire_spec(&record.full_type, id, record.condition) else {
             return Ok(None);
         };
+        if let Some(visual) = world.outfit_visual(record.id) {
+            spec.visual_tint = visual.tint;
+            spec.visual_textures = visual.textures;
+        }
         if spec.class == WireItemClass::Weapon {
             spec.current_ammo = i32::from(world.ammo(record.id));
         }
