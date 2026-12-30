@@ -59,7 +59,7 @@ In your PR description, report the verification level accurately:
 - `[E2E-VERIFIED]`: headless localhost UDP integration tests (`crates/barricade-server/tests/udp_e2e.rs`).
 - `[LIVE-VERIFIED]`: tested against unmodified retail Project Zomboid `42.23.0` clients in `-nosteam` mode.
 
-Do not claim live verification unless you ran an actual client session.
+Never upgrade `[E2E-VERIFIED]` or `[UNIT-VERIFIED]` to `[LIVE-VERIFIED]` without a dated playtest row in [docs/STATUS.md](docs/STATUS.md) recording the commit SHA.
 
 ## Optional local tools
 

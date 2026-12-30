@@ -15,8 +15,8 @@ Status tags used across this matrix:
 | --- | --- | --- |
 | **M0** | 6-crate Rust workspace, RakNet 4 UDP transport, capture proxy, Build `42.23.0` login handshake | `[LIVE-VERIFIED]` |
 | **M1** | Native Muldraugh v253 chunk synthesis, 2-client movement, shared doors, anti-dupe transfers, `world.barricadedb` | `[LIVE-VERIFIED]` |
-| **M2** | Universal 5,092-item codec, vanilla loot, appliances, timed actions, chat, ground items, `0x0004` resume (`#3`), v5 save, channels (`#5`), windowed `0x002B` (`#6`), batch `0x0078` (`#7`), TZ-19/TZ-20 fixes | `[LIVE-VERIFIED]` (core) / `[E2E-VERIFIED]` (resume, `#5`/`#6`/`#7`, TZ-19/TZ-20 fixes) |
-| **M3** | Opt-in zombies, combat, and lootable corpses (`--zombies`), wounds/bleeding/armor/reload, Steam auth, passwords, admin/roles | `[E2E-VERIFIED]` (zombies/combat/corpses slice) / `[PLANNED]` (wounds, migration, Steam auth, RBAC) |
+| **M2** | Universal 5,092-item codec, vanilla loot, appliances, timed actions, chat, ground items, `0x0004` resume (`#3`), v5 save, channels (`#5`), windowed `0x002B` (`#6`), batch `0x0078` (`#7`), TZ-19/TZ-20 fixes | `[LIVE-VERIFIED]` (core, trees, highway streaming) / `[E2E-VERIFIED]` (`#3` resume, `#5`/`#6`/`#7`, stove dial, axe-window, eat durations) |
+| **M3** | Opt-in zombies, combat, and lootable corpses (`--zombies`), wounds/bleeding/armor/reload, Steam auth, passwords, admin/roles | `[LIVE-VERIFIED]` (outdoor `--zombies` spawn, first kill, `0x0016` death screen) / `[IN-PROGRESS]` (outfits, hit/corpse sync) / `[PLANNED]` (wounds, migration, Steam auth, RBAC) |
 | **M4** | Vehicles, construction/barricades, crafting (`0x012D`), utilities, erosion, farming, animals, fluids | `[PLANNED]` |
 | **M5** | Workshop Lua mods, `mlua` server plugins, 32-player and 100-player load verification | `[PLANNED]` |
 
@@ -49,11 +49,11 @@ Status tags used across this matrix:
 | Capability | Milestone | Status | Notes |
 | --- | --- | --- | --- |
 | `.lotheader` / `.lotpack` / `.tiles` parsing (`516` tilesets, `60,779` sprites, `zombie_intensity`) | M1-M3 | `[LIVE-VERIFIED]` / `[UNIT-VERIFIED]` | `100%` sprite parity against `1,122` `server-ref` chunks |
-| `WorldVersion 253` `IsoChunk` synthesis, `12..=20` grid widths, moving-grid streaming (`0x0027`), 512-chunk LRU cache, `SameOnServer` CRC | M1-M2 | `[LIVE-VERIFIED]` (13x13) / `[E2E-VERIFIED]` (moving grid, `12..=20`, LRU) | `14.08 ms` for 169 Muldraugh chunks in `--release` |
+| `WorldVersion 253` `IsoChunk` synthesis, `12..=20` grid widths, moving-grid streaming (`0x0027`), 512-chunk LRU cache, `SameOnServer` CRC | M1-M2 | `[LIVE-VERIFIED]` (13x13 & highway streaming past `x=10640` on `093585d`) / `[E2E-VERIFIED]` (`12..=20`, LRU CRC) | `14.08 ms` for 169 Muldraugh chunks in `--release` |
 | Exact per-square `.lotheader` room lookup | M2 | `[UNIT-VERIFIED]` | Verified across `243` Muldraugh spawn-grid containers |
 | Multi-region spawn selection (West Point, Rosewood, Riverside) | M2 | `[UNIT-VERIFIED]` | All 4 regions parsed and verified in ignored local test; Muldraugh verified live |
-| Seasonal `IsoTree` trunk + foliage + species/erosion serialization | M2 | `[UNIT-VERIFIED]` | Replaces placeholders with separate trunk and foliage sprites; pending live GUI sign-off |
-| Chunk blend/shadow seam (`#9`, cone road western edge) | M2 | `[IN-PROGRESS]` | Floor IDs/roof flags match across 1,280 squares; visual confirmation pending in stock client |
+| Seasonal `IsoTree` trunk + foliage + species/erosion serialization | M2 | `[LIVE-VERIFIED]` | Live-verified on `093585d`: lush trunks and canopies, no green blobs |
+| Chunk blend/shadow seam (`#9`, cone road western edge) | M2 | `[IN-PROGRESS]` | Hard black `x=10640` cutoff fixed live on `093585d`; dark far chunk edge and 72 overlay/gravel diffs remain open |
 | Full `IsoRegion`, roofs/lighting, and dynamic `ClimateManager` weather | M4 | `[PLANNED]` | Currently static morning climate snapshot |
 
 ### 4. Items, loot, and persistence (`barricade-protocol`, `barricade-formats`, `barricade-server`)
@@ -95,8 +95,8 @@ Status tags used across this matrix:
 
 | Capability | Milestone | Status | Notes |
 | --- | --- | --- | --- |
-| Deterministic outdoor zombie spawning (`--zombies`, default off), single-owner authority, `0x0033`/`0x002E` sync (`#14`) | M3 | `[E2E-VERIFIED]` | Uses `.lotheader` `zombie_intensity` (`512` cap); awaits live GUI check |
-| Melee and firearm hit validation (`0x0098` + nested `0x0099..=0x009E`), ammo consumption, PvP/safety policy, death (`0x0035`/`0x0016`), lootable corpses (`0x0083`/`0x0085`) | M3 | `[E2E-VERIFIED]` | 25 HP bite, 8 door/window thump, persisted in v5 `CMB1` |
+| Deterministic outdoor zombie spawning (`--zombies`, default off), single-owner authority, `0x0033`/`0x002E` sync (`#14`) | M3 | `[LIVE-VERIFIED]` (yards & highway spawn on `093585d`) / `[IN-PROGRESS]` (naked `PSTZ`/`outfit_id` bug open) | Uses `.lotheader` `zombie_intensity` (`512` cap); outfit sync queued for `TZ-21` |
+| Melee and firearm hit validation (`0x0098` + nested `0x0099..=0x009E`), ammo consumption, PvP/safety policy, death (`0x0035`/`0x0016`), lootable corpses (`0x0083`/`0x0085`) | M3 | `[LIVE-VERIFIED]` (first kill & `0x0016` death screen on `093585d`) / `[IN-PROGRESS]` (vanish-on-hit open) / `[E2E-VERIFIED]` (corpse loot) | 25 HP bite, 8 door/window thump, persisted in v5 `CMB1`; vanish-on-hit (`0x009C`/`0x0035`/`0x0032`) queued for `TZ-21` |
 | Wounds/bleeding/armor, firearm reloading, endurance, zombie migration, persistent living population | M3 | `[PLANNED]` | Open M3 depth items |
 
 ### 8. Vehicles

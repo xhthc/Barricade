@@ -4,7 +4,12 @@ All notable changes in Barricade are tracked here against `main` commits. Target
 
 ## Unreleased (`main`)
 
-### TZ-20: Issue `#3` returning-player gaps, vanilla `ISEatFoodAction` duration, and documentation sync
+### TZ-22: Live M3 screenshots, verification checkpoint log, and status sync
+- Added 3 cropped, metadata-stripped live Build `42.23.0` playtest screenshots (`assets/screenshots/04-muldraugh-trees-zombies.png`, `05-highway-streaming-zombies.png`, `06-first-kill-death-screen.png`) and [assets/screenshots/README.md](assets/screenshots/README.md), wired into `README.md` and `README_RU.md`.
+- Added a permanent reverse-chronological `## Checkpoint & Playtest Log` table and verification-promotion rule to [docs/STATUS.md](docs/STATUS.md), and mirrored the 1-line verification rule in [CONTRIBUTING.md](CONTRIBUTING.md).
+- Recorded the `093585d` live `--zombies` playtest across `README.md`, `README_RU.md`, `docs/STATUS.md`, `docs/KNOWN_ISSUES.md`, and `docs/ROADMAP.md`: promoted seasonal trees and bushes, expanded Muldraugh highway streaming past `x=10640`, outdoor zombie spawns, first zombie kill, and `0x0016 PlayerDeath` to `[LIVE-VERIFIED]`, kept unconfirmed items (`0x00C6` stove dial, `0x009A` axe-vs-window, vanilla eat durations, `#3` reconnect) at `[E2E-VERIFIED]`, and logged two open live bugs for `TZ-21` (naked `PSTZ`/`outfit_id` zombies and vanish-on-hit `0x009C`/`0x0035`/`0x0032`).
+
+### TZ-20 (`093585d`): Issue `#3` returning-player gaps, vanilla `ISEatFoodAction` duration, and documentation sync
 - Emitted `0x0027 ServerMap` and `0x006E MetaData` unconditionally on `0x0006 PlayerConnect` so returning players who skip `0x0005 CreatePlayer` initialize their map grid and metadata (`[E2E-VERIFIED]`).
 - Stopped emitting partial `0x0011 SyncClothing` on `0x0006 PlayerConnect` so returning players do not have starter clothing stripped on Build `42.23.0`.
 - Accepted valid vanilla `chunk_grid_width` values `12..=20` in `PlayerConnectRequest`, `ServerMapPacket`, `RequestZipList`, `CancelZipList`, `ChunkObjectStateRequest`, and `barricade-server` chunk queues.
