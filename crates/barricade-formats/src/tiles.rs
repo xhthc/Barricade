@@ -849,12 +849,11 @@ fn build_sprite_def(
     })
 }
 
-fn read_bounded_file(
-    path: &Path,
+pub(crate) fn read_bounded_file_handle(
+    file: File,
     max_bytes: u64,
     kind: &'static str,
 ) -> Result<Vec<u8>, FormatError> {
-    let file = File::open(path)?;
     let meta_len = file.metadata()?.len();
     if meta_len > max_bytes {
         return Err(FormatError::LimitExceeded {
@@ -874,6 +873,14 @@ fn read_bounded_file(
         });
     }
     Ok(raw)
+}
+
+fn read_bounded_file(
+    path: &Path,
+    max_bytes: u64,
+    kind: &'static str,
+) -> Result<Vec<u8>, FormatError> {
+    read_bounded_file_handle(File::open(path)?, max_bytes, kind)
 }
 
 fn read_bounded_line(

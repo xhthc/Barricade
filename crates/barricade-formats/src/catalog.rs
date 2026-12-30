@@ -190,7 +190,7 @@ impl ItemCatalog {
                         match report.catalog.ingest_script_str(&content) {
                             Ok(loaded) => {
                                 report.items_loaded = report.items_loaded.saturating_add(loaded);
-                                for full_type in &report.catalog.load_order[prev_len..] {
+                                for full_type in report.catalog.load_order.iter().skip(prev_len) {
                                     if let Some(def) = report.catalog.items.get(full_type)
                                         && def.item_type.as_deref().is_some_and(|raw| {
                                             ItemClass::from_item_type(raw) == ItemClass::KeyRing

@@ -4,7 +4,6 @@
 mod binary;
 pub mod catalog;
 pub mod chunk;
-mod chunk_verify;
 pub mod error;
 pub mod ini;
 pub mod item_schema;

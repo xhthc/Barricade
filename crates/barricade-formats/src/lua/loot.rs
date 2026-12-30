@@ -557,11 +557,17 @@ fn roll_items_itempicker(
         }
     }
     if hits.len() > max_items {
-        let len = hits.len();
-        for i in 0..max_items {
-            let span = len - i;
-            let pick = i + ((rng.next_u64() as usize) % span);
-            hits.swap(i, pick);
+        let mut tail = hits.as_mut_slice();
+        for _ in 0..max_items {
+            let Some((first, rest)) = tail.split_first_mut() else {
+                break;
+            };
+            let span = rest.len() + 1;
+            let offset = (rng.next_u64() as usize) % span;
+            if let Some(chosen) = offset.checked_sub(1).and_then(|idx| rest.get_mut(idx)) {
+                std::mem::swap(first, chosen);
+            }
+            tail = rest;
         }
         hits.truncate(max_items);
     }
@@ -675,8 +681,7 @@ pub(crate) fn tokenize(input: &str) -> Result<Vec<Token>, FormatError> {
     let mut pos = 0usize;
     let mut line = 1usize;
 
-    while pos < bytes.len() {
-        let b = bytes[pos];
+    while let Some(&b) = bytes.get(pos) {
         if b.is_ascii_whitespace() {
             if b == b'\n' {
                 line += 1;
@@ -690,11 +695,11 @@ pub(crate) fn tokenize(input: &str) -> Result<Vec<Token>, FormatError> {
                 let start_line = line;
                 pos += 4;
                 let mut closed = false;
-                while pos < bytes.len() {
-                    if bytes[pos] == b'\n' {
+                while let Some(&cb) = bytes.get(pos) {
+                    if cb == b'\n' {
                         line += 1;
                     }
-                    if bytes[pos] == b']' && bytes.get(pos + 1) == Some(&b']') {
+                    if cb == b']' && bytes.get(pos + 1) == Some(&b']') {
                         pos += 2;
                         closed = true;
                         break;
@@ -709,7 +714,7 @@ pub(crate) fn tokenize(input: &str) -> Result<Vec<Token>, FormatError> {
                 }
             } else {
                 pos += 2;
-                while pos < bytes.len() && bytes[pos] != b'\n' {
+                while bytes.get(pos).is_some_and(|&cb| cb != b'\n') {
                     pos += 1;
                 }
             }
@@ -751,16 +756,16 @@ pub(crate) fn tokenize(input: &str) -> Result<Vec<Token>, FormatError> {
             if b == b'-' {
                 pos += 1;
             }
-            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
                 pos += 1;
             }
             if bytes.get(pos) == Some(&b'.') && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit) {
                 pos += 1;
-                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
                     pos += 1;
                 }
             }
-            let slice = &input[start..pos];
+            let slice = input.get(start..pos).unwrap_or("");
             let value = slice.parse::<f64>().map_err(|_| FormatError::LuaSyntax {
                 line,
                 message: format!("invalid number literal `{slice}`"),
@@ -775,7 +780,10 @@ pub(crate) fn tokenize(input: &str) -> Result<Vec<Token>, FormatError> {
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = pos;
             pos += 1;
-            while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+            while bytes
+                .get(pos)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            {
                 pos += 1;
             }
             while bytes.get(pos) == Some(&b'.')
@@ -784,20 +792,24 @@ pub(crate) fn tokenize(input: &str) -> Result<Vec<Token>, FormatError> {
                     .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
             {
                 pos += 1;
-                while pos < bytes.len()
-                    && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_')
+                while bytes
+                    .get(pos)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
                 {
                     pos += 1;
                 }
             }
             tokens.push(Token {
-                kind: TokenKind::Ident(input[start..pos].to_owned()),
+                kind: TokenKind::Ident(input.get(start..pos).unwrap_or("").to_owned()),
                 line,
             });
             continue;
         }
 
-        let ch = input[pos..].chars().next().unwrap_or('?');
+        let ch = input
+            .get(pos..)
+            .and_then(|s| s.chars().next())
+            .unwrap_or('?');
         return Err(FormatError::LuaSyntax {
             line,
             message: format!("unexpected character `{ch}`"),
@@ -813,7 +825,7 @@ fn read_string(
     mut line: usize,
 ) -> Result<(String, usize, usize), FormatError> {
     let start_line = line;
-    let mut chars = input[start..].char_indices();
+    let mut chars = input.get(start..).unwrap_or("").char_indices();
     let Some((_, quote)) = chars.next() else {
         return Err(FormatError::LuaSyntax {
             line: start_line,

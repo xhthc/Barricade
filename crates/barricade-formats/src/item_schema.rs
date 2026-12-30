@@ -81,8 +81,8 @@ impl ItemClass {
         if trimmed.is_empty() {
             return Self::Normal;
         }
-        let unprefixed = match trimmed.get(..5) {
-            Some(prefix) if prefix.eq_ignore_ascii_case("base:") => &trimmed[5..],
+        let unprefixed = match trimmed.split_at_checked(5) {
+            Some((prefix, rest)) if prefix.eq_ignore_ascii_case("base:") => rest,
             _ => trimmed,
         };
         match unprefixed.to_ascii_lowercase().as_str() {
