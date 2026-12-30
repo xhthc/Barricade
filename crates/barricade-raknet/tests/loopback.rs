@@ -143,6 +143,51 @@ impl TestClient {
         }
     }
 
+    async fn send_reliable(&mut self, payload: Bytes) {
+        let dg = DataDatagram {
+            flags: DATAGRAM_FLAG_DATA_DEFAULT,
+            sequence: self.next_dg_seq,
+            frames: vec![EncapsulatedFrame {
+                reliability: WireReliability::Reliable,
+                reliable_index: Some(self.next_reliable),
+                sequencing_index: None,
+                ordering_index: None,
+                ordering_channel: None,
+                split: None,
+                payload,
+            }],
+        };
+        self.next_dg_seq = self.next_dg_seq.next();
+        self.next_reliable = self.next_reliable.next();
+        let wire = dg.encode().unwrap();
+        self.socket.send(&wire).await.unwrap();
+    }
+
+    async fn send_raw_reliable_ordered(
+        &mut self,
+        channel: ChannelId,
+        ordering_index: U24,
+        payload: Bytes,
+    ) {
+        let dg = DataDatagram {
+            flags: DATAGRAM_FLAG_DATA_DEFAULT,
+            sequence: self.next_dg_seq,
+            frames: vec![EncapsulatedFrame {
+                reliability: WireReliability::ReliableOrdered,
+                reliable_index: Some(self.next_reliable),
+                sequencing_index: None,
+                ordering_index: Some(ordering_index),
+                ordering_channel: Some(channel),
+                split: None,
+                payload,
+            }],
+        };
+        self.next_dg_seq = self.next_dg_seq.next();
+        self.next_reliable = self.next_reliable.next();
+        let wire = dg.encode().unwrap();
+        self.socket.send(&wire).await.unwrap();
+    }
+
     async fn send_unreliable_sequenced(&mut self, channel: ChannelId, payload: Bytes) {
         let ch = usize::from(channel.0);
         let order_idx = self.next_order[ch];
@@ -1221,6 +1266,311 @@ async fn retry_exhaustion_evicts_unacked_peer_while_healthy_peer_continues() {
             assert_eq!(payload, ok_c2s);
         }
         other => panic!("expected PeerEvent::Payload from healthy peer, got {other:?}"),
+    }
+
+    assert!(handle.shutdown_and_wait(Duration::from_secs(2)).await);
+}
+
+#[tokio::test]
+async fn sixteen_channel_mixed_reliability_concurrent_stress_no_cross_channel_stranding() {
+    const CHANNELS: u8 = 16;
+    const KIND_ORDERED: u8 = 1;
+    const KIND_RELIABLE: u8 = 2;
+    const KIND_SEQUENCED: u8 = 3;
+
+    fn tagged_payload(ch: u8, kind: u8, seq: u8, len: usize) -> Bytes {
+        assert!(len >= 6);
+        let mut data = Vec::with_capacity(len);
+        data.push(ID_USER_PACKET_ENUM);
+        data.push(0x16);
+        data.push(ch);
+        data.push(kind);
+        data.push(seq);
+        data.push(ch ^ kind ^ seq);
+        for i in 6..len {
+            data.push(((i as u8).wrapping_mul(31)).wrapping_add(ch ^ seq));
+        }
+        Bytes::from(data)
+    }
+
+    let config = RakNetConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        server_guid: 0x0016_0016_CAFE_BABE,
+        max_connections: 4,
+        max_mtu: 1200,
+        max_packets_per_sec_per_peer: 2_000,
+        max_split_packet_bytes: 64 * 1024,
+        idle_timeout: Duration::from_secs(10),
+    };
+    let server = RakNetServer::bind(config).await.unwrap();
+    let addr = server.local_addr();
+    let (handle, mut events) = server.spawn();
+
+    let mut client = TestClient::new(addr, 0x1616_1616).await;
+    let _ = client.complete_handshake().await;
+
+    let peer_id = match timeout(Duration::from_secs(3), events.recv())
+        .await
+        .expect("timed out waiting for PeerEvent::Connected")
+        .unwrap()
+    {
+        PeerEvent::Connected { peer, .. } => peer,
+        other => panic!("expected PeerEvent::Connected, got {other:?}"),
+    };
+
+    // 1. C->S stress: deliberately hold back next_order[0] on ChannelId(0) by
+    // sending next_order[0].next() first, then blast mixed ReliableOrdered,
+    // Reliable, and UnreliableSequenced across ChannelId(0..16) concurrently.
+    let ch0_hold_ord = client.next_order[0];
+    let ch0_ord0_payload = tagged_payload(0, KIND_ORDERED, 0, 20);
+    let ch0_ord1_payload = tagged_payload(0, KIND_ORDERED, 1, 20);
+    client
+        .send_raw_reliable_ordered(ChannelId(0), ch0_hold_ord.next(), ch0_ord1_payload.clone())
+        .await;
+
+    let mut expected_c2s_ordered: [Vec<Bytes>; CHANNELS as usize] =
+        std::array::from_fn(|_| Vec::new());
+    let mut expected_c2s_reliable = std::collections::BTreeSet::new();
+    let mut expected_c2s_sequenced: [Vec<Bytes>; CHANNELS as usize] =
+        std::array::from_fn(|_| Vec::new());
+
+    for ch in 0..CHANNELS {
+        let rel_payload = tagged_payload(ch, KIND_RELIABLE, 0, 18);
+        expected_c2s_reliable.insert(rel_payload.clone());
+        client.send_reliable(rel_payload).await;
+    }
+    for ch in 1..CHANNELS {
+        let channel = ChannelId(ch);
+        let ord0 = tagged_payload(ch, KIND_ORDERED, 0, 22);
+        expected_c2s_ordered[usize::from(ch)].push(ord0.clone());
+        client.send_reliable_ordered(channel, ord0).await;
+
+        let seq_ok = tagged_payload(ch, KIND_SEQUENCED, 1, 16);
+        let seq_stale = tagged_payload(ch, KIND_SEQUENCED, 0, 16);
+        expected_c2s_sequenced[usize::from(ch)].push(seq_ok.clone());
+        client
+            .send_raw_sequenced(channel, U24::new(1), U24::new(1), seq_ok)
+            .await;
+        client
+            .send_raw_sequenced(channel, U24::new(1), U24::new(0), seq_stale)
+            .await;
+    }
+    for ch in 1..CHANNELS {
+        let channel = ChannelId(ch);
+        let ord1 = tagged_payload(ch, KIND_ORDERED, 1, 24);
+        expected_c2s_ordered[usize::from(ch)].push(ord1.clone());
+        client.send_reliable_ordered(channel, ord1).await;
+
+        let seq_epoch2 = tagged_payload(ch, KIND_SEQUENCED, 2, 16);
+        expected_c2s_sequenced[usize::from(ch)].push(seq_epoch2.clone());
+        client.send_unreliable_sequenced(channel, seq_epoch2).await;
+
+        let ord2 = tagged_payload(ch, KIND_ORDERED, 2, 26);
+        expected_c2s_ordered[usize::from(ch)].push(ord2.clone());
+        client.send_reliable_ordered(channel, ord2).await;
+    }
+
+    let mut got_c2s_ordered: [Vec<Bytes>; CHANNELS as usize] = std::array::from_fn(|_| Vec::new());
+    let mut got_c2s_reliable = std::collections::BTreeSet::new();
+    let mut got_c2s_sequenced: [Vec<Bytes>; CHANNELS as usize] =
+        std::array::from_fn(|_| Vec::new());
+
+    let expected_unblocked = 16usize + 15 * 3 + 15 * 2;
+    for _ in 0..expected_unblocked {
+        match timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("timed out waiting for unblocked C->S frames across channels 1..16")
+            .unwrap()
+        {
+            PeerEvent::Payload {
+                peer,
+                reliability,
+                channel,
+                payload,
+            } => {
+                assert_eq!(peer, peer_id);
+                let tag_ch = payload[2];
+                match reliability {
+                    Reliability::ReliableOrdered => {
+                        assert_ne!(
+                            channel,
+                            ChannelId(0),
+                            "ChannelId(0) order=1 must stay buffered until order=0 arrives"
+                        );
+                        assert_eq!(channel, ChannelId(tag_ch));
+                        got_c2s_ordered[usize::from(tag_ch)].push(payload);
+                    }
+                    Reliability::Reliable => {
+                        assert!(got_c2s_reliable.insert(payload));
+                    }
+                    Reliability::UnreliableSequenced => {
+                        assert_eq!(channel, ChannelId(tag_ch));
+                        got_c2s_sequenced[usize::from(tag_ch)].push(payload);
+                    }
+                    other => panic!("unexpected C->S reliability: {other:?}"),
+                }
+            }
+            other => panic!("expected PeerEvent::Payload, got {other:?}"),
+        }
+    }
+
+    assert_eq!(got_c2s_reliable, expected_c2s_reliable);
+    for ch in 1..usize::from(CHANNELS) {
+        assert_eq!(
+            got_c2s_ordered[ch], expected_c2s_ordered[ch],
+            "C->S ReliableOrdered mismatch on channel {ch}"
+        );
+        assert_eq!(
+            got_c2s_sequenced[ch], expected_c2s_sequenced[ch],
+            "C->S UnreliableSequenced mismatch on channel {ch}"
+        );
+    }
+
+    // Release the held-back order=0 frame on ChannelId(0) and confirm [ord0, ord1] flush in order.
+    client
+        .send_raw_reliable_ordered(ChannelId(0), ch0_hold_ord, ch0_ord0_payload.clone())
+        .await;
+    let mut ch0_flushed = Vec::new();
+    for _ in 0..2 {
+        match timeout(Duration::from_secs(3), events.recv())
+            .await
+            .expect("timed out waiting for released ChannelId(0) frames")
+            .unwrap()
+        {
+            PeerEvent::Payload {
+                peer,
+                reliability,
+                channel,
+                payload,
+            } => {
+                assert_eq!(peer, peer_id);
+                assert_eq!(reliability, Reliability::ReliableOrdered);
+                assert_eq!(channel, ChannelId(0));
+                ch0_flushed.push(payload);
+            }
+            other => panic!("expected PeerEvent::Payload on ChannelId(0), got {other:?}"),
+        }
+    }
+    assert_eq!(ch0_flushed, vec![ch0_ord0_payload, ch0_ord1_payload]);
+
+    // 2. S->C stress: interleave ReliableOrdered (including multi-part split frames
+    // on even channels), Reliable, and UnreliableSequenced across ChannelId(0..16).
+    let mut expected_s2c_ordered: [Vec<Bytes>; CHANNELS as usize] =
+        std::array::from_fn(|_| Vec::new());
+    let mut expected_s2c_reliable = std::collections::BTreeSet::new();
+    let mut expected_s2c_seq_count = 0usize;
+
+    let base_ord = |ch: u8| -> u32 { if ch == 0 { 1 } else { 0 } };
+
+    for round in 0u8..3 {
+        for ch in 0..CHANNELS {
+            let channel = ChannelId(ch);
+            let ord_len = if round == 1 && ch.is_multiple_of(2) {
+                1_600
+            } else {
+                28
+            };
+            let ord_payload = tagged_payload(ch, KIND_ORDERED, round, ord_len);
+            expected_s2c_ordered[usize::from(ch)].push(ord_payload.clone());
+            handle
+                .send(OutboundPacket {
+                    peer: peer_id,
+                    reliability: Reliability::ReliableOrdered,
+                    channel,
+                    payload: ord_payload,
+                })
+                .await
+                .unwrap();
+
+            let rel_payload = tagged_payload(ch, KIND_RELIABLE, round, 24);
+            expected_s2c_reliable.insert(rel_payload.clone());
+            handle
+                .send(OutboundPacket {
+                    peer: peer_id,
+                    reliability: Reliability::Reliable,
+                    channel,
+                    payload: rel_payload,
+                })
+                .await
+                .unwrap();
+
+            if round < 2 {
+                let seq_payload = tagged_payload(ch, KIND_SEQUENCED, round, 20);
+                expected_s2c_seq_count += 1;
+                handle
+                    .send(OutboundPacket {
+                        peer: peer_id,
+                        reliability: Reliability::UnreliableSequenced,
+                        channel,
+                        payload: seq_payload,
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    let mut got_s2c_ordered: [Vec<(U24, Bytes)>; CHANNELS as usize] =
+        std::array::from_fn(|_| Vec::new());
+    let mut got_s2c_reliable = std::collections::BTreeSet::new();
+    let mut got_s2c_sequenced = 0usize;
+    let total_expected_s2c = usize::from(CHANNELS) * 3 * 2 + expected_s2c_seq_count;
+
+    for _ in 0..total_expected_s2c {
+        let frame = client.recv_next_frame().await;
+        let DecodedMessage::Application(payload) = frame.message else {
+            panic!("expected Application frame, got {:?}", frame.message);
+        };
+        let tag_ch = payload[2];
+        let tag_kind = payload[3];
+        let tag_round = payload[4];
+        match frame.reliability {
+            WireReliability::ReliableOrdered => {
+                assert_eq!(tag_kind, KIND_ORDERED);
+                assert_eq!(frame.ordering_channel, Some(ChannelId(tag_ch)));
+                assert_eq!(frame.sequencing_index, None);
+                let ord_idx = frame.ordering_index.expect("ReliableOrdered needs ord idx");
+                got_s2c_ordered[usize::from(tag_ch)].push((ord_idx, payload));
+            }
+            WireReliability::Reliable => {
+                assert_eq!(tag_kind, KIND_RELIABLE);
+                assert_eq!(frame.ordering_channel, None);
+                assert!(got_s2c_reliable.insert(payload));
+            }
+            WireReliability::UnreliableSequenced => {
+                assert_eq!(tag_kind, KIND_SEQUENCED);
+                assert_eq!(frame.ordering_channel, Some(ChannelId(tag_ch)));
+                assert_eq!(
+                    frame.ordering_index,
+                    Some(U24::new(base_ord(tag_ch) + u32::from(tag_round) + 1))
+                );
+                assert_eq!(frame.sequencing_index, Some(U24::new(0)));
+                got_s2c_sequenced += 1;
+            }
+            other => panic!("unexpected S->C wire reliability: {other:?}"),
+        }
+    }
+
+    assert_eq!(got_s2c_reliable, expected_s2c_reliable);
+    assert_eq!(got_s2c_sequenced, expected_s2c_seq_count);
+    for ch in 0..CHANNELS {
+        let idx = usize::from(ch);
+        assert_eq!(
+            got_s2c_ordered[idx].len(),
+            3,
+            "missing S->C ReliableOrdered frames on channel {ch}"
+        );
+        for (round, (ord_idx, payload)) in got_s2c_ordered[idx].iter().enumerate() {
+            assert_eq!(
+                *ord_idx,
+                U24::new(base_ord(ch) + round as u32),
+                "wrong ordering index on channel {ch} round {round}"
+            );
+            assert_eq!(
+                payload, &expected_s2c_ordered[idx][round],
+                "payload mismatch on channel {ch} round {round}"
+            );
+        }
     }
 
     assert!(handle.shutdown_and_wait(Duration::from_secs(2)).await);

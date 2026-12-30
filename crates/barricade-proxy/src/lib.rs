@@ -1,7 +1,9 @@
 //! Transparent UDP traffic recorder and passive `.barricadecap` analyzer for Project Zomboid 42.23.
 
 pub mod audit;
+pub mod bench;
 pub mod capture;
+mod decode;
 pub mod diff;
 pub mod inspect;
 pub mod live;
@@ -10,6 +12,7 @@ pub mod relay;
 pub use audit::{
     CheckStatus, M1AuditReport, M1CheckItem, PickupLoopAnomaly, audit_m1_capture, format_m1_audit,
 };
+pub use bench::{BenchConfig, BenchReport, format_bench_json, format_bench_text, run_bench};
 pub use capture::{
     BARRICADECAP_HEADER_BYTES, BARRICADECAP_MAGIC, BARRICADECAP_RECORD_HEADER_BYTES,
     BARRICADECAP_VERSION, CaptureHeader, CaptureReader, CaptureRecord, CaptureWriter,

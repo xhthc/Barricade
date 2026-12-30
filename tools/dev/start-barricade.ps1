@@ -11,7 +11,8 @@ param(
     [string]$LogLevel = 'info,barricade_server=debug,barricade_raknet=debug',
     [string]$SandboxDir = '',
     [string]$GameDir = '',
-    [switch]$NoGameDir
+    [switch]$NoGameDir,
+    [switch]$Zombies
 )
 
 Set-StrictMode -Version Latest
@@ -82,6 +83,9 @@ $cargoArgs = @(
 if (-not [string]::IsNullOrWhiteSpace($resolvedGameDir)) {
     $cargoArgs += @('--game-dir', $resolvedGameDir)
 }
+if ($Zombies) {
+    $cargoArgs += '--zombies'
+}
 
 Write-Host '=====================================================================' -ForegroundColor Cyan
 Write-Host 'Barricade Rust Server (barricade-server)' -ForegroundColor Cyan
@@ -89,6 +93,7 @@ Write-Host '====================================================================
 Write-Host "  Bind Addr  : $Bind"
 Write-Host "  Log Level  : $LogLevel"
 Write-Host ("  Game Dir   : {0}" -f $(if ($NoGameDir) { '(disabled via -NoGameDir)' } elseif ($resolvedGameDir) { $resolvedGameDir } else { '(not detected; run setup-clean-pz.ps1 or pass -GameDir)' }))
+Write-Host ("  Zombies    : {0}" -f $(if ($Zombies) { 'enabled (--zombies)' } else { 'disabled (pass -Zombies to enable)' }))
 Write-Host "  Join Steps : Clean PZ client -> JOIN -> IP $joinHost, Port $joinPort (Direct/UDP Port $joinPort)." -ForegroundColor Yellow
 Write-Host '               Launch clients with .\tools\dev\start-client.ps1 -Slot 1 (and -Slot 2). Press Ctrl+C to stop.' -ForegroundColor Yellow
 Write-Host ''

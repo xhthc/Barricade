@@ -1,13 +1,16 @@
 //! Automated Milestone 1 capture checklist auditor (`barricade-proxy inspect --check-m1`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use barricade_core::PacketDirection;
+use barricade_raknet::{
+    DecodedDatagram, DecodedMessage, ID_USER_PACKET_ENUM, OfflinePacket, PassiveDecoderStats,
+};
 
 use crate::capture::ProxyError;
-use crate::inspect::{InspectOptions, InspectionReport, inspect_capture};
+use crate::decode::CaptureDecoder;
 
 const ZNET_RAKVOICE_OPEN: u8 = 0x2C;
 const ZNET_RAKVOICE_CONFIG: u8 = 0x2D;
@@ -75,6 +78,8 @@ pub struct M1AuditReport {
     pub capture_path: PathBuf,
     pub checks: Vec<M1CheckItem>,
     pub pickup_loop_anomalies: Vec<PickupLoopAnomaly>,
+    pub malformed_add_container: u64,
+    pub malformed_remove_container: u64,
 }
 
 impl M1AuditReport {
@@ -94,18 +99,69 @@ struct PendingItemTx {
     last_delta_us: u64,
 }
 
-/// Streaming collector invoked during `inspect_capture` to evaluate Milestone 1 invariants
+/// Streaming collector invoked during capture decoding to evaluate Milestone 1 invariants
 /// without retaining full timeline payloads in memory.
 #[derive(Debug, Default)]
 pub(crate) struct M1AuditCollector {
+    total_datagrams: u64,
+    milestones: BTreeSet<&'static str>,
+    protocol_versions: Vec<u8>,
+    c2s_pz_counts: BTreeMap<u16, u64>,
+    s2c_pz_counts: BTreeMap<u16, u64>,
+    c2s_movement_min_len: Option<usize>,
+    c2s_movement_max_len: usize,
     c2s_znet_2c: u64,
     s2c_znet_2d: u64,
+    malformed_add_container: u64,
+    malformed_remove_container: u64,
     pending_item_txs: BTreeMap<(i16, i32), PendingItemTx>,
     anomalies: Vec<PickupLoopAnomaly>,
 }
 
 impl M1AuditCollector {
-    pub(crate) fn record_app_other(&mut self, direction: PacketDirection, payload: &[u8]) {
+    pub(crate) fn record_datagram(
+        &mut self,
+        direction: PacketDirection,
+        delta_us: u64,
+        decoded: Option<&DecodedDatagram>,
+    ) {
+        self.total_datagrams = self.total_datagrams.saturating_add(1);
+        match decoded {
+            Some(DecodedDatagram::Offline(offline)) => {
+                self.milestones.insert(offline.name());
+                if let OfflinePacket::OpenConnectionRequest1(req) = offline
+                    && !self.protocol_versions.contains(&req.protocol_version)
+                {
+                    self.protocol_versions.push(req.protocol_version);
+                }
+            }
+            Some(DecodedDatagram::Data { frames, .. }) => {
+                for frame in frames {
+                    match &frame.message {
+                        DecodedMessage::Control(ctrl) => {
+                            self.milestones.insert(ctrl.name());
+                        }
+                        DecodedMessage::Application(payload) => {
+                            if let [ID_USER_PACKET_ENUM, hi, lo, ..] = payload.as_ref() {
+                                let pz_id = u16::from_be_bytes([*hi, *lo]);
+                                self.record_pz_packet(direction, pz_id, delta_us, payload);
+                            } else {
+                                self.record_app_other(direction, payload);
+                            }
+                        }
+                    }
+                }
+            }
+            Some(
+                DecodedDatagram::Ack { .. }
+                | DecodedDatagram::Nack { .. }
+                | DecodedDatagram::Unknown { .. },
+            )
+            | None => {}
+        }
+    }
+
+    fn record_app_other(&mut self, direction: PacketDirection, payload: &[u8]) {
         match (direction, payload.first().copied()) {
             (PacketDirection::ClientToServer, Some(ZNET_RAKVOICE_OPEN)) => {
                 self.c2s_znet_2c = self.c2s_znet_2c.saturating_add(1);
@@ -117,13 +173,28 @@ impl M1AuditCollector {
         }
     }
 
-    pub(crate) fn record_pz_packet(
+    fn record_pz_packet(
         &mut self,
         direction: PacketDirection,
         packet_id: u16,
         delta_us: u64,
         payload: &[u8],
     ) {
+        let counts = match direction {
+            PacketDirection::ClientToServer => &mut self.c2s_pz_counts,
+            PacketDirection::ServerToClient => &mut self.s2c_pz_counts,
+        };
+        let entry = counts.entry(packet_id).or_insert(0);
+        *entry = entry.saturating_add(1);
+
+        if direction == PacketDirection::ClientToServer && packet_id == PZ_MOVEMENT_RELIABLE {
+            self.c2s_movement_min_len = Some(
+                self.c2s_movement_min_len
+                    .map_or(payload.len(), |prev| prev.min(payload.len())),
+            );
+            self.c2s_movement_max_len = self.c2s_movement_max_len.max(payload.len());
+        }
+
         match (direction, packet_id) {
             (PacketDirection::ClientToServer, PZ_ITEM_TRANSACTION) => {
                 if let Some((state, player_id, item_id)) = parse_item_tx_request(payload)
@@ -150,11 +221,16 @@ impl M1AuditCollector {
             (PacketDirection::ServerToClient, PZ_REMOVE_ITEM_FROM_CONTAINER) => {
                 if let Some(ids) = parse_remove_container_item_ids(payload) {
                     self.resolve_matching(ids);
+                } else {
+                    self.malformed_remove_container =
+                        self.malformed_remove_container.saturating_add(1);
                 }
             }
             (PacketDirection::ServerToClient, PZ_ADD_ITEM_TO_CONTAINER) => {
                 if let Some(ids) = parse_add_container_item_ids(payload) {
                     self.resolve_matching(ids);
+                } else {
+                    self.malformed_add_container = self.malformed_add_container.saturating_add(1);
                 }
             }
             _ => {}
@@ -179,7 +255,11 @@ impl M1AuditCollector {
         }
     }
 
-    pub(crate) fn finalize(mut self, report: &InspectionReport) -> M1AuditReport {
+    pub(crate) fn finalize(
+        mut self,
+        capture_path: PathBuf,
+        stats: PassiveDecoderStats,
+    ) -> M1AuditReport {
         for ((player_id, item_id), streak) in std::mem::take(&mut self.pending_item_txs) {
             if streak.count > PICKUP_LOOP_REPEAT_THRESHOLD {
                 self.anomalies.push(PickupLoopAnomaly {
@@ -193,37 +273,53 @@ impl M1AuditCollector {
         }
 
         let checks = vec![
-            check_decode_errors(report),
-            check_handshake_and_znet(report, self.c2s_znet_2c, self.s2c_znet_2d),
-            check_login_and_chunks(report),
-            check_spawn_and_role(report),
-            check_movement(report),
-            check_door_toggle(report),
-            check_item_transfer(report, &self.anomalies),
+            check_decode_errors(self.total_datagrams, &stats),
+            check_handshake_and_znet(
+                &self.milestones,
+                &self.protocol_versions,
+                self.c2s_znet_2c,
+                self.s2c_znet_2d,
+            ),
+            check_login_and_chunks(&self.c2s_pz_counts, &self.s2c_pz_counts),
+            check_spawn_and_role(&self.c2s_pz_counts, &self.s2c_pz_counts),
+            check_movement(
+                &self.c2s_pz_counts,
+                &self.s2c_pz_counts,
+                self.c2s_movement_min_len,
+                self.c2s_movement_max_len,
+            ),
+            check_door_toggle(&self.c2s_pz_counts, &self.s2c_pz_counts),
+            check_item_transfer(
+                &self.c2s_pz_counts,
+                &self.s2c_pz_counts,
+                &self.anomalies,
+                self.malformed_add_container,
+                self.malformed_remove_container,
+            ),
         ];
 
         M1AuditReport {
-            capture_path: report.capture_path.clone(),
+            capture_path,
             checks,
             pickup_loop_anomalies: self.anomalies,
+            malformed_add_container: self.malformed_add_container,
+            malformed_remove_container: self.malformed_remove_container,
         }
     }
 }
 
 /// Passively inspects `path` and evaluates all Milestone 1 capture audit checks.
 pub fn audit_m1_capture(path: &Path) -> Result<M1AuditReport, ProxyError> {
-    let options = InspectOptions {
-        summary: false,
-        timeline: false,
-        raw_udp: false,
-        report: false,
-        check_m1: true,
-        ..InspectOptions::default()
-    };
-    let report = inspect_capture(path, &options)?;
-    report.m1_audit.ok_or_else(|| {
-        ProxyError::InvalidArgs("M1 audit was not populated during inspection".to_owned())
-    })
+    let mut decoder = CaptureDecoder::open(path)?;
+    let mut collector = M1AuditCollector::default();
+    while let Some(item) = decoder.next_record()? {
+        collector.record_datagram(
+            item.record.direction,
+            item.record.delta_us,
+            item.decoded.as_ref().ok(),
+        );
+    }
+    Ok(collector.finalize(path.to_path_buf(), decoder.stats()))
 }
 
 /// Formats an `M1AuditReport` as a clean Markdown checklist (`PASS` / `WARN` / `MISSING`).
@@ -287,20 +383,20 @@ pub(crate) fn format_m1_audit_into(out: &mut String, audit: &M1AuditReport) {
     }
 }
 
-fn pkt_count(map: &BTreeMap<u16, crate::inspect::PzPacketStats>, id: u16) -> u64 {
-    map.get(&id).map_or(0, |s| s.count)
+fn pkt_count(map: &BTreeMap<u16, u64>, id: u16) -> u64 {
+    map.get(&id).copied().unwrap_or(0)
 }
 
-fn check_decode_errors(report: &InspectionReport) -> M1CheckItem {
+fn check_decode_errors(total_datagrams: u64, stats: &PassiveDecoderStats) -> M1CheckItem {
     let name = "Zero RakNet decode errors";
-    if report.total_datagrams == 0 {
+    if total_datagrams == 0 {
         return M1CheckItem {
             name,
             status: CheckStatus::Missing,
             details: "capture contains 0 datagrams".to_owned(),
         };
     }
-    let status = if report.decode_errors == 0 && report.unknown_datagrams == 0 {
+    let status = if stats.decode_errors == 0 && stats.unknown_datagrams == 0 {
         CheckStatus::Pass
     } else {
         CheckStatus::Warn
@@ -309,16 +405,18 @@ fn check_decode_errors(report: &InspectionReport) -> M1CheckItem {
         name,
         status,
         details: format!(
-            "`decode_errors={}`, `unknown_datagrams={}`, `split_reassembled={}`, `datagrams={}`",
-            report.decode_errors,
-            report.unknown_datagrams,
-            report.split_packets_reassembled,
-            report.total_datagrams
+            "`decode_errors={}`, `unknown_datagrams={}`, `split_reassembled={}`, `datagrams={total_datagrams}`",
+            stats.decode_errors, stats.unknown_datagrams, stats.split.packets_reassembled
         ),
     }
 }
 
-fn check_handshake_and_znet(report: &InspectionReport, c2s_2c: u64, s2c_2d: u64) -> M1CheckItem {
+fn check_handshake_and_znet(
+    milestones: &BTreeSet<&'static str>,
+    protocol_versions: &[u8],
+    c2s_2c: u64,
+    s2c_2d: u64,
+) -> M1CheckItem {
     let name = "Handshake & 0x2c/0x2d RakVoice parity";
     let required_milestones = [
         "OpenConnectionRequest1",
@@ -331,12 +429,12 @@ fn check_handshake_and_znet(report: &InspectionReport, c2s_2c: u64, s2c_2d: u64)
     ];
     let present = required_milestones
         .iter()
-        .filter(|&&m| report.milestones.contains_key(m))
+        .filter(|&&m| milestones.contains(m))
         .count();
     let missing_hs: Vec<&str> = required_milestones
         .iter()
         .copied()
-        .filter(|&m| !report.milestones.contains_key(m))
+        .filter(|&m| !milestones.contains(m))
         .collect();
 
     let status = if present == 0 && c2s_2c == 0 && s2c_2d == 0 {
@@ -348,9 +446,8 @@ fn check_handshake_and_znet(report: &InspectionReport, c2s_2c: u64, s2c_2d: u64)
     };
 
     let mut details = format!(
-        "RakNet={present}/{}, `proto={:?}`, `0x2c C->S={c2s_2c}`, `0x2d S->C={s2c_2d}`",
+        "RakNet={present}/{}, `proto={protocol_versions:?}`, `0x2c C->S={c2s_2c}`, `0x2d S->C={s2c_2d}`",
         required_milestones.len(),
-        report.handshake.protocol_versions
     );
     if !missing_hs.is_empty() {
         let _ = write!(details, "; missing handshake: `{}`", missing_hs.join(", "));
@@ -366,12 +463,12 @@ fn check_handshake_and_znet(report: &InspectionReport, c2s_2c: u64, s2c_2d: u64)
     }
 }
 
-fn check_login_and_chunks(report: &InspectionReport) -> M1CheckItem {
+fn check_login_and_chunks(c2s_pz: &BTreeMap<u16, u64>, s2c_pz: &BTreeMap<u16, u64>) -> M1CheckItem {
     let name = "Login (0x0001) + RequestData (0x002B) + SentChunk (0x0028)";
-    let login = pkt_count(&report.c2s_pz_packets, PZ_LOGIN);
-    let req_s2c = pkt_count(&report.s2c_pz_packets, PZ_REQUEST_DATA);
-    let req_c2s = pkt_count(&report.c2s_pz_packets, PZ_REQUEST_DATA);
-    let chunks = pkt_count(&report.s2c_pz_packets, PZ_SENT_CHUNK);
+    let login = pkt_count(c2s_pz, PZ_LOGIN);
+    let req_s2c = pkt_count(s2c_pz, PZ_REQUEST_DATA);
+    let req_c2s = pkt_count(c2s_pz, PZ_REQUEST_DATA);
+    let chunks = pkt_count(s2c_pz, PZ_SENT_CHUNK);
 
     let status = if login == 0 && req_s2c == 0 && chunks == 0 {
         CheckStatus::Missing
@@ -390,13 +487,13 @@ fn check_login_and_chunks(report: &InspectionReport) -> M1CheckItem {
     }
 }
 
-fn check_spawn_and_role(report: &InspectionReport) -> M1CheckItem {
+fn check_spawn_and_role(c2s_pz: &BTreeMap<u16, u64>, s2c_pz: &BTreeMap<u16, u64>) -> M1CheckItem {
     let name = "CreatePlayer (0x0005) + PlayerConnect (0x0006) + ConnectedPlayer (0x0007) + PlayerRole (0x0130)";
-    let cp_c2s = pkt_count(&report.c2s_pz_packets, PZ_CREATE_PLAYER);
-    let cp_s2c = pkt_count(&report.s2c_pz_packets, PZ_CREATE_PLAYER);
-    let pc_c2s = pkt_count(&report.c2s_pz_packets, PZ_PLAYER_CONNECT);
-    let conn_s2c = pkt_count(&report.s2c_pz_packets, PZ_CONNECTED_PLAYER);
-    let role_s2c = pkt_count(&report.s2c_pz_packets, PZ_PLAYER_ROLE);
+    let cp_c2s = pkt_count(c2s_pz, PZ_CREATE_PLAYER);
+    let cp_s2c = pkt_count(s2c_pz, PZ_CREATE_PLAYER);
+    let pc_c2s = pkt_count(c2s_pz, PZ_PLAYER_CONNECT);
+    let conn_s2c = pkt_count(s2c_pz, PZ_CONNECTED_PLAYER);
+    let role_s2c = pkt_count(s2c_pz, PZ_PLAYER_ROLE);
 
     let status = if cp_c2s == 0 && cp_s2c == 0 && pc_c2s == 0 && conn_s2c == 0 && role_s2c == 0 {
         CheckStatus::Missing
@@ -415,33 +512,39 @@ fn check_spawn_and_role(report: &InspectionReport) -> M1CheckItem {
     }
 }
 
-fn check_movement(report: &InspectionReport) -> M1CheckItem {
+fn check_movement(
+    c2s_pz: &BTreeMap<u16, u64>,
+    s2c_pz: &BTreeMap<u16, u64>,
+    c2s_min_len: Option<usize>,
+    c2s_max_len: usize,
+) -> M1CheckItem {
     let name = "Movement (0x000D) observed";
-    let c2s = report.c2s_pz_packets.get(&PZ_MOVEMENT_RELIABLE);
-    let s2c = pkt_count(&report.s2c_pz_packets, PZ_MOVEMENT_RELIABLE);
-    match c2s {
-        Some(stats) if stats.count > 0 => M1CheckItem {
+    let c2s_count = pkt_count(c2s_pz, PZ_MOVEMENT_RELIABLE);
+    let s2c = pkt_count(s2c_pz, PZ_MOVEMENT_RELIABLE);
+    if c2s_count > 0 {
+        let min_len = c2s_min_len.unwrap_or(0);
+        M1CheckItem {
             name,
             status: CheckStatus::Pass,
             details: format!(
-                "`0x000D C->S={}` (`{}..{}B`), `S->C={s2c}`",
-                stats.count, stats.min_len, stats.max_len
+                "`0x000D C->S={c2s_count}` (`{min_len}..{c2s_max_len}B`), `S->C={s2c}`"
             ),
-        },
-        _ => M1CheckItem {
+        }
+    } else {
+        M1CheckItem {
             name,
             status: CheckStatus::Missing,
             details: format!("`0x000D C->S=0`, `S->C={s2c}`"),
-        },
+        }
     }
 }
 
-fn check_door_toggle(report: &InspectionReport) -> M1CheckItem {
+fn check_door_toggle(c2s_pz: &BTreeMap<u16, u64>, s2c_pz: &BTreeMap<u16, u64>) -> M1CheckItem {
     let name = "Door toggle (0x007A + 0x00C5) observed";
-    let act_c2s = pkt_count(&report.c2s_pz_packets, PZ_NET_TIMED_ACTION);
-    let act_s2c = pkt_count(&report.s2c_pz_packets, PZ_NET_TIMED_ACTION);
-    let sync_s2c = pkt_count(&report.s2c_pz_packets, PZ_SYNC_ISO_OBJECT);
-    let sync_c2s = pkt_count(&report.c2s_pz_packets, PZ_SYNC_ISO_OBJECT);
+    let act_c2s = pkt_count(c2s_pz, PZ_NET_TIMED_ACTION);
+    let act_s2c = pkt_count(s2c_pz, PZ_NET_TIMED_ACTION);
+    let sync_s2c = pkt_count(s2c_pz, PZ_SYNC_ISO_OBJECT);
+    let sync_c2s = pkt_count(c2s_pz, PZ_SYNC_ISO_OBJECT);
 
     let status = if act_c2s == 0 && act_s2c == 0 && sync_s2c == 0 && sync_c2s == 0 {
         CheckStatus::Missing
@@ -460,14 +563,20 @@ fn check_door_toggle(report: &InspectionReport) -> M1CheckItem {
     }
 }
 
-fn check_item_transfer(report: &InspectionReport, anomalies: &[PickupLoopAnomaly]) -> M1CheckItem {
+fn check_item_transfer(
+    c2s_pz: &BTreeMap<u16, u64>,
+    s2c_pz: &BTreeMap<u16, u64>,
+    anomalies: &[PickupLoopAnomaly],
+    malformed_add: u64,
+    malformed_remove: u64,
+) -> M1CheckItem {
     let name = "Item transfer (0x0078 + 0x007E + 0x007D) & pickup-loop check";
-    let tx_c2s = pkt_count(&report.c2s_pz_packets, PZ_ITEM_TRANSACTION);
-    let tx_s2c = pkt_count(&report.s2c_pz_packets, PZ_ITEM_TRANSACTION);
-    let rem_s2c = pkt_count(&report.s2c_pz_packets, PZ_REMOVE_ITEM_FROM_CONTAINER);
-    let add_s2c = pkt_count(&report.s2c_pz_packets, PZ_ADD_ITEM_TO_CONTAINER);
+    let tx_c2s = pkt_count(c2s_pz, PZ_ITEM_TRANSACTION);
+    let tx_s2c = pkt_count(s2c_pz, PZ_ITEM_TRANSACTION);
+    let rem_s2c = pkt_count(s2c_pz, PZ_REMOVE_ITEM_FROM_CONTAINER);
+    let add_s2c = pkt_count(s2c_pz, PZ_ADD_ITEM_TO_CONTAINER);
 
-    let status = if !anomalies.is_empty() {
+    let status = if !anomalies.is_empty() || malformed_add > 0 || malformed_remove > 0 {
         CheckStatus::Warn
     } else if tx_c2s == 0 && tx_s2c == 0 && rem_s2c == 0 && add_s2c == 0 {
         CheckStatus::Missing
@@ -478,13 +587,19 @@ fn check_item_transfer(report: &InspectionReport, anomalies: &[PickupLoopAnomaly
     };
 
     let mut details = format!(
-        "`0x0078 C->S={tx_c2s}/S->C={tx_s2c}`, `0x007E S->C={rem_s2c}`, `0x007D S->C={add_s2c}`, `pickup_loops={}`",
+        "`0x0078 C->S={tx_c2s}/S->C={tx_s2c}`, `0x007E S->C={rem_s2c}`, `0x007D S->C={add_s2c}`, `pickup_loops={}`, `malformed_add={malformed_add}`, `malformed_remove={malformed_remove}`",
         anomalies.len()
     );
     if !anomalies.is_empty() {
         let _ = write!(
             details,
             " (FLAGGED: repeated `0x0078` > {PICKUP_LOOP_REPEAT_THRESHOLD}x without `0x007E`/`0x007D`)"
+        );
+    }
+    if malformed_add > 0 || malformed_remove > 0 {
+        let _ = write!(
+            details,
+            " (FLAGGED: unparseable `0x007D`/`0x007E` container sync payload)"
         );
     }
 
@@ -911,6 +1026,8 @@ mod tests {
             collector.pending_item_txs.get(&(7, 25)).map(|tx| tx.count),
             Some(4)
         );
+        assert_eq!(collector.malformed_add_container, 1);
+        assert_eq!(collector.malformed_remove_container, 1);
         assert!(collector.anomalies.is_empty());
 
         collector.record_pz_packet(
@@ -1006,8 +1123,10 @@ mod tests {
         path
     }
 
-    #[test]
-    fn passes_all_m1_checks_on_complete_clean_session_capture() {
+    fn build_clean_m1_session_records(
+        remove_pkt: Vec<u8>,
+        add_pkt: Vec<u8>,
+    ) -> Vec<(u64, PacketDirection, Vec<u8>)> {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 16261);
         let mut c_seq = 0u32;
         let mut s_seq = 0u32;
@@ -1024,7 +1143,7 @@ mod tests {
 
         let item_id = 0x695B_F810i32;
 
-        let records = vec![
+        vec![
             (
                 10,
                 PacketDirection::ClientToServer,
@@ -1194,28 +1313,73 @@ mod tests {
                 PacketDirection::ServerToClient,
                 next_s(pz(PZ_ITEM_TRANSACTION, &[1, 2, 0, 0])),
             ),
-            (
-                240,
-                PacketDirection::ServerToClient,
-                next_s(remove_items_s2c(&[item_id])),
-            ),
-            (
-                250,
-                PacketDirection::ServerToClient,
-                next_s(add_item_s2c(item_id)),
-            ),
-        ];
+            (240, PacketDirection::ServerToClient, next_s(remove_pkt)),
+            (250, PacketDirection::ServerToClient, next_s(add_pkt)),
+        ]
+    }
+
+    #[test]
+    fn passes_all_m1_checks_on_complete_clean_session_capture() {
+        let item_id = 0x695B_F810i32;
+        let records =
+            build_clean_m1_session_records(remove_items_s2c(&[item_id]), add_item_s2c(item_id));
 
         let path = write_test_capture("clean_pass", &records);
         let audit = audit_m1_capture(&path).unwrap();
         assert!(audit.all_passed(), "audit: {audit:?}");
         assert!(audit.pickup_loop_anomalies.is_empty());
+        assert_eq!(audit.malformed_add_container, 0);
+        assert_eq!(audit.malformed_remove_container, 0);
 
         let md = format_m1_audit(&audit);
         assert!(md.contains("`7 PASS` / `0 WARN` / `0 MISSING`"));
+        assert!(md.contains("`malformed_add=0`, `malformed_remove=0`"));
         assert!(!md.contains("Pickup-Loop Anomalies"));
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn malformed_add_and_remove_container_packets_cannot_pass_m1_cleanly() {
+        let item_id = 0x695B_F810i32;
+        // Malformed 0x007D: truncated flat payload failing structural ID extraction.
+        let malformed_add = pz(PZ_ADD_ITEM_TO_CONTAINER, &[0x07, 0, 0, 0, 1, 0, 0]);
+        let add_records =
+            build_clean_m1_session_records(remove_items_s2c(&[item_id]), malformed_add);
+        let add_path = write_test_capture("malformed_add", &add_records);
+        let add_audit = audit_m1_capture(&add_path).unwrap();
+        assert!(!add_audit.all_passed(), "malformed 0x007D must not pass M1");
+        assert_eq!(add_audit.malformed_add_container, 1);
+        assert_eq!(add_audit.malformed_remove_container, 0);
+        let item_check = add_audit
+            .checks
+            .iter()
+            .find(|c| c.name.contains("Item transfer"))
+            .unwrap();
+        assert_eq!(item_check.status, CheckStatus::Warn);
+        assert!(item_check.details.contains("malformed_add=1"));
+        assert!(item_check.details.contains("malformed_remove=0"));
+        let add_md = format_m1_audit(&add_audit);
+        assert!(add_md.contains("`6 PASS` / `1 WARN` / `0 MISSING`"));
+        let _ = fs::remove_file(&add_path);
+
+        // Malformed 0x007E: trailing byte after valid item list.
+        let mut malformed_remove = remove_items_s2c(&[item_id]);
+        malformed_remove.push(0xAA);
+        let rem_records = build_clean_m1_session_records(malformed_remove, add_item_s2c(item_id));
+        let rem_path = write_test_capture("malformed_remove", &rem_records);
+        let rem_audit = audit_m1_capture(&rem_path).unwrap();
+        assert!(!rem_audit.all_passed(), "malformed 0x007E must not pass M1");
+        assert_eq!(rem_audit.malformed_add_container, 0);
+        assert_eq!(rem_audit.malformed_remove_container, 1);
+        let rem_check = rem_audit
+            .checks
+            .iter()
+            .find(|c| c.name.contains("Item transfer"))
+            .unwrap();
+        assert_eq!(rem_check.status, CheckStatus::Warn);
+        assert!(rem_check.details.contains("malformed_remove=1"));
+        let _ = fs::remove_file(&rem_path);
     }
 
     #[test]
