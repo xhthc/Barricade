@@ -1,0 +1,689 @@
+use barricade_core::{OnlineId, PeerId};
+use barricade_protocol::ProtocolError;
+use barricade_protocol::packets::*;
+use std::time::{Duration, Instant};
+use tracing::debug;
+
+use super::{
+    DispatchError, PendingTimedAction, ProtocolHandler, ServerCommand, can_access, door_sync, game,
+    within_reach,
+};
+use crate::session::{PeerSession, SessionManager, SessionState};
+use crate::world::{ContainerKey, ItemId, ObjectKey, WorldState};
+
+const MAX_PENDING_ACTIONS_PER_PEER: usize = 8;
+pub(super) enum ScheduledActionKind {
+    OpenCloseWindow {
+        key: ObjectKey,
+    },
+    ToggleStove {
+        key: ObjectKey,
+    },
+    ToggleLight {
+        key: ObjectKey,
+    },
+    EquipWeapon {
+        item_id: ItemId,
+        primary: bool,
+        two_hands: bool,
+    },
+    Unequip {
+        item_id: ItemId,
+    },
+    WearClothing {
+        item_id: ItemId,
+        body_location: String,
+    },
+    EatFood {
+        item_id: ItemId,
+        percentage: f64,
+    },
+}
+
+impl ProtocolHandler {
+    pub(super) fn commit_timed_action(
+        &self,
+        action: PendingTimedAction,
+        sessions: &mut SessionManager,
+        world: &mut WorldState,
+        out: &mut Vec<ServerCommand>,
+    ) -> Result<(), ProtocolError> {
+        let active = sessions.get(action.peer).is_some_and(|s| {
+            s.state == SessionState::InWorld
+                && s.online_id == action.online_id
+                && s.session_generation == action.session_generation
+        });
+        if !active {
+            return Ok(());
+        }
+        let send_reject = |out: &mut Vec<ServerCommand>| -> Result<(), ProtocolError> {
+            out.push(game(
+                action.peer,
+                NetTimedActionPacket {
+                    transaction_id: action.transaction_id,
+                    player_ref: action.online_id.0,
+                    action: TimedAction::Reject,
+                }
+                .encode()?,
+            ));
+            Ok(())
+        };
+        let send_done = |out: &mut Vec<ServerCommand>| -> Result<(), ProtocolError> {
+            out.push(game(
+                action.peer,
+                NetTimedActionPacket {
+                    transaction_id: action.transaction_id,
+                    player_ref: action.online_id.0,
+                    action: TimedAction::Done,
+                }
+                .encode()?,
+            ));
+            Ok(())
+        };
+
+        match action.kind {
+            ScheduledActionKind::OpenCloseWindow { key } => {
+                let Ok((win, notify)) = world.toggle_window(key, action.online_id) else {
+                    return send_reject(out);
+                };
+                let sync = SyncIsoObject::Window {
+                    square: key.square,
+                    object_index: i16::from(key.object_index),
+                    open: win.is_open,
+                    destroyed: win.destroyed,
+                    locked: win.is_locked,
+                    perma_locked: win.perma_locked,
+                    glass_removed: win.glass_removed,
+                    health: win.health,
+                }
+                .encode()?;
+                for s in sessions.in_world() {
+                    if notify.binary_search(&s.online_id).is_ok() {
+                        out.push(game(s.peer_id, sync.clone()));
+                    }
+                }
+                send_done(out)
+            }
+            ScheduledActionKind::ToggleStove { key } => {
+                let Ok((stove, notify)) = world.toggle_stove(key, action.online_id) else {
+                    return send_reject(out);
+                };
+                let sync = SyncIsoObject::Stove {
+                    square: key.square,
+                    object_index: i16::from(key.object_index),
+                    activated: stove.activated,
+                    seconds_timer: stove.seconds_timer,
+                    max_temperature: stove.max_temperature,
+                }
+                .encode()?;
+                for s in sessions.in_world() {
+                    if notify.binary_search(&s.online_id).is_ok() {
+                        out.push(game(s.peer_id, sync.clone()));
+                    }
+                }
+                send_done(out)
+            }
+            ScheduledActionKind::ToggleLight { key } => {
+                let Ok((ls, notify)) = world.toggle_light_switch(key, action.online_id) else {
+                    return send_reject(out);
+                };
+                let sync = SyncIsoObject::LightSwitch {
+                    square: key.square,
+                    object_index: i16::from(key.object_index),
+                    activated: ls.activated,
+                }
+                .encode()?;
+                for s in sessions.in_world() {
+                    if notify.binary_search(&s.online_id).is_ok() {
+                        out.push(game(s.peer_id, sync.clone()));
+                    }
+                }
+                send_done(out)
+            }
+            ScheduledActionKind::EquipWeapon {
+                item_id,
+                primary,
+                two_hands,
+            } => {
+                let owner_inv = ContainerKey::PlayerInventory(action.online_id);
+                if world
+                    .get_item(item_id)
+                    .is_none_or(|r| r.location != owner_inv)
+                {
+                    return send_reject(out);
+                }
+                let (new_primary, new_secondary) = {
+                    let Some(sess) = sessions.get_mut(action.peer) else {
+                        return Ok(());
+                    };
+                    if two_hands {
+                        sess.character.primary_hand = Some(item_id);
+                        sess.character.secondary_hand = Some(item_id);
+                    } else if primary {
+                        if sess.character.secondary_hand == Some(item_id) {
+                            sess.character.secondary_hand = None;
+                        }
+                        sess.character.primary_hand = Some(item_id);
+                    } else {
+                        if sess.character.primary_hand == Some(item_id) {
+                            sess.character.primary_hand = None;
+                        }
+                        sess.character.secondary_hand = Some(item_id);
+                    }
+                    (sess.character.primary_hand, sess.character.secondary_hand)
+                };
+                let equip_frame = self
+                    .build_equip_sync(action.online_id, new_primary, new_secondary, world)?
+                    .encode()?;
+                for s in sessions.in_world() {
+                    out.push(game(s.peer_id, equip_frame.clone()));
+                }
+                send_done(out)
+            }
+            ScheduledActionKind::Unequip { item_id } => {
+                let (hands_changed, clothing_changed, primary, secondary, clothing_pkt) = {
+                    let Some(sess) = sessions.get_mut(action.peer) else {
+                        return Ok(());
+                    };
+                    let mut hc = false;
+                    if sess.character.primary_hand == Some(item_id) {
+                        sess.character.primary_hand = None;
+                        hc = true;
+                    }
+                    if sess.character.secondary_hand == Some(item_id) {
+                        sess.character.secondary_hand = None;
+                        hc = true;
+                    }
+                    let before_worn = sess.character.worn_items.len();
+                    sess.character
+                        .worn_items
+                        .retain(|_, (id, _)| *id != item_id);
+                    let cc = sess.character.worn_items.len() != before_worn;
+                    let cp = cc.then(|| build_sync_clothing_packet(sess));
+                    (
+                        hc,
+                        cc,
+                        sess.character.primary_hand,
+                        sess.character.secondary_hand,
+                        cp,
+                    )
+                };
+                if hands_changed {
+                    let eq = self
+                        .build_equip_sync(action.online_id, primary, secondary, world)?
+                        .encode()?;
+                    for s in sessions.in_world() {
+                        out.push(game(s.peer_id, eq.clone()));
+                    }
+                }
+                if clothing_changed && let Some(pkt) = clothing_pkt {
+                    let cf = pkt.encode()?;
+                    for s in sessions.in_world() {
+                        out.push(game(s.peer_id, cf.clone()));
+                    }
+                }
+                send_done(out)
+            }
+            ScheduledActionKind::WearClothing {
+                item_id,
+                body_location,
+            } => {
+                let owner_inv = ContainerKey::PlayerInventory(action.online_id);
+                let Some(record) = world.get_item(item_id) else {
+                    return send_reject(out);
+                };
+                if record.location != owner_inv {
+                    return send_reject(out);
+                }
+                let full_type = record.full_type.clone();
+                let clothing_pkt = {
+                    let Some(sess) = sessions.get_mut(action.peer) else {
+                        return Ok(());
+                    };
+                    sess.character
+                        .worn_items
+                        .insert(body_location, (item_id, full_type));
+                    build_sync_clothing_packet(sess)
+                };
+                let cf = clothing_pkt.encode()?;
+                for s in sessions.in_world() {
+                    out.push(game(s.peer_id, cf.clone()));
+                }
+                send_done(out)
+            }
+            ScheduledActionKind::EatFood {
+                item_id,
+                percentage,
+            } => {
+                let owner_inv = ContainerKey::PlayerInventory(action.online_id);
+                let Some(record) = world.get_item(item_id) else {
+                    return send_reject(out);
+                };
+                if record.location != owner_inv {
+                    return send_reject(out);
+                }
+                let full_type = record.full_type.clone();
+                let condition = i32::from(record.condition);
+                let Some(stats) = self.items.typed_stats(&full_type) else {
+                    return send_reject(out);
+                };
+
+                let prev_frac = world.food_fraction(item_id);
+                let pct = (percentage as f32).clamp(0.01, 1.0);
+                let new_frac = (prev_frac - pct).max(0.0);
+                let eaten_frac = (prev_frac - new_frac).max(0.0);
+
+                // Update player hunger/thirst/nutrition on session and send 0x00A8 PlayerStats.
+                let player_stats_frame = {
+                    let Some(sess) = sessions.get_mut(action.peer) else {
+                        return Ok(());
+                    };
+                    let hunger_delta = (stats.hunger_change / 100.0) * eaten_frac;
+                    sess.character.hunger = (sess.character.hunger + hunger_delta).clamp(0.0, 1.0);
+                    if hunger_delta < 0.0 && sess.character.hunger <= 0.15 {
+                        // Vanilla Build 42 drives the "Well Fed" moodle via BodyDamage.HealthFromFoodTimer.
+                        let fullness_bonus = (-hunger_delta * 12_000.0).max(600.0);
+                        sess.character.health_from_food_timer =
+                            (sess.character.health_from_food_timer + fullness_bonus)
+                                .clamp(0.0, 4_800.0);
+                    }
+                    sess.character.thirst = (sess.character.thirst
+                        + (stats.thirst_change / 100.0) * eaten_frac)
+                        .clamp(0.0, 1.0);
+                    sess.character.calories = (sess.character.calories
+                        + stats.calories * eaten_frac)
+                        .clamp(-2200.0, 3700.0);
+                    sess.character.proteins =
+                        (sess.character.proteins + stats.proteins * eaten_frac).max(0.0);
+                    sess.character.lipids =
+                        (sess.character.lipids + stats.lipids * eaten_frac).max(0.0);
+                    sess.character.carbohydrates =
+                        (sess.character.carbohydrates + stats.carbohydrates * eaten_frac).max(0.0);
+                    sess.character.unhappiness = (sess.character.unhappiness
+                        + stats.unhappy_change * eaten_frac)
+                        .clamp(0.0, 100.0);
+                    sess.character.boredom = (sess.character.boredom
+                        + stats.boredom_change * eaten_frac)
+                        .clamp(0.0, 100.0);
+                    sess.last_stats_tick = world.tick();
+                    sess.player_stats_packet().encode()?
+                };
+
+                let owner_cid = ContainerId::PlayerInventory(action.online_id.0);
+                let wire_item_id = item_id.0 as i32;
+                if new_frac <= 0.01 {
+                    if world
+                        .delete_item(item_id, owner_inv, action.online_id)
+                        .is_err()
+                    {
+                        return send_reject(out);
+                    }
+                    if let Some(session) = sessions.get_mut(action.peer) {
+                        session.character.detach_item(item_id);
+                    }
+                    let del = SyncItemDeletePacket {
+                        container: owner_cid,
+                        item_ids: vec![wire_item_id],
+                    }
+                    .encode()?;
+                    out.push(game(action.peer, del));
+                } else {
+                    world.set_food_fraction(item_id, new_frac);
+                    let display_name = self.items.display_name(&full_type);
+                    let item_stats = ItemStatsPacket {
+                        container: owner_cid,
+                        item_id: wire_item_id,
+                        condition,
+                        uses: 1,
+                        used_delta: new_frac,
+                        heat: 1.0,
+                        food: Some(FoodItemStats {
+                            hung_change: Some((stats.hunger_change / 100.0) * new_frac),
+                            nutrition: Some([
+                                stats.calories * new_frac,
+                                stats.proteins * new_frac,
+                                stats.lipids * new_frac,
+                                stats.carbohydrates * new_frac,
+                            ]),
+                            thirst_change: (stats.thirst_change != 0.0)
+                                .then_some((stats.thirst_change / 100.0) * new_frac),
+                            unhappy_change: (stats.unhappy_change != 0.0)
+                                .then_some(stats.unhappy_change * new_frac),
+                            boredom_change: (stats.boredom_change != 0.0)
+                                .then_some(stats.boredom_change * new_frac),
+                            poison_power: stats.poison_power.clamp(0, i32::from(i8::MAX)) as i8,
+                            base_hunger: Some(stats.hunger_change / 100.0),
+                            display_name,
+                            actual_weight_unmodded: (stats.weight * new_frac).max(0.01),
+                        }),
+                        wet_cooldown: None,
+                    }
+                    .encode()?;
+                    out.push(game(action.peer, item_stats));
+                }
+
+                out.push(game(action.peer, player_stats_frame));
+                send_done(out)
+            }
+        }
+    }
+
+    pub(super) fn cancel_action(&mut self, peer: PeerId, transaction_id: u8) {
+        if let Some(pos) = self
+            .pending_actions
+            .iter()
+            .position(|a| a.peer == peer && a.transaction_id == transaction_id)
+        {
+            let removed = self.pending_actions.remove(pos);
+            if let Some(id) = removed.reserved_item {
+                self.reserved_items.remove(&id);
+            }
+        }
+    }
+
+    pub(super) fn handle_timed_action(
+        &mut self,
+        sessions: &SessionManager,
+        world: &mut WorldState,
+        peer: PeerId,
+        actor: OnlineId,
+        body: &[u8],
+    ) -> Result<Vec<ServerCommand>, DispatchError> {
+        if let &[transaction_id, 0, ..] = body {
+            self.cancel_action(peer, transaction_id);
+            return Ok(Vec::new());
+        }
+        let &[transaction_id, 1, _, _, ..] = body else {
+            return Err(ProtocolError::InvalidField("timed action request").into());
+        };
+        let reply = |action| {
+            NetTimedActionPacket {
+                transaction_id,
+                player_ref: actor.0,
+                action,
+            }
+            .encode()
+            .map(|frame| game(peer, frame))
+        };
+        let reject = || {
+            debug!(peer_id = peer.0, transaction_id, "NetTimedAction Reject");
+            Ok(vec![reply(TimedAction::Reject)?])
+        };
+        let request = match NetTimedActionPacket::decode(body) {
+            Ok(request) => request,
+            Err(ProtocolError::InvalidField(_)) => return reject(),
+            Err(error) => return Err(error.into()),
+        };
+        if request.player_ref != 0 {
+            return reject();
+        }
+        let Some(session_generation) = sessions.get(peer).map(|s| s.session_generation) else {
+            return reject();
+        };
+
+        if let TimedAction::Other { name, .. } = &request.action {
+            if name == "ISWaitWhileGettingUp" {
+                return Ok(vec![
+                    reply(TimedAction::Accept { duration_ms: -1 })?,
+                    reply(TimedAction::Done)?,
+                ]);
+            }
+            debug!(peer_id = peer.0, name, "unsupported timed action");
+            return reject();
+        }
+
+        if let TimedAction::OpenCloseDoor {
+            character_id,
+            square,
+            object_index,
+        } = request.action
+        {
+            if character_id != actor.0
+                || !can_access(world, actor, ContainerKey::GroundSquare(square))
+                || !within_reach(world, actor, ContainerKey::GroundSquare(square))
+            {
+                return reject();
+            }
+            let Some(key) = world.door_for_object(square, object_index as u8) else {
+                return reject();
+            };
+            let Ok(result) = world.toggle_door_group(key, actor) else {
+                return reject();
+            };
+            let parts: Vec<NetObjectRef> = result
+                .garage_parts
+                .into_iter()
+                .map(|(sq, idx)| NetObjectRef {
+                    square: sq,
+                    object_index: idx,
+                })
+                .collect();
+            let sync = door_sync(result.primary_key, &result.primary_door, parts).encode()?;
+            let mut out = vec![reply(TimedAction::Accept { duration_ms: 0 })?];
+            for session in sessions.in_world() {
+                if result
+                    .notify_players
+                    .binary_search(&session.online_id)
+                    .is_ok()
+                {
+                    out.push(game(session.peer_id, sync.clone()));
+                }
+            }
+            out.push(reply(TimedAction::Done)?);
+            debug!(peer_id = peer.0, ?key, "ISOpenCloseDoor SyncIsoObject Done");
+            return Ok(out);
+        }
+
+        if self
+            .pending_actions
+            .iter()
+            .filter(|a| a.peer == peer)
+            .count()
+            >= MAX_PENDING_ACTIONS_PER_PEER
+        {
+            return reject();
+        }
+
+        let owner_inv = ContainerKey::PlayerInventory(actor);
+        let (duration_ms, reserved_item, kind) = match request.action {
+            TimedAction::OpenCloseWindow {
+                character_id,
+                square,
+                object_index,
+            } => {
+                if character_id != actor.0
+                    || !can_access(world, actor, ContainerKey::GroundSquare(square))
+                    || !within_reach(world, actor, ContainerKey::GroundSquare(square))
+                {
+                    return reject();
+                }
+                let key = ObjectKey {
+                    square,
+                    object_index: object_index as u8,
+                };
+                if world
+                    .window_state(key)
+                    .is_none_or(|w| w.perma_locked || w.destroyed)
+                {
+                    return reject();
+                }
+                (20i64, None, ScheduledActionKind::OpenCloseWindow { key })
+            }
+            TimedAction::ToggleStove {
+                character_id,
+                square,
+                object_index,
+            } => {
+                if character_id != actor.0
+                    || !can_access(world, actor, ContainerKey::GroundSquare(square))
+                    || !within_reach(world, actor, ContainerKey::GroundSquare(square))
+                {
+                    return reject();
+                }
+                let key = ObjectKey {
+                    square,
+                    object_index: object_index as u8,
+                };
+                if world.stove_state(key).is_none() {
+                    return reject();
+                }
+                (20i64, None, ScheduledActionKind::ToggleStove { key })
+            }
+            TimedAction::ToggleLight {
+                character_id,
+                square,
+                object_index,
+            } => {
+                if character_id != actor.0
+                    || !can_access(world, actor, ContainerKey::GroundSquare(square))
+                    || !within_reach(world, actor, ContainerKey::GroundSquare(square))
+                {
+                    return reject();
+                }
+                let key = ObjectKey {
+                    square,
+                    object_index: object_index as u8,
+                };
+                if world.light_switch_state(key).is_none() {
+                    return reject();
+                }
+                (20i64, None, ScheduledActionKind::ToggleLight { key })
+            }
+            TimedAction::EquipWeapon {
+                character_id,
+                item_id,
+                max_time_init,
+                primary,
+                two_hands,
+                ..
+            } => {
+                let id = ItemId(item_id as u64);
+                if character_id != actor.0
+                    || world.get_item(id).is_none_or(|r| r.location != owner_inv)
+                {
+                    return reject();
+                }
+                let dur = max_time_init
+                    .map(|t| (t.saturating_mul(20)).clamp(250, 1000))
+                    .unwrap_or(350);
+                (
+                    dur,
+                    None,
+                    ScheduledActionKind::EquipWeapon {
+                        item_id: id,
+                        primary,
+                        two_hands,
+                    },
+                )
+            }
+            TimedAction::Unequip {
+                character_id,
+                item_id,
+                max_time_init,
+                ..
+            } => {
+                let id = ItemId(item_id as u64);
+                if character_id != actor.0
+                    || world.get_item(id).is_none_or(|r| r.location != owner_inv)
+                {
+                    return reject();
+                }
+                let dur = max_time_init
+                    .map(|t| (t.saturating_mul(20)).clamp(250, 1000))
+                    .unwrap_or(300);
+                (dur, None, ScheduledActionKind::Unequip { item_id: id })
+            }
+            TimedAction::WearClothing {
+                character_id,
+                item_id,
+                ..
+            } => {
+                let id = ItemId(item_id as u64);
+                let Some(record) = world.get_item(id) else {
+                    return reject();
+                };
+                if character_id != actor.0 || record.location != owner_inv {
+                    return reject();
+                }
+                let Some(body_location) = self.items.body_location_for_type(&record.full_type)
+                else {
+                    return reject();
+                };
+                (
+                    500i64,
+                    None,
+                    ScheduledActionKind::WearClothing {
+                        item_id: id,
+                        body_location,
+                    },
+                )
+            }
+            TimedAction::EatFood {
+                character_id,
+                item_id,
+                percentage,
+                ..
+            } => {
+                let id = ItemId(item_id as u64);
+                let Some(record) = world.get_item(id) else {
+                    return reject();
+                };
+                if character_id != actor.0
+                    || record.location != owner_inv
+                    || !self.items.is_food(&record.full_type)
+                    || self.reserved_items.contains(&id)
+                {
+                    return reject();
+                }
+                let hunger_abs = self
+                    .items
+                    .typed_stats(&record.full_type)
+                    .map_or(20.0, |s| s.hunger_change.abs());
+                let dur =
+                    ((f64::from(hunger_abs) * percentage * 25.0).trunc() as i64).clamp(1000, 2200);
+                self.reserved_items.insert(id);
+                (
+                    dur,
+                    Some(id),
+                    ScheduledActionKind::EatFood {
+                        item_id: id,
+                        percentage,
+                    },
+                )
+            }
+            _ => return reject(),
+        };
+
+        let accept = reply(TimedAction::Accept { duration_ms })?;
+        self.pending_actions.push(PendingTimedAction {
+            peer,
+            online_id: actor,
+            session_generation,
+            transaction_id,
+            reserved_item,
+            kind,
+            due_at: Instant::now() + Duration::from_millis(duration_ms as u64),
+        });
+        Ok(vec![accept])
+    }
+}
+pub(super) fn build_sync_clothing_packet(sess: &PeerSession) -> SyncClothingPacket {
+    let items = sess
+        .character
+        .worn_items
+        .iter()
+        .map(|(body_location, (id, full_type))| SyncClothingItem {
+            item_id: id.0 as i32,
+            full_type: full_type.clone(),
+            body_location: body_location.clone(),
+            texture_choice: -1,
+            base_texture: -1,
+            tint: [1.0, 1.0, 1.0, 1.0],
+            patches: Vec::new(),
+        })
+        .collect();
+    SyncClothingPacket {
+        player_id: sess.online_id.0,
+        items,
+    }
+}

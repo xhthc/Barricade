@@ -2,6 +2,7 @@ use super::*;
 use bytes::Bytes;
 
 mod phase1;
+mod replication;
 
 #[test]
 fn primitives_round_trip_and_reject_every_truncation() {

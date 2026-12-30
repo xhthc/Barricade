@@ -1,9 +1,7 @@
 # Existing architectural debt suppressed by `deslop-please --allow`.
 # Fixing an entry here never fails CI; new issues not listed here fail.
 module-cycle barricade_formats::catalog,barricade_formats::item_schema
-module-cycle barricade_protocol::frame,barricade_protocol::packets
 module-cycle barricade_proxy::audit,barricade_proxy::inspect
-module-cycle barricade_server::chunks,barricade_server::engine,barricade_server::item_factory,barricade_server::protocol_handler,barricade_server::session,barricade_server::storage,barricade_server::transport,barricade_server::world
 field-leak barricade_formats::chunk::NativeMapLoader::tile_defs
 field-leak barricade_raknet::server::PeerSession::client_guid
 field-leak barricade_raknet::server::PeerSession::in_flight
@@ -14,24 +12,9 @@ field-leak barricade_raknet::server::PeerSession::pending_tx
 field-leak barricade_raknet::server::PeerSession::split
 field-leak barricade_raknet::server::PeerSession::state
 field-leak barricade_server::item_factory::ItemFactory::catalog
-field-leak barricade_server::protocol_handler::ProtocolHandler::chunks
-field-leak barricade_server::protocol_handler::ProtocolHandler::loot_tables_override
-field-leak barricade_server::world::WorldState::dirty
-field-leak barricade_server::world::WorldState::doors
-field-leak barricade_server::world::WorldState::light_switches
-field-leak barricade_server::world::WorldState::next_dict_info_id
-field-leak barricade_server::world::WorldState::next_item_id
-field-leak barricade_server::world::WorldState::profiles
-field-leak barricade_server::world::WorldState::seeded_loot_chunks
-field-leak barricade_server::world::WorldState::stoves
-field-leak barricade_server::world::WorldState::tick
-field-leak barricade_server::world::WorldState::windows
 field-leak barricade_server::world::WorldState::world_dict
-field-leak barricade_server::world::WorldState::world_revision
-field-leak barricade_server::world::WorldState::world_seed
 wide-directory crates/barricade-server/src/
 long-file crates/barricade-formats/src/chunk.rs
-long-file crates/barricade-server/src/protocol_handler.rs
 long-file crates/barricade-server/tests/udp_e2e.rs
 time-in-test barricade_formats::catalog::tests::load_dir_is_resilient_to_one_malformed_script
 time-in-test barricade_formats::catalog::tests::load_dir_warns_on_modded_base_keyring_item_type

@@ -26,6 +26,11 @@ pub struct LoadedChunk {
 }
 
 pub trait ChunkProvider: Send + Sync {
+    /// Explicit placements for the first load of a chunk. Native population generation is opt-in.
+    fn zombie_spawns(&self, _coord: ChunkCoord) -> Vec<(WorldPos, i32)> {
+        Vec::new()
+    }
+
     /// One complete zlib stream, before splitting it into SentChunk packets.
     fn get_chunk_wire_bytes(&self, coord: ChunkCoord) -> Option<Vec<u8>>;
 
@@ -52,71 +57,7 @@ pub trait ChunkProvider: Send + Sync {
     }
 }
 
-/// Resolves a container's room name using exact per-square `.lotheader`/`.lotpack` lookup first,
-/// falling back to chunk-level [`match_container_room`] when no per-square map is available.
-#[must_use]
-pub fn match_container_room_exact<'a>(
-    container: &ExtractedContainer,
-    square_rooms: &'a HashMap<SquareCoord, String>,
-    rooms: &'a [ExtractedRoom],
-    loot_tables: Option<&LootTables>,
-) -> &'a str {
-    if let Some(exact) = square_rooms.get(&container.square)
-        && !exact.is_empty()
-    {
-        return exact.as_str();
-    }
-    match_container_room(container, rooms, loot_tables)
-}
-
-/// Matches a container to the best room name on its `z` floor inside the same chunk.
-///
-/// Prefers rooms with an explicit `(room, container_type)` entry in `loot_tables` (largest
-/// `square_count`, tie-broken by lowest `room_id`), falls back to the dominant room on that
-/// `z` floor, and finally returns `"all"` when the chunk has no room intersecting that floor.
-#[must_use]
-pub fn match_container_room<'a>(
-    container: &ExtractedContainer,
-    rooms: &'a [ExtractedRoom],
-    loot_tables: Option<&LootTables>,
-) -> &'a str {
-    let pick_best = |iter: &mut dyn Iterator<Item = &'a ExtractedRoom>| {
-        iter.max_by(|a, b| {
-            a.square_count
-                .cmp(&b.square_count)
-                .then_with(|| b.room_id.cmp(&a.room_id))
-        })
-    };
-
-    if let Some(tables) = loot_tables {
-        let mut exact = rooms.iter().filter(|room| {
-            room.z == container.square.z
-                && !room.name.is_empty()
-                && has_exact_room_container(tables, &room.name, &container.container_type)
-        });
-        if let Some(matched) = pick_best(&mut exact) {
-            return matched.name.as_str();
-        }
-    }
-
-    let mut floor_rooms = rooms
-        .iter()
-        .filter(|room| room.z == container.square.z && !room.name.is_empty());
-    pick_best(&mut floor_rooms).map_or("all", |room| room.name.as_str())
-}
-
-fn has_exact_room_container(tables: &LootTables, room: &str, container: &str) -> bool {
-    if tables
-        .rooms
-        .contains_key(&(room.to_owned(), container.to_owned()))
-    {
-        return true;
-    }
-    let room_lc = room.to_ascii_lowercase();
-    let container_lc = container.to_ascii_lowercase();
-    (room_lc != room || container_lc != container)
-        && tables.rooms.contains_key(&(room_lc, container_lc))
-}
+pub use crate::world::{match_container_room, match_container_room_exact};
 
 pub struct NativeMapChunkProvider {
     loader: Mutex<NativeMapLoader>,
@@ -134,26 +75,15 @@ impl NativeMapChunkProvider {
                 "loaded native map"
             );
         }
-        let loot_tables = match LootTables::load_from_game_dir(game_dir) {
-            Ok(tables) => {
-                info!(
-                    procedural = tables.procedural.len(),
-                    rooms = tables.rooms.len(),
-                    "loaded vanilla loot tables"
-                );
-                Some(tables)
-            }
-            Err(error) => {
-                warn!(
-                    %error,
-                    "vanilla loot tables unavailable under game_dir; skipping procedural loot"
-                );
-                None
-            }
-        };
+        let loot_tables = LootTables::load_from_game_dir(game_dir)?;
+        info!(
+            procedural = loot_tables.procedural.len(),
+            rooms = loot_tables.rooms.len(),
+            "loaded vanilla loot tables"
+        );
         Ok(Self {
             loader: Mutex::new(loader),
-            loot_tables,
+            loot_tables: Some(loot_tables),
         })
     }
 
@@ -340,7 +270,7 @@ fn flat_chunk() -> Option<Vec<u8>> {
     wire.extend(body);
 
     let (mut a, mut b) = (1u32, 0u32);
-    for &byte in &wire[start..] {
+    for &byte in wire.iter().skip(start) {
         a = (a + u32::from(byte)) % 65_521;
         b = (b + a) % 65_521;
     }
@@ -452,7 +382,7 @@ mod tests {
             }
         }
         assert_eq!(totals, [169, 69, 243, 76, 50]); // chunks, doors (incl. 12 double/garage), containers, windows, trees
-        assert_eq!(world.doors.len(), 69);
+        assert_eq!(world.doors().len(), 69);
         assert!(world.door_for_object(door.square, 4).is_some());
         let key = crate::world::ContainerKey::object(table.square, 4, 0);
         assert!(world.known_container(key));

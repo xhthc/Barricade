@@ -3,38 +3,34 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use barricade_core::{OnlineId, PeerId, ServerTick, WorldPos};
-use barricade_protocol::packets::{PlayerTimeoutPacket, PlayerUpdateReliable, ServerQuitPacket};
+use barricade_protocol::packets::{
+    AccessDeniedPacket, KickedPacket, PlayerTimeoutPacket, ServerQuitPacket,
+};
 use barricade_protocol::{
     IncomingPacketPolicy, PacketId, PacketRegistry, ProtocolError, WireEnvelope,
 };
-use barricade_raknet::{DisconnectReason, OutboundPacket, PeerEvent};
+use barricade_raknet::{DisconnectReason, PeerEvent};
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time;
 use tracing::{debug, error, info};
 
 use crate::ServerError;
 use crate::chunks::{ChunkProvider, FlatWorldChunkProvider, NativeMapChunkProvider};
 use crate::config::ServerConfig;
-use crate::protocol_handler::{DispatchError, ProtocolHandler, game};
+pub use crate::handler::ServerCommand;
+use crate::handler::{DispatchError, ProtocolHandler, game};
 use crate::rate_limit::{PeerRateLimiter, RateLimitVerdict};
 use crate::session::{PeerSession, SessionManager, SessionState};
-use crate::storage::{self, StorageError, WorldStore};
-use crate::world::{ServerClock, WorldState};
+use crate::storage::{StorageError, WorldStore};
+use crate::world::{ServerClock, WorldState, snapshot};
 
 const MAX_PROTOCOL_VIOLATIONS: u64 = 3;
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 const SILENT_PLAYER_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 const SILENT_PLAYER_HEARTBEAT: Duration = Duration::from_secs(2);
 
-#[derive(Debug)]
-pub enum ServerCommand {
-    Send(OutboundPacket),
-    Disconnect {
-        peer: PeerId,
-        reason: DisconnectReason,
-    },
-}
+type PendingSave = Option<JoinHandle<Result<(), StorageError>>>;
 
 #[derive(Debug, Default)]
 pub struct EngineStats {
@@ -68,6 +64,7 @@ pub struct ServerEngine {
 impl ServerEngine {
     pub fn new(config: ServerConfig) -> Result<Self, ServerError> {
         config.validate()?;
+        info!(server = %config.server_name, world = %config.world_name, "starting server");
         let mut world = match WorldStore::new(&config.save_dir).load()? {
             Some(loaded) => {
                 if loaded.world_name != config.world_name {
@@ -80,20 +77,16 @@ impl ServerEngine {
                 info!(
                     world = %loaded.world_name,
                     tick = world.tick().0,
-                    doors = world.doors.len(),
+                    doors = world.doors().len(),
                     items = world.items().len(),
-                    profiles = world.profiles.len(),
+                    profiles = world.profiles().len(),
                     seeded_chunks = world.seeded_loot_chunks().len(),
                     world_dict = world.world_dict().len(),
                     "loaded world"
                 );
                 world
             }
-            None => {
-                let mut world = WorldState::default();
-                world.world_seed = config.world_seed;
-                world
-            }
+            None => WorldState::with_seed(config.world_seed),
         };
         let (chunks, spawn): (Box<dyn ChunkProvider>, _) = if let Some(root) = &config.game_dir {
             let map = NativeMapChunkProvider::from_game_dir(root, "Muldraugh, KY")?;
@@ -129,31 +122,37 @@ impl ServerEngine {
         &mut self.world
     }
 
-    pub fn set_chunk_provider(&mut self, provider: impl ChunkProvider + 'static) {
-        self.protocol.chunks = Box::new(provider);
+    pub(crate) fn attach_combat(&mut self) -> Option<mpsc::Sender<crate::ZombieEvent>> {
+        self.protocol.combat_channel()
     }
 
-    pub fn set_loot_tables(&mut self, tables: Option<barricade_formats::LootTables>) {
-        self.protocol.loot_tables_override = tables;
+    pub(crate) fn set_chunk_provider(&mut self, provider: impl ChunkProvider + 'static) {
+        self.protocol.set_chunk_provider(provider);
     }
 
-    fn save_if_dirty(
-        &mut self,
-        saves: &mut JoinSet<Result<(), StorageError>>,
-    ) -> Result<(), StorageError> {
+    pub(crate) fn set_loot_tables(&mut self, tables: Option<barricade_formats::LootTables>) {
+        self.protocol.set_loot_tables(tables);
+    }
+
+    fn save_if_dirty(&mut self, save: &mut PendingSave) -> Result<(), StorageError> {
+        for session in self.sessions.iter_mut() {
+            session.checkpoint(&mut self.world)?;
+        }
         if self.world.is_dirty() {
             // Freeze the authoritative state between ticks; checksum and sync off the runtime thread.
-            let payload = storage::encode(&self.world, &self.config.world_name)?;
+            let payload = snapshot::encode(&self.world, &self.config.world_name)?;
             let store = WorldStore::new(&self.config.save_dir);
-            saves.spawn_blocking(move || store.write_snapshot(payload.as_slice()));
-            self.world.dirty = false;
+            *save = Some(spawn_blocking(move || {
+                store.write_snapshot(payload.as_slice())
+            }));
+            self.world.mark_saved();
         }
         Ok(())
     }
 
     fn autosave_result(&mut self, result: Result<(), StorageError>) {
         if let Err(error) = result {
-            self.world.dirty = true;
+            self.world.mark_dirty();
             error!(%error, "autosave failed; will retry");
         }
     }
@@ -168,7 +167,7 @@ impl ServerEngine {
         let autosave = Duration::from_secs(self.config.autosave_interval_secs);
         let mut last_save = Instant::now();
         let mut last_silent_check = Instant::now();
-        let mut saves = JoinSet::new();
+        let mut save = None;
         // At most one bounded transfer window. Ticks and shutdown stay responsive.
         let mut pending: VecDeque<ServerCommand> = VecDeque::new();
         while !*shutdown.borrow_and_update() {
@@ -178,12 +177,13 @@ impl ServerEngine {
                     if changed.is_err() { break; }
                 }
                 _ = tx_commands.closed() => break,
-                result = finish_save(&mut saves), if !saves.is_empty() => self.autosave_result(result),
+                result = finish_save(&mut save), if save.is_some() => self.autosave_result(result),
                 _ = clock.tick() => {
                     self.world.advance_tick();
                     self.stats.ticks_executed += 1;
                     let now = Instant::now();
-                    let due = self.protocol.poll_pending(now, &mut self.sessions, &mut self.world);
+                    let mut due = self.protocol.poll_pending(now, &mut self.sessions, &mut self.world);
+                    ProtocolHandler::advance_stats(&mut self.sessions, self.world.tick(), self.config.tick_rate_hz, &mut due);
                     for command in &due {
                         if let ServerCommand::Send(packet) = command
                             && let Some(session) = self.sessions.get_mut(packet.peer)
@@ -200,9 +200,9 @@ impl ServerEngine {
                         last_silent_check = now;
                         pending.extend(self.poll_silent_player_heartbeats(now));
                     }
-                    if !autosave.is_zero() && saves.is_empty() && last_save.elapsed() >= autosave {
+                    if !autosave.is_zero() && save.is_none() && last_save.elapsed() >= autosave {
                         last_save = now;
-                        let result = self.save_if_dirty(&mut saves);
+                        let result = self.save_if_dirty(&mut save);
                         self.autosave_result(result);
                     }
                 }
@@ -221,8 +221,8 @@ impl ServerEngine {
             }
         }
         drop(rx_events);
-        self.autosave_result(finish_save(&mut saves).await);
-        self.drain(tx_commands, pending, saves).await
+        self.autosave_result(finish_save(&mut save).await);
+        self.drain(tx_commands, pending).await
     }
 
     fn handle_event(&mut self, event: PeerEvent, now: Instant) -> Option<Vec<ServerCommand>> {
@@ -238,10 +238,7 @@ impl ServerEngine {
                 }
                 if self.sessions.is_full() {
                     self.stats.rejected_peers += 1;
-                    return Some(vec![ServerCommand::Disconnect {
-                        peer,
-                        reason: DisconnectReason::Kicked,
-                    }]);
+                    return Some(deny_login(peer, "ServerFull".into()));
                 }
                 let limiter = PeerRateLimiter::new(
                     self.config.max_packets_per_sec,
@@ -371,14 +368,17 @@ impl ServerEngine {
                 debug!(peer_id = peer.0, %error, "invalid packet");
                 violation(self.sessions.get_mut(peer)?, &mut self.stats)
             }
-            Err(DispatchError::Denied(reason)) => {
+            Err(DispatchError::AccessDenied(reason)) => {
                 self.stats.rejected_peers += 1;
                 info!(peer_id = peer.0, reason, "login rejected");
-                Some(vec![disconnect(
-                    self.sessions.get_mut(peer)?,
-                    DisconnectReason::Kicked,
-                )])
+                self.sessions.get_mut(peer)?.state = SessionState::Disconnecting;
+                Some(deny_login(peer, reason))
             }
+            Err(DispatchError::Denied(reason)) => Some(kick(
+                self.sessions.get_mut(peer)?,
+                DisconnectReason::Kicked,
+                reason,
+            )),
         }
     }
 
@@ -393,9 +393,7 @@ impl ServerEngine {
         };
         let mut commands = Vec::new();
         // Cancel pending transactions/actions, release item locks, and close PM chats (0x010F).
-        let teardown_cmds = self
-            .protocol
-            .on_peer_disconnected(peer, online_id, &self.sessions);
+        let teardown_cmds = self.protocol.on_peer_disconnected(peer, &self.sessions);
         for cmd in teardown_cmds {
             if let ServerCommand::Send(ref packet) = cmd
                 && let Some(target_session) = self.sessions.get_mut(packet.peer)
@@ -443,7 +441,7 @@ impl ServerEngine {
     }
 
     fn poll_silent_player_heartbeats(&mut self, now: Instant) -> Vec<ServerCommand> {
-        let mut stale: Vec<(PeerId, OnlineId, PlayerUpdateReliable)> = Vec::new();
+        let mut stale = Vec::new();
         for session in self.sessions.iter_mut() {
             if session.state != SessionState::InWorld {
                 continue;
@@ -458,17 +456,14 @@ impl ServerEngine {
                 continue;
             };
             session.last_movement_tx = Some(now);
-            stale.push((session.peer_id, session.online_id, update));
+            stale.push((session.peer_id, update));
         }
         if stale.is_empty() {
             return Vec::new();
         }
         let recipients: Vec<PeerId> = self.sessions.in_world().map(|s| s.peer_id).collect();
         let mut commands = Vec::new();
-        for (sender_peer, online_id, update) in stale {
-            let Ok(frame) = update.with_online_id(online_id).encode() else {
-                continue;
-            };
+        for (sender_peer, frame) in stale {
             for &target_peer in &recipients {
                 if target_peer == sender_peer {
                     continue;
@@ -490,7 +485,10 @@ impl ServerEngine {
     }
 
     fn remove_peer(&mut self, peer: PeerId) -> Option<PeerSession> {
-        let session = self.sessions.remove_peer(peer)?;
+        let mut session = self.sessions.remove_peer(peer)?;
+        if let Err(error) = session.checkpoint(&mut self.world) {
+            error!(%error, peer_id = peer.0, "keeping previous character snapshot");
+        }
         self.world.despawn_player(session.online_id);
         Some(session)
     }
@@ -499,7 +497,6 @@ impl ServerEngine {
         mut self,
         tx: mpsc::Sender<ServerCommand>,
         pending: VecDeque<ServerCommand>,
-        mut saves: JoinSet<Result<(), StorageError>>,
     ) -> EngineSummary {
         let peers_at_shutdown: HashMap<_, _> = self
             .sessions
@@ -538,8 +535,9 @@ impl ServerEngine {
             unsent_commands -= 1;
         }
         drop(tx);
-        let save_error = match self.save_if_dirty(&mut saves) {
-            Ok(()) => finish_save(&mut saves).await.err(),
+        let mut save = None;
+        let save_error = match self.save_if_dirty(&mut save) {
+            Ok(()) => finish_save(&mut save).await.err(),
             Err(error) => Some(error),
         };
         EngineSummary {
@@ -552,8 +550,11 @@ impl ServerEngine {
     }
 }
 
-async fn finish_save(saves: &mut JoinSet<Result<(), StorageError>>) -> Result<(), StorageError> {
-    if let Some(result) = saves.join_next().await {
+async fn finish_save(save: &mut PendingSave) -> Result<(), StorageError> {
+    if let Some(worker) = save {
+        // Keep the handle in place when another select! branch wins.
+        let result = worker.await;
+        *save = None;
         result??;
     }
     Ok(())
@@ -576,7 +577,11 @@ fn rate_limited(
     session.metrics.rate_limited_drops += 1;
     stats.rate_limited_drops += 1;
     if matches!(verdict, RateLimitVerdict::Disconnect { .. }) {
-        return Some(vec![disconnect(session, DisconnectReason::RateLimited)]);
+        return Some(kick(
+            session,
+            DisconnectReason::RateLimited,
+            "Packet rate limit exceeded",
+        ));
     }
     None
 }
@@ -585,20 +590,48 @@ fn violation(session: &mut PeerSession, stats: &mut EngineStats) -> Option<Vec<S
     session.metrics.malformed_packets += 1;
     stats.malformed_packets += 1;
     if session.metrics.malformed_packets >= MAX_PROTOCOL_VIOLATIONS {
-        return Some(vec![disconnect(
+        return Some(kick(
             session,
             DisconnectReason::ProtocolViolation,
-        )]);
+            "The server received an invalid request",
+        ));
     }
     None
 }
 
-fn disconnect(session: &mut PeerSession, reason: DisconnectReason) -> ServerCommand {
+fn deny_login(peer: PeerId, reason: String) -> Vec<ServerCommand> {
+    close_with_notice(
+        peer,
+        DisconnectReason::Kicked,
+        AccessDeniedPacket { reason }.encode(),
+    )
+}
+
+fn kick(session: &mut PeerSession, reason: DisconnectReason, message: &str) -> Vec<ServerCommand> {
     session.state = SessionState::Disconnecting;
-    ServerCommand::Disconnect {
-        peer: session.peer_id,
+    close_with_notice(
+        session.peer_id,
         reason,
+        KickedPacket {
+            description: "UI_Policy_Kick".into(),
+            reason: message.into(),
+        }
+        .encode(),
+    )
+}
+
+fn close_with_notice(
+    peer: PeerId,
+    reason: DisconnectReason,
+    notice: Result<barricade_protocol::GamePacketFrame, ProtocolError>,
+) -> Vec<ServerCommand> {
+    let mut commands = Vec::with_capacity(2);
+    match notice {
+        Ok(frame) => commands.push(game(peer, frame)),
+        Err(error) => error!(%error, "cannot encode disconnect notice"),
     }
+    commands.push(ServerCommand::Disconnect { peer, reason });
+    commands
 }
 
 #[cfg(test)]
@@ -658,6 +691,44 @@ mod tests {
             SessionState::InWorld,
         ] {
             engine.sessions.get_mut(peer).unwrap().state = state;
+            let mut updates = Vec::new();
+            for tick in 1..200 {
+                ProtocolHandler::advance_stats(
+                    &mut engine.sessions,
+                    ServerTick(tick),
+                    20,
+                    &mut updates,
+                );
+            }
+            assert!(updates.is_empty());
+            ProtocolHandler::advance_stats(&mut engine.sessions, ServerTick(200), 20, &mut updates);
+            if state == SessionState::InWorld {
+                let [ServerCommand::Send(stats)] = updates.as_slice() else {
+                    panic!("expected one stats update")
+                };
+                assert_eq!(&stats.payload[..3], &[0x86, 0, 0xa8]);
+                assert_eq!(stats.peer, peer);
+                assert_eq!(stats.channel, ChannelId(12));
+                let character = &mut engine.sessions.get_mut(peer).unwrap().character;
+                character.hunger = 1.0;
+                character.health_from_food_timer = 1.0;
+                updates.clear();
+                for tick in 201..450 {
+                    ProtocolHandler::advance_stats(
+                        &mut engine.sessions,
+                        ServerTick(tick),
+                        20,
+                        &mut updates,
+                    );
+                }
+                assert_eq!(
+                    updates.len(),
+                    1,
+                    "send timer expiry once, then stay quiet at saturation"
+                );
+            } else {
+                assert!(updates.is_empty());
+            }
             engine.world.advance_tick();
             let event = PeerEvent::Payload {
                 peer,

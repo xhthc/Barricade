@@ -1,7 +1,4 @@
-// RakVoice uses a separate one-byte namespace outside ID_USER_PACKET_ENUM.
-pub const ZNET_CLIENT_HELLO: u8 = 0x2c;
-pub const ZNET_SERVER_CONFIG: u8 = 0x2d;
-
+/// Build 42.23 application opcodes after the `0x86` envelope byte.
 pub mod packet_id {
     use crate::PacketId;
 
@@ -13,6 +10,7 @@ pub mod packet_id {
     pub const PLAYER_CONNECT: PacketId = PacketId(6);
     pub const CONNECTED_PLAYER: PacketId = PacketId(7);
     pub const PLAYER_UPDATE_RELIABLE: PacketId = PacketId(13);
+    pub const PLAYER_UPDATE_UNRELIABLE: PacketId = PacketId(14);
     pub const PLAYER_DATA_REQUEST: PacketId = PacketId(15);
     pub const HUMAN_VISUAL: PacketId = PacketId(16);
     pub const SYNC_CLOTHING: PacketId = PacketId(17);
@@ -23,14 +21,28 @@ pub mod packet_id {
     pub const REQUEST_ZIP_LIST: PacketId = PacketId(41);
     pub const CANCEL_ZIP_LIST: PacketId = PacketId(42);
     pub const REQUEST_DATA: PacketId = PacketId(43);
+    pub const ZOMBIE_LIST: PacketId = PacketId(45);
+    pub const ZOMBIE_SIMULATION_UNRELIABLE: PacketId = PacketId(46);
+    pub const ZOMBIE_SIMULATION_RELIABLE: PacketId = PacketId(47);
+    pub const ZOMBIE_SYNCHRONIZATION_UNRELIABLE: PacketId = PacketId(48);
+    pub const ZOMBIE_SYNCHRONIZATION_RELIABLE: PacketId = PacketId(49);
+    pub const ZOMBIE_DELETE_ON_CLIENT: PacketId = PacketId(50);
     pub const ZOMBIE_REQUEST: PacketId = PacketId(51);
+    pub const ZOMBIE_STAGGER: PacketId = PacketId(52);
+    pub const SLOW_FACTOR: PacketId = PacketId(54);
+    pub const ZOMBIE_CONTROL: PacketId = PacketId(55);
+    pub const THUMP: PacketId = PacketId(56);
+    pub const ZOMBIE_FALL: PacketId = PacketId(57);
     pub const STATE: PacketId = PacketId(87);
     pub const SMASH_WINDOW: PacketId = PacketId(89);
     pub const TIME_SYNC: PacketId = PacketId(100);
+    pub const ACCESS_DENIED: PacketId = PacketId(102);
     pub const PLAYER_TIMEOUT: PacketId = PacketId(105);
     pub const SYNC_CLOCK: PacketId = PacketId(106);
     pub const SERVER_QUIT: PacketId = PacketId(108);
     pub const META_DATA: PacketId = PacketId(110);
+    pub const KICKED: PacketId = PacketId(115);
+    pub const PING: PacketId = PacketId(116);
     pub const SPAWN_REGION: PacketId = PacketId(117);
     pub const ITEM_TRANSACTION: PacketId = PacketId(120);
     pub const GENERAL_ACTION: PacketId = PacketId(121);

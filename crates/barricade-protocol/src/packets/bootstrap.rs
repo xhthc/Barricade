@@ -209,6 +209,16 @@ pub fn connection_details_with_dictionary<'a>(
     next_info_id: i16,
     entries: impl IntoIterator<Item = WorldDictWireEntry<'a>>,
 ) -> Result<Bytes, ProtocolError> {
+    connection_details_for_server("Barricade", max_players, next_info_id, entries)
+}
+
+/// Advertise a dedicated server through the public options, leaving Steam host fields absent.
+pub fn connection_details_for_server<'a>(
+    server_name: &str,
+    max_players: usize,
+    next_info_id: i16,
+    entries: impl IntoIterator<Item = WorldDictWireEntry<'a>>,
+) -> Result<Bytes, ProtocolError> {
     require((1..=1024).contains(&max_players), "player limit")?;
     let mut w = PacketWriter::new();
     w.write_bool(false);
@@ -249,6 +259,7 @@ pub fn connection_details_with_dictionary<'a>(
             ("PauseEmpty", "false"),
             ("PlayerBumpPlayer", "false"),
             ("Public", "false"),
+            ("PublicName", server_name),
             ("SafetyCooldownTimer", "3"),
             ("SafetySystem", "true"),
             ("SafetyToggleTimer", "2"),

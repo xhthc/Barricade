@@ -39,6 +39,8 @@ pub struct ServerConfig {
     /// Zero disables periodic saves. Shutdown still flushes dirty state.
     pub autosave_interval_secs: u64,
     pub server_name: String,
+    /// Enables simulation and authority exchange for explicitly spawned zombies.
+    pub zombies_enabled: bool,
     pub max_packets_per_sec: u32,
     pub strict_unknown_packets: bool,
     pub rate_limit_burst: u32,
@@ -58,6 +60,7 @@ impl Default for ServerConfig {
             game_dir: None,
             autosave_interval_secs: 60,
             server_name: "Barricade".into(),
+            zombies_enabled: false,
             max_packets_per_sec: 512,
             strict_unknown_packets: false,
             rate_limit_burst: 512,
@@ -103,6 +106,11 @@ impl ServerConfig {
         }
         if self.world_name.trim().is_empty() {
             return Err(ConfigError::Invalid("world_name must not be empty"));
+        }
+        if self.server_name.trim().is_empty() || self.server_name.len() > i16::MAX as usize {
+            return Err(ConfigError::Invalid(
+                "server_name must contain 1..=32767 bytes",
+            ));
         }
         if self.world_name.len() > u16::MAX as usize {
             return Err(ConfigError::Invalid("world_name exceeds 65535 bytes"));

@@ -2,29 +2,14 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use barricade_raknet::{RakNetConfig, RakNetError, RakNetServer};
-use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
+use crate::ServerError;
 use crate::chunks::ChunkProvider;
-use crate::config::{ConfigError, ServerConfig};
+use crate::config::ServerConfig;
 use crate::engine::{EngineSummary, SHUTDOWN_GRACE, ServerCommand, ServerEngine};
-use crate::storage::StorageError;
-
-#[derive(Debug, Error)]
-pub enum ServerError {
-    #[error(transparent)]
-    Config(#[from] ConfigError),
-    #[error(transparent)]
-    Storage(#[from] StorageError),
-    #[error(transparent)]
-    Transport(#[from] RakNetError),
-    #[error("loading vanilla game data: {0}")]
-    Catalog(#[from] barricade_formats::FormatError),
-    #[error("building login data: {0}")]
-    Bootstrap(#[from] barricade_protocol::ProtocolError),
-}
 
 pub fn build_raknet_config(config: &ServerConfig) -> RakNetConfig {
     // Leave room for the engine to count rejections and enforce per-frame strikes.
@@ -42,14 +27,21 @@ pub fn build_raknet_config(config: &ServerConfig) -> RakNetConfig {
 pub struct BoundServer {
     transport: RakNetServer,
     engine: ServerEngine,
+    /// Clone before `run` to submit trusted combat outcomes. Absent when zombies are disabled.
+    pub zombie_events: Option<mpsc::Sender<crate::ZombieEvent>>,
 }
 
 impl BoundServer {
     pub async fn bind(config: ServerConfig) -> Result<Self, ServerError> {
         let transport_config = build_raknet_config(&config);
-        let engine = ServerEngine::new(config)?;
+        let mut engine = tokio::task::spawn_blocking(move || ServerEngine::new(config)).await??;
         let transport = RakNetServer::bind(transport_config).await?;
-        Ok(Self { transport, engine })
+        let zombie_events = engine.attach_combat();
+        Ok(Self {
+            transport,
+            engine,
+            zombie_events,
+        })
     }
 
     pub fn local_addr(&self) -> SocketAddr {

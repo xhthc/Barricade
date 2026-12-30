@@ -1,19 +1,19 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map::Entry};
 use std::time::Duration;
 
 use barricade_core::{ChunkCoord, OnlineId, PeerId, ServerTick, SquareCoord, WorldPos};
 use barricade_formats::{
     ExtractedContainer, ExtractedDoor, ExtractedLightSwitch, ExtractedRoom, ExtractedStove,
-    ExtractedWindow, LootTables,
+    ExtractedWindow, ItemCatalog, LootTables,
 };
 use thiserror::Error;
 use tokio::time::{self, Interval, MissedTickBehavior};
 
-use crate::chunks::match_container_room_exact;
 use crate::config::DEFAULT_WORLD_SEED;
-use crate::item_factory::ItemFactory;
 
+mod character;
+pub(crate) mod snapshot;
 #[cfg(test)]
 mod tests;
 
@@ -46,7 +46,9 @@ pub struct ChunkRoomInfo<'a> {
 /// Borrowed catalog and loot tables passed when seeding newly registered map chunks.
 pub struct LootSeedContext<'a> {
     pub tables: &'a LootTables,
-    pub factory: &'a ItemFactory,
+    pub catalog: &'a ItemCatalog,
+    /// None excludes unknown, tombstoned and unsupported item types.
+    pub mint_condition: &'a dyn Fn(&str) -> Option<u16>,
     pub max_items_per_container: usize,
 }
 
@@ -97,7 +99,7 @@ pub struct DoorKey {
 
 impl DoorKey {
     // v1 saves knew only the two edges. Index zero is the floor in the flat world.
-    pub(crate) fn default_index(self) -> u8 {
+    fn default_index(self) -> u8 {
         if self.north { 1 } else { 2 }
     }
 }
@@ -149,6 +151,15 @@ pub struct DoorGroupToggleResult {
 pub struct ObjectKey {
     pub square: SquareCoord,
     pub object_index: u8,
+}
+
+impl ObjectKey {
+    fn from_map(square: SquareCoord, index: u16) -> Option<Self> {
+        Some(Self {
+            square,
+            object_index: u8::try_from(index).ok()?,
+        })
+    }
 }
 
 impl Ord for ObjectKey {
@@ -280,12 +291,14 @@ impl ContainerKey {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct ItemRecord {
     pub id: ItemId,
     pub full_type: String,
     pub condition: u16,
     pub location: ContainerKey,
+    /// Remaining portion; new items and pre-v5 records start at 1.0.
+    pub food_fraction: f32,
 }
 
 impl ItemRecord {
@@ -300,11 +313,33 @@ pub struct ItemTransferResult {
     pub world_revision: u64,
 }
 
+/// Server-owned character state plus the versioned `IsoPlayer.save` stream for 0x0004.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CharacterSnapshot {
+    pub hunger: f32,
+    pub thirst: f32,
+    pub calories: f32,
+    pub proteins: f32,
+    pub lipids: f32,
+    pub carbohydrates: f32,
+    pub unhappiness: f32,
+    pub boredom: f32,
+    pub health_from_food_timer: f32,
+    pub primary_hand: Option<ItemId>,
+    pub secondary_hand: Option<ItemId>,
+    pub worn_items: BTreeMap<String, (ItemId, String)>,
+    pub world_version: i32,
+    pub dead: bool,
+    pub split_username: String,
+    pub character_blob: Vec<u8>,
+}
+
 #[derive(Debug)]
 pub struct PlayerProfile {
     pub username: String,
     pub last_pos: WorldPos,
     pub inventory_items: BTreeSet<ItemId>,
+    pub character: Option<CharacterSnapshot>,
     pub(crate) offline_key: ContainerKey,
 }
 
@@ -318,6 +353,10 @@ pub enum WorldError {
     InvalidSquare(SquareCoord),
     #[error("invalid item type")]
     InvalidItemType,
+    #[error("invalid saved character")]
+    InvalidCharacter,
+    #[error("invalid food fraction")]
+    InvalidFoodFraction,
     #[error("zero or duplicate item ID: {0:?}")]
     InvalidItemId(ItemId),
     #[error("item not found: {0:?}")]
@@ -338,26 +377,25 @@ pub enum WorldError {
 
 #[derive(Debug)]
 pub struct WorldState {
-    pub(crate) tick: ServerTick,
-    pub(crate) world_revision: u64,
-    pub(crate) next_item_id: u64,
-    pub world_seed: u64,
-    pub(crate) dirty: bool,
-    pub(crate) world_dict: Vec<WorldDictEntry>,
-    pub(crate) next_dict_info_id: i16,
+    tick: ServerTick,
+    world_revision: u64,
+    next_item_id: u64,
+    world_seed: u64,
+    dirty: bool,
+    world_dict: Vec<WorldDictEntry>,
+    next_dict_info_id: i16,
     players: HashMap<OnlineId, PlayerEntity>,
     chunk_subscribers: HashMap<ChunkCoord, HashSet<OnlineId>>,
     registered_chunks: HashSet<ChunkCoord>,
-    pub(crate) seeded_loot_chunks: BTreeSet<(i32, i32)>,
+    seeded_loot_chunks: BTreeSet<(i32, i32)>,
     containers: HashMap<ContainerKey, String>,
-    pub(crate) doors: BTreeMap<DoorKey, DoorState>,
-    pub(crate) stoves: BTreeMap<ObjectKey, StoveState>,
-    pub(crate) light_switches: BTreeMap<ObjectKey, LightSwitchState>,
-    pub(crate) windows: BTreeMap<ObjectKey, WindowState>,
+    doors: BTreeMap<DoorKey, DoorState>,
+    stoves: BTreeMap<ObjectKey, StoveState>,
+    light_switches: BTreeMap<ObjectKey, LightSwitchState>,
+    windows: BTreeMap<ObjectKey, WindowState>,
     square_object_counts: HashMap<SquareCoord, u16>,
     ground_objects: HashMap<ItemId, GroundObjectMeta>,
-    food_fractions: HashMap<ItemId, f32>,
-    pub(crate) profiles: BTreeMap<String, PlayerProfile>,
+    profiles: BTreeMap<String, PlayerProfile>,
     profile_names: Vec<String>,
     items: BTreeMap<ItemId, ItemRecord>,
     container_index: BTreeMap<ContainerKey, BTreeSet<ItemId>>,
@@ -384,7 +422,6 @@ impl Default for WorldState {
             windows: BTreeMap::new(),
             square_object_counts: HashMap::new(),
             ground_objects: HashMap::new(),
-            food_fractions: HashMap::new(),
             profiles: BTreeMap::new(),
             profile_names: Vec::new(),
             items: BTreeMap::new(),
@@ -397,7 +434,82 @@ pub(crate) fn valid_pos(pos: WorldPos) -> bool {
     pos.x.is_finite() && pos.y.is_finite() && SquareCoord::is_valid_z(pos.z)
 }
 
+fn advance_revision(revision: &mut u64) -> Result<(), WorldError> {
+    *revision = revision
+        .checked_add(1)
+        .ok_or(WorldError::CounterExhausted)?;
+    Ok(())
+}
+
 impl WorldState {
+    pub(crate) fn with_seed(world_seed: u64) -> Self {
+        Self {
+            world_seed,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn world_seed(&self) -> u64 {
+        self.world_seed
+    }
+
+    fn next_item_id(&self) -> u64 {
+        self.next_item_id
+    }
+
+    fn restore_counters(&mut self, tick: ServerTick, revision: u64, next_item_id: u64, seed: u64) {
+        self.tick = tick;
+        self.world_revision = revision;
+        self.next_item_id = next_item_id;
+        self.world_seed = seed;
+        self.dirty = false;
+    }
+
+    fn restore_dictionary(&mut self, next_id: i16, entries: Vec<WorldDictEntry>) -> bool {
+        let mut ids = HashSet::with_capacity(entries.len());
+        let mut names = HashSet::with_capacity(entries.len());
+        if entries.iter().any(|entry| {
+            !(0..next_id).contains(&entry.id)
+                || !ids.insert(entry.id)
+                || !names.insert(&entry.full_type)
+        }) {
+            return false;
+        }
+        self.next_dict_info_id = next_id;
+        self.world_dict = entries;
+        true
+    }
+
+    pub(crate) fn mark_saved(&mut self) {
+        self.dirty = false;
+    }
+
+    pub(crate) fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    pub(crate) fn profiles(&self) -> impl ExactSizeIterator<Item = &PlayerProfile> {
+        self.profiles.values()
+    }
+
+    pub(crate) fn doors(&self) -> impl ExactSizeIterator<Item = (&DoorKey, &DoorState)> {
+        self.doors.iter()
+    }
+
+    pub(crate) fn stoves(&self) -> impl ExactSizeIterator<Item = (&ObjectKey, &StoveState)> {
+        self.stoves.iter()
+    }
+
+    pub(crate) fn light_switches(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&ObjectKey, &LightSwitchState)> {
+        self.light_switches.iter()
+    }
+
+    pub(crate) fn windows(&self) -> impl ExactSizeIterator<Item = (&ObjectKey, &WindowState)> {
+        self.windows.iter()
+    }
+
     pub fn world_revision(&self) -> u64 {
         self.world_revision
     }
@@ -429,7 +541,12 @@ impl WorldState {
         self.profiles.get(username)
     }
 
-    pub(crate) fn add_profile(&mut self, username: String, last_pos: WorldPos) {
+    fn add_profile(
+        &mut self,
+        username: String,
+        last_pos: WorldPos,
+        character: Option<CharacterSnapshot>,
+    ) {
         let offline_key = ContainerKey::OfflinePlayer(self.profile_names.len());
         self.profile_names.push(username.clone());
         self.profiles.insert(
@@ -438,6 +555,7 @@ impl WorldState {
                 username,
                 last_pos,
                 inventory_items: BTreeSet::new(),
+                character,
                 offline_key,
             },
         );
@@ -469,7 +587,7 @@ impl WorldState {
             );
             pos
         } else {
-            self.add_profile(username.clone(), pos);
+            self.add_profile(username.clone(), pos, None);
             self.changed();
             pos
         };
@@ -795,14 +913,13 @@ impl WorldState {
                     &container.container_type,
                     seed,
                     ctx.max_items_per_container,
-                    ctx.factory.catalog(),
+                    ctx.catalog,
                 );
                 let mut container_minted = 0usize;
                 for full_type in rolled {
-                    if !ctx.factory.is_mintable(&full_type) {
+                    let Some(cond) = (ctx.mint_condition)(&full_type) else {
                         continue;
-                    }
-                    let cond = ctx.factory.default_condition(&full_type);
+                    };
                     self.mint_item(full_type, cond, *key)?;
                     minted += 1;
                     container_minted += 1;
@@ -821,12 +938,12 @@ impl WorldState {
                 && let Some((_, key)) = nearest
             {
                 for starter in ["Base.Axe", "Base.Bandage"] {
-                    if ctx.factory.is_mintable(starter)
+                    if let Some(cond) = (ctx.mint_condition)(starter)
                         && !self
                             .container_items(key)
                             .any(|item| item.full_type == starter)
                     {
-                        self.mint_item(starter, ctx.factory.default_condition(starter), key)?;
+                        self.mint_item(starter, cond, key)?;
                         minted += 1;
                     }
                 }
@@ -896,22 +1013,31 @@ impl WorldState {
             }
             return false;
         }
-        if self.door_for_object(key.square, object_index).is_some() {
+        let door = DoorState {
+            object_index,
+            is_open,
+            is_locked,
+            double_door_index,
+            garage_door_index,
+            ..DoorState::default()
+        };
+        if !self.restore_door(key, door) {
             return false;
         }
-        self.doors.insert(
-            key,
-            DoorState {
-                object_index,
-                is_open,
-                is_locked,
-                double_door_index,
-                garage_door_index,
-                ..DoorState::default()
-            },
-        );
         self.changed();
         true
+    }
+
+    fn restore_door(&mut self, key: DoorKey, door: DoorState) -> bool {
+        if self.object_slot_available(ObjectKey {
+            square: key.square,
+            object_index: door.object_index,
+        }) && let Entry::Vacant(slot) = self.doors.entry(key)
+        {
+            slot.insert(door);
+            return true;
+        }
+        false
     }
 
     /// Registers interactive windows, stoves, light switches, and per-square static object counts
@@ -927,48 +1053,18 @@ impl WorldState {
             self.square_object_counts.entry(sq).or_insert(cnt);
         }
         for win in windows {
-            if SquareCoord::is_valid_z(win.square.z)
-                && let Ok(object_index) = u8::try_from(win.obj_index)
-                && object_index <= i8::MAX as u8
-            {
-                let key = ObjectKey {
-                    square: win.square,
-                    object_index,
-                };
-                self.windows.entry(key).or_insert(WindowState {
-                    north: win.north,
-                    perma_locked: win.perma_locked,
-                    ..WindowState::default()
-                });
+            if let Some(key) = ObjectKey::from_map(win.square, win.obj_index) {
+                self.register_window(key, win.north, win.perma_locked);
             }
         }
         for stove in stoves {
-            if SquareCoord::is_valid_z(stove.square.z)
-                && let Ok(object_index) = u8::try_from(stove.obj_index)
-                && object_index <= i8::MAX as u8
-            {
-                let key = ObjectKey {
-                    square: stove.square,
-                    object_index,
-                };
-                self.stoves.entry(key).or_default();
+            if let Some(key) = ObjectKey::from_map(stove.square, stove.obj_index) {
+                self.register_stove(key);
             }
         }
         for ls in light_switches {
-            if SquareCoord::is_valid_z(ls.square.z)
-                && let Ok(object_index) = u8::try_from(ls.obj_index)
-                && object_index <= i8::MAX as u8
-            {
-                let key = ObjectKey {
-                    square: ls.square,
-                    object_index,
-                };
-                self.light_switches.entry(key).or_insert(LightSwitchState {
-                    activated: false,
-                    light_room: ls.light_room,
-                    room_id: ls.room_id,
-                    revision: 0,
-                });
+            if let Some(key) = ObjectKey::from_map(ls.square, ls.obj_index) {
+                self.register_light_switch(key, ls.light_room, ls.room_id);
             }
         }
     }
@@ -985,51 +1081,61 @@ impl WorldState {
         self.windows.get(&key)
     }
 
-    pub fn register_stove(&mut self, key: ObjectKey) -> bool {
-        if SquareCoord::is_valid_z(key.square.z) && key.object_index <= i8::MAX as u8 {
-            return self.stoves.insert(key, StoveState::default()).is_none();
-        }
-        false
+    pub(crate) fn register_stove(&mut self, key: ObjectKey) -> bool {
+        self.restore_stove(key, StoveState::default())
     }
 
-    pub fn register_light_switch(
+    pub(crate) fn register_light_switch(
         &mut self,
         key: ObjectKey,
         light_room: bool,
         room_id: i64,
     ) -> bool {
-        if SquareCoord::is_valid_z(key.square.z) && key.object_index <= i8::MAX as u8 {
-            return self
-                .light_switches
-                .insert(
-                    key,
-                    LightSwitchState {
-                        activated: false,
-                        light_room,
-                        room_id,
-                        revision: 0,
-                    },
-                )
-                .is_none();
-        }
-        false
+        self.restore_light_switch(
+            key,
+            LightSwitchState {
+                light_room,
+                room_id,
+                ..LightSwitchState::default()
+            },
+        )
     }
 
-    pub fn register_window(&mut self, key: ObjectKey, north: bool, perma_locked: bool) -> bool {
-        if SquareCoord::is_valid_z(key.square.z) && key.object_index <= i8::MAX as u8 {
-            return self
-                .windows
-                .insert(
-                    key,
-                    WindowState {
-                        north,
-                        perma_locked,
-                        ..WindowState::default()
-                    },
-                )
-                .is_none();
-        }
-        false
+    pub(crate) fn register_window(
+        &mut self,
+        key: ObjectKey,
+        north: bool,
+        perma_locked: bool,
+    ) -> bool {
+        self.restore_window(
+            key,
+            WindowState {
+                north,
+                perma_locked,
+                ..WindowState::default()
+            },
+        )
+    }
+
+    fn object_slot_available(&self, key: ObjectKey) -> bool {
+        SquareCoord::is_valid_z(key.square.z)
+            && key.object_index <= i8::MAX as u8
+            && !self.stoves.contains_key(&key)
+            && !self.light_switches.contains_key(&key)
+            && !self.windows.contains_key(&key)
+            && self.door_for_object(key.square, key.object_index).is_none()
+    }
+
+    fn restore_stove(&mut self, key: ObjectKey, state: StoveState) -> bool {
+        self.object_slot_available(key) && self.stoves.insert(key, state).is_none()
+    }
+
+    fn restore_light_switch(&mut self, key: ObjectKey, state: LightSwitchState) -> bool {
+        self.object_slot_available(key) && self.light_switches.insert(key, state).is_none()
+    }
+
+    fn restore_window(&mut self, key: ObjectKey, state: WindowState) -> bool {
+        self.object_slot_available(key) && self.windows.insert(key, state).is_none()
     }
 
     fn sorted_chunk_subscribers(&self, square: SquareCoord) -> Vec<OnlineId> {
@@ -1053,14 +1159,11 @@ impl WorldState {
             .stoves
             .get_mut(&key)
             .ok_or(WorldError::InvalidSquare(key.square))?;
+        advance_revision(&mut stove.revision)?;
         stove.activated = !stove.activated;
         if stove.activated && stove.max_temperature <= 0.0 {
             stove.max_temperature = 200.0;
         }
-        stove.revision = stove
-            .revision
-            .checked_add(1)
-            .ok_or(WorldError::CounterExhausted)?;
         let snapshot = *stove;
         self.changed();
         Ok((snapshot, self.sorted_chunk_subscribers(key.square)))
@@ -1076,11 +1179,8 @@ impl WorldState {
             .light_switches
             .get_mut(&key)
             .ok_or(WorldError::InvalidSquare(key.square))?;
+        advance_revision(&mut ls.revision)?;
         ls.activated = !ls.activated;
-        ls.revision = ls
-            .revision
-            .checked_add(1)
-            .ok_or(WorldError::CounterExhausted)?;
         let snapshot = *ls;
         self.changed();
         Ok((snapshot, self.sorted_chunk_subscribers(key.square)))
@@ -1099,12 +1199,9 @@ impl WorldState {
         if win.perma_locked || win.destroyed {
             return Err(WorldError::InvalidSquare(key.square));
         }
+        advance_revision(&mut win.revision)?;
         win.is_locked = false;
         win.is_open = !win.is_open;
-        win.revision = win
-            .revision
-            .checked_add(1)
-            .ok_or(WorldError::CounterExhausted)?;
         let snapshot = *win;
         self.changed();
         Ok((snapshot, self.sorted_chunk_subscribers(key.square)))
@@ -1125,6 +1222,7 @@ impl WorldState {
             .stoves
             .get_mut(&key)
             .ok_or(WorldError::InvalidSquare(key.square))?;
+        advance_revision(&mut stove.revision)?;
         stove.activated = activated;
         stove.seconds_timer = seconds_timer.max(0);
         stove.max_temperature = if max_temperature.is_finite() {
@@ -1132,10 +1230,6 @@ impl WorldState {
         } else {
             0.0
         };
-        stove.revision = stove
-            .revision
-            .checked_add(1)
-            .ok_or(WorldError::CounterExhausted)?;
         let snapshot = *stove;
         self.changed();
         Ok((snapshot, self.sorted_chunk_subscribers(key.square)))
@@ -1153,11 +1247,8 @@ impl WorldState {
             .light_switches
             .get_mut(&key)
             .ok_or(WorldError::InvalidSquare(key.square))?;
+        advance_revision(&mut ls.revision)?;
         ls.activated = activated;
-        ls.revision = ls
-            .revision
-            .checked_add(1)
-            .ok_or(WorldError::CounterExhausted)?;
         let snapshot = *ls;
         self.changed();
         Ok((snapshot, self.sorted_chunk_subscribers(key.square)))
@@ -1179,6 +1270,7 @@ impl WorldState {
             .windows
             .get_mut(&key)
             .ok_or(WorldError::InvalidSquare(key.square))?;
+        advance_revision(&mut win.revision)?;
         if destroyed {
             win.destroyed = true;
             win.is_open = false;
@@ -1193,10 +1285,6 @@ impl WorldState {
             win.is_open = open;
             win.is_locked = if open { false } else { locked };
         }
-        win.revision = win
-            .revision
-            .checked_add(1)
-            .ok_or(WorldError::CounterExhausted)?;
         let snapshot = *win;
         self.changed();
         Ok((snapshot, self.sorted_chunk_subscribers(key.square)))
@@ -1215,25 +1303,19 @@ impl WorldState {
             .windows
             .get_mut(&key)
             .ok_or(WorldError::InvalidSquare(key.square))?;
+        if remove_glass != win.destroyed || win.glass_removed {
+            return Err(WorldError::InvalidSquare(key.square));
+        }
+        advance_revision(&mut win.revision)?;
         if remove_glass {
-            if !win.destroyed || win.glass_removed {
-                return Err(WorldError::InvalidSquare(key.square));
-            }
             win.glass_removed = true;
         } else {
-            if win.destroyed {
-                return Err(WorldError::InvalidSquare(key.square));
-            }
             win.destroyed = true;
             win.is_open = false;
             win.is_locked = false;
             win.glass_removed = false;
             win.health = 0;
         }
-        win.revision = win
-            .revision
-            .checked_add(1)
-            .ok_or(WorldError::CounterExhausted)?;
         let snapshot = *win;
         self.changed();
         Ok((snapshot, self.sorted_chunk_subscribers(key.square)))
@@ -1487,13 +1569,21 @@ impl WorldState {
     }
 
     pub fn food_fraction(&self, item_id: ItemId) -> f32 {
-        self.food_fractions.get(&item_id).copied().unwrap_or(1.0)
+        self.get_item(item_id)
+            .map_or(1.0, |item| item.food_fraction)
     }
 
     pub fn set_food_fraction(&mut self, item_id: ItemId, fraction: f32) {
-        let clamped = fraction.clamp(0.0, 1.0);
-        self.food_fractions.insert(item_id, clamped);
-        self.changed();
+        if fraction.is_finite()
+            && fraction > 0.0
+            && let Some(item) = self.items.get_mut(&item_id)
+        {
+            let clamped = fraction.min(1.0);
+            if item.food_fraction != clamped {
+                item.food_fraction = clamped;
+                self.changed();
+            }
+        }
     }
 
     pub fn delete_item(
@@ -1526,11 +1616,10 @@ impl WorldState {
                 self.container_index.remove(&actual);
             }
         }
-        if let Some(inventory) = self.inventory_mut(actual) {
-            inventory.remove(&item_id);
+        if let Some(profile) = self.inventory_profile_mut(actual) {
+            profile.remove_item(item_id);
         }
         self.detach_ground_object(item_id);
-        self.food_fractions.remove(&item_id);
         let removed = self
             .items
             .remove(&item_id)
@@ -1564,9 +1653,10 @@ impl WorldState {
         }
         let mut door = match self.door_state(key) {
             Some(door) => *door,
-            None if self
-                .door_for_object(key.square, key.default_index())
-                .is_some() =>
+            None if !self.object_slot_available(ObjectKey {
+                square: key.square,
+                object_index: key.default_index(),
+            }) =>
             {
                 return Err(WorldError::InvalidSquare(key.square));
             }
@@ -1624,7 +1714,7 @@ impl WorldState {
             .filter_map(|id| self.get_item(*id))
     }
 
-    pub(crate) fn inventory_owner(&self, key: ContainerKey) -> Option<&str> {
+    fn inventory_owner(&self, key: ContainerKey) -> Option<&str> {
         match key {
             ContainerKey::PlayerInventory(id) => Some(&self.player(id)?.username),
             ContainerKey::OfflinePlayer(slot) => self.profile_names.get(slot).map(String::as_str),
@@ -1632,23 +1722,26 @@ impl WorldState {
         }
     }
 
-    fn inventory_mut(&mut self, location: ContainerKey) -> Option<&mut BTreeSet<ItemId>> {
+    fn inventory_profile_mut(&mut self, location: ContainerKey) -> Option<&mut PlayerProfile> {
         let owner = match location {
             ContainerKey::PlayerInventory(id) => &self.players.get(&id)?.username,
             ContainerKey::OfflinePlayer(slot) => self.profile_names.get(slot)?,
             _ => return None,
         };
-        Some(&mut self.profiles.get_mut(owner)?.inventory_items)
+        self.profiles.get_mut(owner)
     }
 
     fn index_item(&mut self, id: ItemId, location: ContainerKey) {
         self.container_index.entry(location).or_default().insert(id);
-        if let Some(inventory) = self.inventory_mut(location) {
-            inventory.insert(id);
+        if let Some(profile) = self.inventory_profile_mut(location) {
+            profile.inventory_items.insert(id);
         }
     }
 
-    pub(crate) fn insert_item(&mut self, item: ItemRecord) -> Result<(), WorldError> {
+    fn insert_item(&mut self, item: ItemRecord) -> Result<(), WorldError> {
+        if !(0.0 < item.food_fraction && item.food_fraction <= 1.0) {
+            return Err(WorldError::InvalidFoodFraction);
+        }
         if item.full_type.trim().is_empty() || item.full_type.len() > u16::MAX as usize {
             return Err(WorldError::InvalidItemType);
         }
@@ -1677,6 +1770,7 @@ impl WorldState {
             full_type: full_type.into(),
             condition,
             location,
+            food_fraction: 1.0,
         })?;
         self.next_item_id = next;
         self.changed();
@@ -1734,8 +1828,8 @@ impl WorldState {
         if let ContainerKey::GroundSquare(square) = to {
             self.attach_ground_object(item_id, square);
         }
-        if let Some(inventory) = self.inventory_mut(actual) {
-            inventory.remove(&item_id);
+        if let Some(profile) = self.inventory_profile_mut(actual) {
+            profile.remove_item(item_id);
         }
         self.index_item(item_id, to);
         self.changed();
@@ -1786,6 +1880,54 @@ fn double_door_offsets(north: bool, open: bool) -> [(i32, i32); 4] {
         (false, false) => [(0, 0), (0, -1), (0, -2), (0, -3)],
         (false, true) => [(0, 0), (1, 0), (1, -3), (0, -3)],
     }
+}
+
+/// Uses the exact per-square room when available, otherwise [`match_container_room`].
+#[must_use]
+pub fn match_container_room_exact<'a>(
+    container: &ExtractedContainer,
+    square_rooms: &'a HashMap<SquareCoord, String>,
+    rooms: &'a [ExtractedRoom],
+    loot_tables: Option<&LootTables>,
+) -> &'a str {
+    if let Some(exact) = square_rooms.get(&container.square)
+        && !exact.is_empty()
+    {
+        return exact.as_str();
+    }
+    match_container_room(container, rooms, loot_tables)
+}
+
+/// Prefers an explicit loot entry, then the largest room on this floor, then the lowest room ID.
+#[must_use]
+pub fn match_container_room<'a>(
+    container: &ExtractedContainer,
+    rooms: &'a [ExtractedRoom],
+    loot_tables: Option<&LootTables>,
+) -> &'a str {
+    rooms
+        .iter()
+        .filter(|room| room.z == container.square.z && !room.name.is_empty())
+        .max_by_key(|room| {
+            let exact = loot_tables.is_some_and(|tables| {
+                has_exact_room_container(tables, &room.name, &container.container_type)
+            });
+            (exact, room.square_count, std::cmp::Reverse(room.room_id))
+        })
+        .map_or("all", |room| room.name.as_str())
+}
+
+fn has_exact_room_container(tables: &LootTables, room: &str, container: &str) -> bool {
+    if tables
+        .rooms
+        .contains_key(&(room.to_owned(), container.to_owned()))
+    {
+        return true;
+    }
+    let room_lc = room.to_ascii_lowercase();
+    let container_lc = container.to_ascii_lowercase();
+    (room_lc != room || container_lc != container)
+        && tables.rooms.contains_key(&(room_lc, container_lc))
 }
 
 fn container_loot_seed(world_seed: u64, container: &ExtractedContainer) -> u64 {

@@ -205,7 +205,12 @@ fn all_5093_items_wire_encode_and_muldraugh_169_chunk_loot_seeding() {
     let center = ChunkCoord { x: 1336, y: 1172 };
     let loot_ctx = LootSeedContext {
         tables: loot_tables,
-        factory: &factory,
+        catalog: factory.catalog(),
+        mint_condition: &|name| {
+            factory
+                .is_mintable(name)
+                .then(|| factory.default_condition(name))
+        },
         max_items_per_container: DEFAULT_MAX_LOOT_PER_CONTAINER,
     };
     let mut world = WorldState::default();
@@ -462,6 +467,7 @@ fn all_5093_items_wire_encode_and_muldraugh_169_chunk_loot_seeding() {
 
     // Confirm ItemFactory encodes a synthetic record with high condition clamped cleanly to i8::MAX (127).
     let rec = ItemRecord {
+        food_fraction: 1.0,
         id: ItemId(1),
         full_type: "Base.Axe".into(),
         condition: 999,

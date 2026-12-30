@@ -1,9 +1,15 @@
+//! Character creation, v253 profile data, and world entry.
+
 use barricade_core::{OnlineId, SquareCoord, WorldPos};
+use bytes::Bytes;
 
 use super::chunks::{LuaTable, read_table, write_table};
 use super::{frame, packet_id, require};
+
+mod stats;
 use crate::codec::check_limit;
 use crate::{GamePacketFrame, PacketReader, PacketWriter, ProtocolError};
+pub use stats::PlayerStatsPacket;
 
 const MAX_LIST: usize = 127;
 const MAX_TEXT: usize = 256;
@@ -550,7 +556,7 @@ impl SpawnItem {
     }
 }
 
-/// Fresh v253 character only. A saved character can have other inventory and health layouts.
+/// Barricade's v253 character layout. Inventory deltas are synchronized separately at join.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreatePlayerResponse {
     pub slot: u8,
@@ -559,11 +565,18 @@ pub struct CreatePlayerResponse {
     pub visual: HumanVisual,
     pub inventory: Vec<SpawnItem>,
     pub traits: Vec<String>,
+    // Keep validated variable-length records intact across checkpoints.
+    body_parts: Bytes,
+    xp: Bytes,
     pub worn: Vec<(String, u16)>,
     pub display_name: String,
 }
 
 const STARTING_PERKS: [&str; 2] = ["Fitness", "Strength"];
+
+fn starter_item_id(descriptor_id: i32, index: usize) -> i32 {
+    STARTER_ITEM_BASE + (descriptor_id - 1) * 128 + index as i32 + 1
+}
 
 impl CreatePlayerResponse {
     /// Resolve against the very same dictionary advertised in ConnectionDetails.
@@ -607,7 +620,7 @@ impl CreatePlayerResponse {
             };
             inventory.push(SpawnItem {
                 registry_id,
-                item_id: STARTER_ITEM_BASE + (descriptor_id - 1) * 128 + index as i32 + 1,
+                item_id: starter_item_id(descriptor_id, index),
                 kind: SpawnItemKind::Clothing {
                     visual: Box::new(visual),
                     last_update: 0.0,
@@ -622,68 +635,155 @@ impl CreatePlayerResponse {
             visual: request.visual.clone(),
             inventory,
             traits: request.traits.clone(),
+            body_parts: fresh_body_parts(),
+            xp: starting_xp()?,
             worn,
             display_name: username.into(),
         })
     }
 
-    fn validate_slots(&self) -> Result<(), ProtocolError> {
+    /// Apply the authoritative position and remap reserved starter IDs to this session.
+    pub fn bind_session(
+        &mut self,
+        online_id: OnlineId,
+        pos: WorldPos,
+    ) -> Result<(), ProtocolError> {
+        require((0..1024).contains(&online_id.0), "server descriptor id")?;
+        count(self.inventory.len())?;
+        self.pos = pos;
+        self.descriptor.id = i32::from(online_id.0) + 1;
+        for (index, item) in self.inventory.iter_mut().enumerate() {
+            if item.item_id >= STARTER_ITEM_BASE {
+                item.item_id = starter_item_id(self.descriptor.id, index);
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve each worn slot and visual through the indexed item's catalog entry.
+    pub fn resolve_worn(
+        &mut self,
+        metadata: impl Fn(i16) -> Option<(String, Option<String>)>,
+    ) -> Result<(), ProtocolError> {
+        for (slot, index) in &mut self.worn {
+            let item = self
+                .inventory
+                .get_mut(usize::from(*index))
+                .ok_or(ProtocolError::InvalidField("worn inventory index"))?;
+            let SpawnItemKind::Clothing { visual, .. } = &mut item.kind else {
+                return Err(ProtocolError::InvalidField("worn item class"));
+            };
+            let (location, model) = metadata(item.registry_id)
+                .ok_or(ProtocolError::InvalidField("item is not wearable"))?;
+            *slot = location;
+            if let Some(model) = model {
+                visual.clothing_item = model;
+            }
+        }
+        Ok(())
+    }
+
+    fn remote_appearance(&self) -> Result<PlayerAppearance, ProtocolError> {
+        let mut items = Vec::new();
+        self.visit_worn(|visual| items.push(visual.clone()))?;
+        Ok(PlayerAppearance {
+            descriptor: self.descriptor.clone(),
+            visual: self.visual.clone(),
+            items,
+            traits: self.traits.clone(),
+            xp: self.xp.clone(),
+        })
+    }
+
+    fn visit_worn(&self, mut visit: impl FnMut(&ItemVisual)) -> Result<(), ProtocolError> {
         let mut used = [false; MAX_LIST];
         count(self.inventory.len())?;
         for (name, index) in &self.worn {
             let i = usize::from(*index);
-            require(
-                !name.is_empty()
-                    && matches!(
-                        self.inventory.get(i).map(|item| &item.kind),
-                        Some(SpawnItemKind::Clothing { .. })
-                    )
-                    && !used[i],
-                "worn inventory index",
-            )?;
-            used[i] = true;
+            let Some((SpawnItemKind::Clothing { visual, .. }, seen)) = self
+                .inventory
+                .get(i)
+                .map(|item| &item.kind)
+                .zip(used.get_mut(i))
+            else {
+                return Err(ProtocolError::InvalidField("worn inventory index"));
+            };
+            require(!name.is_empty() && !*seen, "worn inventory index")?;
+            *seen = true;
+            visit(visual);
         }
         Ok(())
     }
 
     pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
-        require(self.slot < 4, "player slot")?;
-        self.validate_slots()?;
         let mut w = PacketWriter::new();
-        w.write_bytes(&[self.slot, 1, 1]);
+        w.write_u8(self.slot);
+        self.write_character(&mut w, &fresh_stats())?;
+        Ok(frame(packet_id::CREATE_PLAYER, w))
+    }
+
+    /// Encode the unframed `IsoPlayer.save` stream used by slot-based profile replies.
+    pub fn encode_saved(&self, stats: &PlayerStatsPacket) -> Result<Vec<u8>, ProtocolError> {
+        let mut w = PacketWriter::new();
+        self.write_character(&mut w, stats)?;
+        Ok(w.finish().into())
+    }
+
+    fn write_character(
+        &self,
+        w: &mut PacketWriter,
+        stats: &PlayerStatsPacket,
+    ) -> Result<(), ProtocolError> {
+        require(self.slot < 4, "player slot")?;
+        self.visit_worn(|_| {})?;
+        w.write_bytes(&[1, 1]);
         w.write_f32_be(0.0);
         w.write_f32_be(0.0);
-        write_pos(&mut w, self.pos)?;
+        write_pos(w, self.pos)?;
         w.write_i32_be(5);
         w.write_bool(false); // No object mod table
         w.write_bool(true); // Descriptor present
-        self.descriptor.write(&mut w)?;
-        self.visual.write(&mut w)?;
-        write_text(&mut w, "none")?;
+        self.descriptor.write(w)?;
+        self.visual.write(w)?;
+        write_text(w, "none")?;
         w.write_bool(true);
         w.write_u16_be(count(self.inventory.len())?.into());
         for item in &self.inventory {
-            item.write(&mut w)?;
+            item.write(w)?;
         }
-        fresh_health(&mut w);
-        write_strings(&mut w, &self.traits)?;
-        fresh_progress(&mut w)?;
+        write_stats(w, stats)?;
+        w.write_bytes(&self.body_parts);
+        write_main_and_thermo(w, stats)?;
+        write_strings(w, &self.traits)?;
+        w.write_bytes(&self.xp);
+        write_effects(w);
         w.write_u8(count(self.worn.len())?);
         for (location, index) in &self.worn {
-            write_text(&mut w, location)?;
+            write_text(w, location)?;
             w.write_u16_be(*index);
         }
-        fresh_settings(&mut w);
-        write_text(&mut w, &self.display_name)?;
-        PlayerTrailer::fresh(self.descriptor.voice_type as i8).write(&mut w)?;
-        check_limit("CreatePlayer response", w.len(), MAX_PLAYER)?;
-        Ok(frame(packet_id::CREATE_PLAYER, w))
+        write_settings(w, stats)?;
+        write_text(w, &self.display_name)?;
+        PlayerTrailer::fresh(self.descriptor.voice_type as i8).write(w)?;
+        check_limit("CreatePlayer response", w.len(), MAX_PLAYER)
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
         check_limit("CreatePlayer response", payload.len(), MAX_PLAYER)?;
+        let (&slot, blob) = payload
+            .split_first()
+            .ok_or(ProtocolError::InvalidField("player slot"))?;
+        Self::decode_saved(slot, blob, &fresh_stats())
+    }
+
+    /// Check the saved v253 stream against the profile's separately persisted statistics.
+    pub fn decode_saved(
+        slot: u8,
+        payload: &[u8],
+        stats: &PlayerStatsPacket,
+    ) -> Result<Self, ProtocolError> {
+        check_limit("saved player", payload.len(), MAX_PLAYER)?;
         let mut r = PacketReader::new(payload);
-        let slot = r.read_u8()?;
         require(
             slot < 4 && r.read_bytes_exact(2)? == [1, 1] && r.read_u64_be()? == 0,
             "player header",
@@ -700,20 +800,25 @@ impl CreatePlayerResponse {
         for _ in 0..count(r.read_u16_be()?.into())? {
             inventory.push(SpawnItem::read(&mut r)?);
         }
-        let mut health = PacketWriter::new();
-        fresh_health(&mut health);
-        match_fresh(&mut r, health)?;
+        let mut expected = PacketWriter::new();
+        write_stats(&mut expected, stats)?;
+        match_fresh(&mut r, expected)?;
+        let body_parts = read_body_parts(&mut r, payload)?;
+        let mut main = PacketWriter::new();
+        write_main_and_thermo(&mut main, stats)?;
+        match_fresh(&mut r, main)?;
         let n = r.read_u32_be()? as usize;
         let traits = read_strings(&mut r, n)?;
+        let xp = read_xp(&mut r, payload)?;
         let mut progress = PacketWriter::new();
-        fresh_progress(&mut progress)?;
+        write_effects(&mut progress);
         match_fresh(&mut r, progress)?;
         let mut worn = Vec::new();
         for _ in 0..count(r.read_u8()?.into())? {
             worn.push((text(&mut r)?, r.read_u16_be()?));
         }
         let mut settings = PacketWriter::new();
-        fresh_settings(&mut settings);
+        write_settings(&mut settings, stats)?;
         match_fresh(&mut r, settings)?;
         let display_name = text(&mut r)?;
         let trailer = PlayerTrailer::read(&mut r)?;
@@ -729,10 +834,12 @@ impl CreatePlayerResponse {
             visual,
             inventory,
             traits,
+            body_parts,
+            xp,
             worn,
             display_name,
         };
-        result.validate_slots()?;
+        result.visit_worn(|_| {})?;
         Ok(result)
     }
 }
@@ -744,19 +851,22 @@ fn match_fresh(r: &mut PacketReader<'_>, expected: PacketWriter) -> Result<(), P
     )
 }
 
-fn fresh_health(w: &mut PacketWriter) {
+fn fresh_stats() -> PlayerStatsPacket {
+    let mut stats = PlayerStatsPacket::healthy_default(OnlineId(0));
+    stats.nutrition[0] = 800.0;
+    stats
+}
+
+fn write_stats(w: &mut PacketWriter, stats: &PlayerStatsPacket) -> Result<(), ProtocolError> {
     w.write_bool(false); // Looted
     w.write_i32_be(50); // Capacity
     w.write_bool(false); // Asleep
     w.write_f32_be(-1.0); // Wake time
-    let mut stats = [0.0; 24];
-    for i in [3, 10, 15] {
-        stats[i] = 1.0;
-    }
-    stats[18] = 37.0;
-    for v in stats {
-        w.write_f32_be(v);
-    }
+    floats(w, &stats.stats)
+}
+
+fn fresh_body_parts() -> Bytes {
+    let mut w = PacketWriter::with_capacity(17 * 93);
     for _ in 0..17 {
         w.write_bytes(&[0; 8]); // Injuries
         w.write_f32_be(100.0);
@@ -773,10 +883,60 @@ fn fresh_health(w: &mut PacketWriter) {
         w.write_bytes(&[0; 4]); // Empty splint and bandage names
         w.write_bytes(&[0; 6 * 4]); // Cut, wetness, stiffness, treatments
     }
+    w.finish()
+}
+
+fn read_body_parts(r: &mut PacketReader<'_>, payload: &[u8]) -> Result<Bytes, ProtocolError> {
+    let start = r.position();
+    for _ in 0..17 {
+        let mut injuries = [false; 8];
+        for flag in &mut injuries {
+            *flag = r.read_bool()?;
+        }
+        require(
+            (0.0..=100.0).contains(&r.read_f32_be()?),
+            "body part health",
+        )?;
+        if injuries[3] {
+            read_floats::<1>(r)?;
+        } // Bandage life
+        if r.read_bool()? {
+            read_floats::<1>(r)?;
+        } // Wound infection
+        read_floats::<7>(r)?;
+        for _ in 0..3 {
+            r.read_bool()?;
+        } // Glass, bandage XP, stitched
+        read_floats::<1>(r)?;
+        r.read_bool()?;
+        r.read_bool()?;
+        read_floats::<1>(r)?; // Fracture
+        if r.read_bool()? {
+            read_floats::<1>(r)?;
+        } // Splint factor
+        r.read_bool()?;
+        read_floats::<1>(r)?;
+        r.read_bool()?;
+        read_floats::<1>(r)?;
+        text(r)?; // Splint item
+        text(r)?; // Bandage type
+        let [_, _, stiffness, ..] = read_floats::<6>(r)?;
+        require((0.0..=100.0).contains(&stiffness), "body part stiffness")?;
+    }
+    payload
+        .get(start..r.position())
+        .map(Bytes::copy_from_slice)
+        .ok_or(ProtocolError::InvalidField("body parts"))
+}
+
+fn write_main_and_thermo(
+    w: &mut PacketWriter,
+    stats: &PlayerStatsPacket,
+) -> Result<(), ProtocolError> {
     w.write_bytes(&[0; 9]); // Cold
     w.write_i32_be(-1); // No scheduled cough
     w.write_bool(false);
-    w.write_bytes(&[0; 3 * 4]); // Recovery timers
+    floats(w, &[stats.health_from_food_timer, 0.0, 0.0])?;
     w.write_f32_be(-1.0); // Infection time
     w.write_f32_be(-1.0); // Mortality duration
     w.write_f32_be(0.0); // Cold damage
@@ -791,26 +951,52 @@ fn fresh_health(w: &mut PacketWriter) {
         w.write_f32_be(33.0);
         w.write_bytes(&[0; 7 * 4]); // Thermal deltas
     }
+    Ok(())
 }
 
-fn starting_xp(w: &mut PacketWriter) -> Result<(), ProtocolError> {
+fn starting_xp() -> Result<Bytes, ProtocolError> {
+    let mut w = PacketWriter::new();
     w.write_bytes(&[0; 3 * 4]); // Total XP, level and previous level
     w.write_i32_be(2);
     for perk in STARTING_PERKS {
-        write_text(w, perk)?;
+        write_text(&mut w, perk)?;
         w.write_f32_be(37500.0);
     }
     w.write_i32_be(2);
     for perk in STARTING_PERKS {
-        write_text(w, perk)?;
+        write_text(&mut w, perk)?;
         w.write_i32_be(5);
     }
     w.write_i32_be(0); // XP multipliers
-    Ok(())
+    Ok(w.finish())
 }
 
-fn fresh_progress(w: &mut PacketWriter) -> Result<(), ProtocolError> {
-    starting_xp(w)?;
+fn read_xp(r: &mut PacketReader<'_>, payload: &[u8]) -> Result<Bytes, ProtocolError> {
+    let start = r.position();
+    read_floats::<1>(r)?; // Total XP
+    r.read_i32_be()?;
+    r.read_i32_be()?;
+    for _ in 0..count(r.read_u32_be()? as usize)? {
+        text(r)?;
+        read_floats::<1>(r)?;
+    }
+    for _ in 0..count(r.read_u32_be()? as usize)? {
+        text(r)?;
+        r.read_i32_be()?;
+    }
+    for _ in 0..count(r.read_u32_be()? as usize)? {
+        text(r)?;
+        read_floats::<1>(r)?;
+        r.read_i8()?;
+        r.read_i8()?;
+    }
+    payload
+        .get(start..r.position())
+        .map(Bytes::copy_from_slice)
+        .ok_or(ProtocolError::InvalidField("experience"))
+}
+
+fn write_effects(w: &mut PacketWriter) {
     w.write_i32_be(-1);
     w.write_i32_be(-1);
     w.write_bool(false); // Fire
@@ -824,21 +1010,19 @@ fn fresh_progress(w: &mut PacketWriter) -> Result<(), ProtocolError> {
     w.write_bytes(&[0; 20]); // Reading history, last pet time, cheats
     w.write_f64_be(0.0); // Hours survived
     w.write_i32_be(0); // Kills
-    Ok(())
 }
 
-fn fresh_settings(w: &mut PacketWriter) {
+fn write_settings(w: &mut PacketWriter, stats: &PlayerStatsPacket) -> Result<(), ProtocolError> {
     w.write_i16_be(-1); // Empty hands
     w.write_i16_be(-1);
     w.write_i32_be(0); // Survivor kills
-    for v in [800.0, 0.0, 0.0, 0.0, 80.0] {
-        w.write_f32_be(v);
-    } // Nutrition and weight
+    floats(w, &stats.nutrition)?;
     w.write_bool(false); // Muted
     w.write_i16_be(0); // Empty tag
     for _ in 0..3 {
         w.write_f32_be(1.0);
     }
+    Ok(())
 }
 
 /// Build `42.23.0` `Fitness.save/load` collections (`WorldVersion 253`).
@@ -1070,8 +1254,8 @@ pub struct PlayerRolePacket {
     pub online_id: OnlineId,
 }
 
-impl PlayerRolePacket {
-    pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
+impl super::PacketDecode for PlayerRolePacket {
+    fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
         let mut r = PacketReader::new(payload);
         let online_id = OnlineId(r.read_i16_be()?);
         require(online_id.0 >= 0, "online id")?;
@@ -1079,7 +1263,9 @@ impl PlayerRolePacket {
         r.ensure_eof()?;
         Ok(Self { online_id })
     }
+}
 
+impl PlayerRolePacket {
     pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
         require(self.online_id.0 >= 0, "online id")?;
         let mut w = PacketWriter::new();
@@ -1147,6 +1333,7 @@ pub struct PlayerAppearance {
     pub visual: HumanVisual,
     pub items: Vec<ItemVisual>,
     pub traits: Vec<String>,
+    xp: Bytes,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1197,22 +1384,8 @@ impl ConnectedPlayerPacket {
         username: &str,
         player: &CreatePlayerResponse,
     ) -> Result<Self, ProtocolError> {
-        player.validate_slots()?;
-        let mut items = Vec::new();
-        for (_, index) in &player.worn {
-            if let SpawnItemKind::Clothing { visual, .. } =
-                &player.inventory[usize::from(*index)].kind
-            {
-                items.push(visual.as_ref().clone());
-            }
-        }
         Ok(Self {
-            kind: ConnectedPlayerKind::Remote(Box::new(PlayerAppearance {
-                descriptor: player.descriptor.clone(),
-                visual: player.visual.clone(),
-                items,
-                traits: player.traits.clone(),
-            })),
+            kind: ConnectedPlayerKind::Remote(Box::new(player.remote_appearance()?)),
             ..Self::local(player.slot, online_id, pos, username)
         })
     }
@@ -1245,7 +1418,7 @@ impl ConnectedPlayerPacket {
         w.write_u32_be(0); // Extra flags
         if let ConnectedPlayerKind::Remote(appearance) = &self.kind {
             write_strings(&mut w, &appearance.traits)?;
-            starting_xp(&mut w)?;
+            w.write_bytes(&appearance.xp);
         }
         write_text(&mut w, "")?;
         floats(&mut w, &[1.0; 3])?;
@@ -1261,8 +1434,10 @@ impl ConnectedPlayerPacket {
         check_limit("ConnectedPlayer", w.len(), 65536)?;
         Ok(frame(packet_id::CONNECTED_PLAYER, w))
     }
+}
 
-    pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
+impl super::PacketDecode for ConnectedPlayerPacket {
+    fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
         check_limit("ConnectedPlayer", payload.len(), 65536)?;
         let mut r = PacketReader::new(payload);
         let id = r.read_i16_be()?;
@@ -1291,6 +1466,7 @@ impl ConnectedPlayerPacket {
                 visual,
                 items,
                 traits: Vec::new(),
+                xp: Bytes::new(),
             }))
         };
         require(
@@ -1302,9 +1478,7 @@ impl ConnectedPlayerPacket {
         if let ConnectedPlayerKind::Remote(appearance) = &mut kind {
             let n = r.read_u32_be()? as usize;
             appearance.traits = read_strings(&mut r, n)?;
-            let mut xp = PacketWriter::new();
-            starting_xp(&mut xp)?;
-            match_fresh(&mut r, xp)?;
+            appearance.xp = read_xp(&mut r, payload)?;
         }
         require(
             text(&mut r)?.is_empty() && read_floats::<3>(&mut r)? == [1.0; 3],
@@ -1480,274 +1654,4 @@ impl ClimateManagerPacket {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const POS: WorldPos = WorldPos {
-        x: 17.5,
-        y: -3.5,
-        z: 1,
-    };
-
-    fn request() -> CreatePlayerRequest {
-        CreatePlayerRequest {
-            slot: 2,
-            spawn_region: "Town".into(),
-            descriptor: SurvivorDesc {
-                id: 8,
-                forename: "Тест".into(),
-                surname: "Example".into(),
-                torso: "Test".into(),
-                gender: 1,
-                profession: "test:worker".into(),
-                extras: Some(vec!["extra".into()]),
-                xp_boosts: vec![("Test".into(), 1)],
-                voice_prefix: "Voice".into(),
-                voice_pitch: 0.1,
-                voice_type: 1,
-            },
-            worn: ["Coat", "Hat"]
-                .map(|name| WornItem {
-                    body_location: format!("test:{name}"),
-                    item_type: name.into(),
-                    texture: "Icon".into(),
-                    color: [1.0; 4],
-                    texture_indices: [2, -1],
-                    tint: [0.2, 0.6, 1.0, 1.0],
-                })
-                .to_vec(),
-            visual: HumanVisual {
-                colors: [None, Some([1, 2, 3]), Some([4, 5, 6])],
-                styles: [None, Some("Hair".into()), None],
-                overlays: [vec![0; 18], vec![1], vec![]],
-                body_visuals: vec![ItemVisual {
-                    full_type: "Base.Test".into(),
-                    decal: Some("Logo".into()),
-                    ..Default::default()
-                }],
-                natural_colors: [Some([7; 3]), None],
-                ..Default::default()
-            },
-            traits: vec!["test:careful".into()],
-        }
-    }
-
-    #[test]
-    fn customization_is_variable_length_and_strictly_bounded() {
-        let mut req = request();
-        let frame = req.encode().unwrap();
-        assert_eq!(frame.id, packet_id::CREATE_PLAYER);
-        assert_eq!(CreatePlayerRequest::decode(&frame.payload).unwrap(), req);
-        for n in 0..frame.payload.len() {
-            assert!(CreatePlayerRequest::decode(&frame.payload[..n]).is_err());
-        }
-        let mut hostile = frame.payload.to_vec();
-        hostile[1..3].copy_from_slice(&u16::MAX.to_be_bytes());
-        assert!(CreatePlayerRequest::decode(&hostile).is_err());
-        req.worn[0].tint[2] = f32::NAN;
-        assert!(req.encode().is_err());
-        req.worn.clear();
-        req.visual = HumanVisual::default();
-        assert_eq!(
-            CreatePlayerRequest::decode(&req.encode().unwrap().payload).unwrap(),
-            req
-        );
-    }
-
-    #[test]
-    fn fresh_record_resolves_every_worn_item_and_indexes_inventory() {
-        let req = request();
-        let mut seen = Vec::new();
-        let response = CreatePlayerResponse::from_request(&req, 31, POS, "test", |name| {
-            seen.push(name.to_owned());
-            Some(seen.len() as i16)
-        })
-        .unwrap();
-        assert_eq!(seen, ["Base.Coat", "Base.Hat"]);
-        let frame = response.encode().unwrap();
-        assert_eq!(&frame.payload[..3], &[2, 1, 1]);
-        assert_eq!(&frame.payload[11..15], &POS.x.to_be_bytes());
-        assert_eq!(&frame.payload[29..33], &31i32.to_be_bytes());
-        let decoded = CreatePlayerResponse::decode(&frame.payload).unwrap();
-        assert_eq!(decoded, response);
-        assert_eq!(decoded.inventory.len(), 2);
-        assert_eq!(decoded.inventory[1].registry_id, 2);
-        assert_ne!(decoded.inventory[0].item_id, decoded.inventory[1].item_id);
-        assert!(decoded.inventory[0].item_id >= 0x7ffe_0000);
-        assert_eq!(
-            decoded.worn,
-            [("test:Coat".into(), 0), ("test:Hat".into(), 1)]
-        );
-        assert_eq!(decoded.visual, req.visual);
-        assert_eq!(decoded.traits, req.traits);
-        assert!(CreatePlayerResponse::from_request(&req, 1, POS, "test", |_| None).is_err());
-        assert!(CreatePlayerResponse::decode(&frame.payload[..frame.payload.len() - 1]).is_err());
-        let mut bad = response;
-        bad.worn[0].1 = 2;
-        assert!(bad.encode().is_err());
-    }
-
-    #[test]
-    fn player_trailer_uses_4_byte_extra_info_flags_and_1_byte_voice_type_without_shift() {
-        // 1. Fresh trailer with non-zero voice_type must stay exact 41 bytes with voice_type at byte 36.
-        let mut w = PacketWriter::new();
-        let fresh = PlayerTrailer::fresh(3);
-        fresh.write(&mut w).unwrap();
-        let raw = w.finish();
-        assert_eq!(raw.len(), 41);
-        assert_eq!(&raw[0..3], &[1, 0, 1]); // showTag, factionPvP, autoDrink
-        assert_eq!(&raw[3..7], &0i32.to_be_bytes()); // extraInfoFlags: PlayerCheats count = 0
-        assert_eq!(raw[7], 0); // hasVehicle
-        assert_eq!(raw[36], 3); // voiceType: single i8 byte
-        assert_eq!(&raw[37..41], &0i32.to_be_bytes()); // craftHistory count = 0
-        let mut r = PacketReader::new(&raw);
-        assert_eq!(PlayerTrailer::read(&mut r).unwrap(), fresh);
-        r.ensure_eof().unwrap();
-
-        // 2. Non-zero extraInfoFlags, Fitness, readBooks, knownMediaLines, and voiceType roundtrip cleanly.
-        let populated = PlayerTrailer {
-            show_tag: true,
-            faction_pvp: true,
-            auto_drink: false,
-            extra_info_flags: vec![2, 7],
-            has_vehicle: false,
-            mechanics_history: vec![(101, 202)],
-            fitness: PlayerFitness {
-                pending_stiffness: vec![("arms".into(), 12.5)],
-                stiffness_timer: vec![("arms".into(), 720)],
-                regularity: vec![("pushups".into(), 45.0)],
-                bodypart_to_inc_stiffness: vec!["arms".into(), "chest".into()],
-                exe_timer: vec![("pushups".into(), 987_654)],
-            },
-            read_books: vec![84, 4360],
-            known_media_lines: vec!["media-guid-1".into(), "media-guid-2".into()],
-            voice_type: 5,
-        };
-        let mut w2 = PacketWriter::new();
-        populated.write(&mut w2).unwrap();
-        let bytes = w2.finish();
-        let mut r2 = PacketReader::new(&bytes);
-        assert_eq!(PlayerTrailer::read(&mut r2).unwrap(), populated);
-        r2.ensure_eof().unwrap();
-
-        // 3. CreatePlayerResponse roundtrips with non-zero voice_type.
-        let mut req = request();
-        req.descriptor.voice_type = 4;
-        let resp = CreatePlayerResponse::from_request(&req, 31, POS, "test", |_| Some(1)).unwrap();
-        let frame = resp.encode().unwrap();
-        assert_eq!(frame.payload[frame.payload.len() - 5], 4);
-        assert_eq!(&frame.payload[frame.payload.len() - 4..], &[0, 0, 0, 0]);
-        assert_eq!(CreatePlayerResponse::decode(&frame.payload).unwrap(), resp);
-    }
-
-    #[test]
-    fn create_player_response_zeros_all_17_body_part_stiffness_floats() {
-        let req = request();
-        let response =
-            CreatePlayerResponse::from_request(&req, 1, POS, "test", |_| Some(1)).unwrap();
-        let frame = response.encode().unwrap();
-        let mut r = PacketReader::new(&frame.payload);
-        // Parse prefix up to BodyDamage (fresh_health).
-        r.read_bytes_exact(11).unwrap();
-        let _ = read_pos(&mut r).unwrap();
-        assert_eq!(r.read_i32_be().unwrap(), 5);
-        assert!(!r.read_bool().unwrap());
-        assert!(r.read_bool().unwrap());
-        let _ = SurvivorDesc::read(&mut r).unwrap();
-        let _ = HumanVisual::read(&mut r).unwrap();
-        assert_eq!(text(&mut r).unwrap(), "none");
-        assert!(r.read_bool().unwrap());
-        for _ in 0..r.read_u16_be().unwrap() {
-            let _ = SpawnItem::read(&mut r).unwrap();
-        }
-        let body_damage_offset = r.position();
-        let body_parts_start = body_damage_offset + 106; // looted + cap + asleep + wake + 24 stats
-        const BODY_PART_STRIDE: usize = 93;
-        for part_idx in 0..17 {
-            let part = &frame.payload[body_parts_start + part_idx * BODY_PART_STRIDE
-                ..body_parts_start + (part_idx + 1) * BODY_PART_STRIDE];
-            let health = f32::from_be_bytes(part[8..12].try_into().unwrap());
-            let stiffness = f32::from_be_bytes(part[77..81].try_into().unwrap());
-            assert_eq!(health, 100.0, "BodyPart[{part_idx}] health");
-            assert_eq!(stiffness, 0.0, "BodyPart[{part_idx}] stiffness must be 0.0");
-            assert_eq!(&part[77..81], &0.0f32.to_be_bytes());
-        }
-    }
-
-    #[test]
-    fn join_distinguishes_local_clock_from_remote_appearance() {
-        assert_eq!(
-            PlayerConnectRequest::decode(&[2, 13])
-                .unwrap()
-                .encode()
-                .unwrap()
-                .payload
-                .as_ref(),
-            [2, 13]
-        );
-        for bad in [&[0, 13, 0][..], &[4, 13], &[0, 0], &[0]] {
-            assert!(PlayerConnectRequest::decode(bad).is_err());
-        }
-        let player =
-            CreatePlayerResponse::from_request(&request(), 11, POS, "test", |_| Some(3)).unwrap();
-        let id = OnlineId(25);
-        let local = ConnectedPlayerPacket::local(2, id, POS, "test");
-        let remote = ConnectedPlayerPacket::remote(id, POS, "test", &player).unwrap();
-        let payload = remote.encode().unwrap().payload;
-        assert!(
-            payload
-                .windows(b"test:careful".len())
-                .any(|s| s == b"test:careful")
-        );
-        assert!(
-            payload
-                .windows(b"Fitness".len())
-                .filter(|s| *s == b"Fitness")
-                .count()
-                == 3
-        );
-        for packet in [local, remote] {
-            let frame = packet.encode().unwrap();
-            assert_eq!(frame.id, packet_id::CONNECTED_PLAYER);
-            assert_eq!(
-                ConnectedPlayerPacket::decode(&frame.payload).unwrap(),
-                packet
-            );
-            for n in 0..frame.payload.len() {
-                assert!(ConnectedPlayerPacket::decode(&frame.payload[..n]).is_err());
-            }
-        }
-        let role = PlayerRolePacket { online_id: id }.encode().unwrap();
-        assert_eq!(role.payload.len(), 54);
-        assert!(PlayerRolePacket::decode(&role.payload[..53]).is_err());
-        let mut bad = role.payload.to_vec();
-        bad[..2].fill(0xff);
-        assert!(PlayerRolePacket::decode(&bad).is_err());
-        assert_eq!(
-            PlayerRolePacket::decode(&role.payload).unwrap().online_id,
-            id
-        );
-    }
-
-    #[test]
-    fn join_world_packets_enforce_layouts() {
-        let map = ServerMapPacket::initial(2, POS);
-        let body = map.encode().unwrap().payload;
-        assert_eq!(body.len(), 23);
-        assert_eq!(ServerMapPacket::decode(&body).unwrap(), map);
-        assert!(ServerMapPacket::decode(&body[..22]).is_err());
-        let mut corrupt = body.to_vec();
-        corrupt[22] = 1;
-        assert!(ServerMapPacket::decode(&corrupt).is_err());
-        let climate = ClimateManagerPacket::default();
-        let mut bytes = climate.encode().unwrap().payload.to_vec();
-        assert_eq!(bytes.len(), 149);
-        assert!(ClimateManagerPacket::decode(&bytes[..148]).is_err());
-        assert_eq!(ClimateManagerPacket::decode(&bytes).unwrap(), climate);
-        bytes[1..5].copy_from_slice(&f32::NAN.to_be_bytes());
-        assert!(ClimateManagerPacket::decode(&bytes).is_err());
-        assert_eq!(MetaDataPacket.encode().unwrap().payload.as_ref(), &[0; 16]);
-        assert!(MetaDataPacket::decode(&[0; 15]).is_err());
-        assert!(MetaDataPacket::decode(&[0xff; 16]).is_err());
-    }
-}
+mod tests;

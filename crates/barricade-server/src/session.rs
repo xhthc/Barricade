@@ -1,13 +1,15 @@
-use std::collections::{BTreeMap, HashMap, VecDeque, hash_map::Entry};
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
 use std::net::SocketAddr;
 use std::time::Instant;
 
 use barricade_core::{OnlineId, PeerId, ServerTick, WorldPos};
-use barricade_protocol::packets::{CreatePlayerResponse, PlayerStatsPacket, PlayerUpdateReliable};
+use barricade_protocol::GamePacketFrame;
+use barricade_protocol::packets::{CreatePlayerResponse, PlayerStatsPacket};
 
 use crate::config::{ConfigError, validate_max_players};
 use crate::rate_limit::PeerRateLimiter;
-use crate::world::ItemId;
+use crate::storage::StorageError;
+use crate::world::{CharacterSnapshot, WorldState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -20,7 +22,7 @@ pub enum SessionState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LoadingStage {
-    Profile,
+    Profile(u8),
     Queue,
     Request(u8),
     PreSpawn,
@@ -52,19 +54,9 @@ pub struct PeerSession {
     pub(crate) appearance: Option<CreatePlayerResponse>,
     pub(crate) awaiting_initial_grid: bool,
     pub(crate) last_movement_tx: Option<Instant>,
-    pub(crate) last_movement_packet: Option<PlayerUpdateReliable>,
-    pub(crate) primary_hand: Option<ItemId>,
-    pub(crate) secondary_hand: Option<ItemId>,
-    pub(crate) worn_items: BTreeMap<String, (ItemId, String)>,
-    pub(crate) hunger: f32,
-    pub(crate) thirst: f32,
-    pub(crate) calories: f32,
-    pub(crate) proteins: f32,
-    pub(crate) lipids: f32,
-    pub(crate) carbohydrates: f32,
-    pub(crate) unhappiness: f32,
-    pub(crate) boredom: f32,
-    pub(crate) health_from_food_timer: f32,
+    pub(crate) last_movement_packet: Option<GamePacketFrame>,
+    pub(crate) character: CharacterSnapshot,
+    pub(crate) last_stats_tick: ServerTick,
     pub(crate) chat_window_start: Option<Instant>,
     pub(crate) chat_window_count: u8,
     pub username: Option<String>,
@@ -75,7 +67,26 @@ pub struct PeerSession {
 }
 
 impl PeerSession {
-    pub(crate) fn spawn_pos(&self, world: &crate::world::WorldState, spawn: WorldPos) -> WorldPos {
+    pub(crate) fn checkpoint(&mut self, world: &mut WorldState) -> Result<(), StorageError> {
+        if !self.was_in_world {
+            return Ok(());
+        }
+        let stats = self.player_stats_packet();
+        let player = self
+            .appearance
+            .as_mut()
+            .ok_or(StorageError::InvalidData("missing active character"))?;
+        let pos = world
+            .player(self.online_id)
+            .ok_or(StorageError::InvalidData("missing active player"))?
+            .pos;
+        player.bind_session(self.online_id, pos)?;
+        self.character.character_blob = player.encode_saved(&stats)?;
+        world.set_character(self.online_id, self.character.clone())?;
+        Ok(())
+    }
+
+    pub(crate) fn spawn_pos(&self, world: &WorldState, spawn: WorldPos) -> WorldPos {
         self.username
             .as_deref()
             .and_then(|name| world.profile(name))
@@ -84,18 +95,18 @@ impl PeerSession {
 
     pub(crate) fn player_stats_packet(&self) -> PlayerStatsPacket {
         let mut pkt = PlayerStatsPacket::healthy_default(self.online_id);
-        pkt.stats[1] = self.boredom.clamp(0.0, 100.0);
-        pkt.stats[7] = self.hunger.clamp(0.0, 1.0);
-        pkt.stats[19] = self.thirst.clamp(0.0, 1.0);
-        pkt.stats[20] = self.unhappiness.clamp(0.0, 100.0);
+        pkt.stats[1] = self.character.boredom.clamp(0.0, 100.0);
+        pkt.stats[7] = self.character.hunger.clamp(0.0, 1.0);
+        pkt.stats[19] = self.character.thirst.clamp(0.0, 1.0);
+        pkt.stats[20] = self.character.unhappiness.clamp(0.0, 100.0);
         pkt.nutrition = [
-            self.calories,
-            self.proteins,
-            self.lipids,
-            self.carbohydrates,
+            self.character.calories,
+            self.character.proteins,
+            self.character.lipids,
+            self.character.carbohydrates,
             80.0,
         ];
-        pkt.health_from_food_timer = self.health_from_food_timer.max(0.0);
+        pkt.health_from_food_timer = self.character.health_from_food_timer.max(0.0);
         pkt
     }
 }
@@ -142,23 +153,13 @@ impl SessionManager {
             mtu,
             state: SessionState::Handshaking,
             was_in_world: false,
-            loading: LoadingStage::Profile,
+            loading: LoadingStage::Profile(0),
             appearance: None,
             awaiting_initial_grid: true,
             last_movement_tx: None,
             last_movement_packet: None,
-            primary_hand: None,
-            secondary_hand: None,
-            worn_items: BTreeMap::new(),
-            hunger: 0.2,
-            thirst: 0.1,
-            calories: 1600.0,
-            proteins: 0.0,
-            lipids: 0.0,
-            carbohydrates: 0.0,
-            unhappiness: 0.0,
-            boredom: 0.0,
-            health_from_food_timer: 0.0,
+            character: CharacterSnapshot::default(),
+            last_stats_tick: tick,
             chat_window_start: None,
             chat_window_count: 0,
             username: None,

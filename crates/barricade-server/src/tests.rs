@@ -18,6 +18,7 @@ fn default_config_round_trips_through_toml() {
     assert_eq!(config.rate_limit_burst, 512);
     assert_eq!(config.rate_limit_disconnect_strikes, 20);
     assert!(!config.strict_unknown_packets);
+    assert!(!config.zombies_enabled);
     let encoded = toml::to_string(&config).unwrap();
     assert_eq!(toml::from_str::<ServerConfig>(&encoded).unwrap(), config);
 }
@@ -52,6 +53,7 @@ fn validate_server_bounds() {
         "rate_limit_disconnect_strikes = 0",
         "world_name = ''",
         "world_name = '  '",
+        "server_name = '  '",
     ] {
         let config: ServerConfig = toml::from_str(text).unwrap();
         assert!(config.validate().is_err(), "{text}");
@@ -95,6 +97,22 @@ fn limiter_keeps_monotonic_time_and_caps_extreme_refills() {
     assert_eq!(limiter.check(later, u32::MAX), Allow);
     assert_eq!(limiter.check(now, 1), Drop { strikes: 1 });
     assert_eq!(limiter.check(later, 1), Drop { strikes: 2 });
+}
+
+#[test]
+fn hunger_and_well_fed_decay_are_bounded_and_quiet_between_updates() {
+    let mut vitals = crate::world::CharacterSnapshot {
+        health_from_food_timer: 5.0,
+        ..Default::default()
+    };
+    let before = vitals.hunger;
+    assert!(vitals.advance_metabolism(1.0));
+    assert!(vitals.hunger > before);
+    assert!(vitals.health_from_food_timer < 5.0);
+    assert!(vitals.advance_metabolism(100_000.0));
+    assert_eq!(vitals.hunger, 1.0);
+    assert_eq!(vitals.health_from_food_timer, 0.0);
+    assert!(!vitals.advance_metabolism(1.0));
 }
 
 #[test]

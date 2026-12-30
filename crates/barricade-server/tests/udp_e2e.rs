@@ -1,6 +1,8 @@
 #![cfg(test)]
 
 mod common;
+#[path = "udp_e2e/zombies.rs"]
+mod zombies;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
@@ -258,6 +260,24 @@ impl Client {
     }
 
     async fn send(&mut self, payload: &[u8]) {
+        if let [0x86, 0, id @ (0x0e | 0x2e | 0x74), ..] = payload {
+            let sequenced = *id == 0x0e;
+            self.datagram(vec![EncapsulatedFrame {
+                reliability: if sequenced {
+                    WireReliability::UnreliableSequenced
+                } else {
+                    WireReliability::Unreliable
+                },
+                reliable_index: None,
+                sequencing_index: sequenced.then_some(self.sequence),
+                ordering_index: sequenced.then_some(U24::ZERO),
+                ordering_channel: sequenced.then_some(ChannelId(5)),
+                split: None,
+                payload: payload.to_vec().into(),
+            }])
+            .await;
+            return;
+        }
         let chunks = payload.chunks(1000);
         let count = chunks.len() as u32;
         for (index, chunk) in chunks.enumerate() {
@@ -307,9 +327,29 @@ impl Client {
                     let envelope = WireEnvelope::decode(bytes.clone()).unwrap();
                     match &envelope {
                         WireEnvelope::Game(GamePacketFrame {
-                            id: PacketId(40 | 43 | 100 | 105 | 106 | 108 | 117 | 218 | 271 | 294),
+                            id:
+                                PacketId(
+                                    40 | 43 | 49 | 50 | 54 | 55 | 56 | 100 | 102 | 105 | 106 | 108
+                                    | 115 | 117 | 218 | 271 | 294,
+                                ),
                             ..
                         }) => assert_eq!(frame.reliability, WireReliability::Reliable),
+                        WireEnvelope::Game(GamePacketFrame {
+                            id: PacketId(45 | 48 | 116),
+                            ..
+                        }) => assert_eq!(frame.reliability, WireReliability::Unreliable),
+                        WireEnvelope::Game(GamePacketFrame {
+                            id: PacketId(14), ..
+                        }) => {
+                            assert_eq!(frame.reliability, WireReliability::UnreliableSequenced);
+                            assert_eq!(frame.ordering_channel, Some(ChannelId(5)));
+                        }
+                        WireEnvelope::Game(GamePacketFrame {
+                            id: PacketId(168), ..
+                        }) => {
+                            assert_eq!(frame.reliability, WireReliability::ReliableOrdered);
+                            assert_eq!(frame.ordering_channel, Some(ChannelId(12)));
+                        }
                         _ => {
                             assert_eq!(frame.reliability, WireReliability::ReliableOrdered);
                             assert_eq!(frame.ordering_channel, Some(ChannelId(0)));
@@ -385,7 +425,7 @@ impl Client {
         WorldDataChunk::reassemble(&parts).unwrap().to_vec()
     }
 
-    async fn phase_one(&mut self, username: &str, pipelined: bool) {
+    async fn phase_one(&mut self, username: &str, pipelined: bool) -> Option<Vec<u8>> {
         self.begin_login(username, pipelined).await;
         for expected in ServerBootstrapChunk::vanilla() {
             let reply = self.game_reply(packet_id::SPAWN_REGION).await;
@@ -402,14 +442,44 @@ impl Client {
             GameTimePacket::decode(&clock.payload).unwrap().time_of_day,
             9.0
         );
-        self.send(&[134, 0, 4, 0]).await;
-        assert_eq!(
-            &self
-                .game_reply(packet_id::LOAD_PLAYER_PROFILE)
-                .await
-                .payload[..],
-            &[0, 0]
-        );
+        self.send(
+            &LoadPlayerProfileRequest { slot: 0 }
+                .encode()
+                .unwrap()
+                .encode(),
+        )
+        .await;
+        let profile = self.game_reply(packet_id::LOAD_PLAYER_PROFILE).await;
+        let saved = match profile.payload.as_ref() {
+            [0, 0] => None,
+            [1, 0, body @ ..] => {
+                let mut r = PacketReader::new(body);
+                let pos = [
+                    r.read_f32_be().unwrap(),
+                    r.read_f32_be().unwrap(),
+                    r.read_f32_be().unwrap(),
+                ];
+                assert_eq!(r.read_i32_be().unwrap(), 253);
+                assert!(!r.read_bool().unwrap());
+                assert_eq!(r.read_pz_string_i16().unwrap(), username);
+                let blob = r.read_bytes_u32_be().unwrap();
+                r.ensure_eof().unwrap();
+                assert_eq!(&blob[..2], &[1, 1]);
+                for (bytes, value) in blob[10..22].as_chunks::<4>().0.iter().zip(pos) {
+                    assert_eq!(*bytes, value.to_be_bytes());
+                }
+                self.send(&[134, 0, 4, 1]).await;
+                assert_eq!(
+                    &self
+                        .game_reply(packet_id::LOAD_PLAYER_PROFILE)
+                        .await
+                        .payload[..],
+                    &[0, 1]
+                );
+                Some(blob.to_vec())
+            }
+            _ => panic!("invalid slot-zero profile"),
+        };
         self.send(&[134, 0, 2]).await;
         assert_eq!(
             &self
@@ -454,6 +524,7 @@ impl Client {
                 _ => unreachable!(),
             }
         }
+        saved
     }
 
     async fn finish_loading(&mut self) {
@@ -521,60 +592,62 @@ impl Client {
     }
 
     async fn enter_world(&mut self, name: &str, x: f32, chunks: i32) -> i16 {
-        self.phase_one(name, true).await;
+        let saved = self.phase_one(name, true).await;
         self.stream_chunks(chunks).await;
-        let mut create = PacketWriter::new();
-        create.write_bytes(&[134, 0, 5, 0]);
-        create.write_pz_string_i16("Muldraugh, KY").unwrap();
-        create.write_i32_be(1);
-        for field in [name, "Test", "Kate"] {
-            create.write_pz_string_i16(field).unwrap();
-        }
-        create.write_i32_be(1);
-        create.write_pz_string_i16("base:unemployed").unwrap();
-        create.write_i32_be(0);
-        create.write_i32_be(0);
-        create.write_pz_string_i16("VoiceFemale").unwrap();
-        create.write_f32_be(0.0);
-        create.write_i32_be(0);
-        create.write_i16_be(2);
-        for (slot, item, texture) in [
-            ("base:belt", "Belt2", "Item_Belt"),
-            ("base:pants", "Trousers_Denim", "Item_TrousersDenimBlue"),
-        ] {
-            for field in [slot, item, texture] {
+        if saved.is_none() {
+            let mut create = PacketWriter::new();
+            create.write_bytes(&[134, 0, 5, 0]);
+            create.write_pz_string_i16("Muldraugh, KY").unwrap();
+            create.write_i32_be(1);
+            for field in [name, "Test", "Kate"] {
                 create.write_pz_string_i16(field).unwrap();
             }
-            for _ in 0..4 {
-                create.write_f32_be(1.0);
-            }
+            create.write_i32_be(1);
+            create.write_pz_string_i16("base:unemployed").unwrap();
             create.write_i32_be(0);
-            create.write_i32_be(-1);
-            for _ in 0..4 {
-                create.write_f32_be(1.0);
+            create.write_i32_be(0);
+            create.write_pz_string_i16("VoiceFemale").unwrap();
+            create.write_f32_be(0.0);
+            create.write_i32_be(0);
+            create.write_i16_be(2);
+            for (slot, item, texture) in [
+                ("base:belt", "Belt2", "Item_Belt"),
+                ("base:pants", "Trousers_Denim", "Item_TrousersDenimBlue"),
+            ] {
+                for field in [slot, item, texture] {
+                    create.write_pz_string_i16(field).unwrap();
+                }
+                for _ in 0..4 {
+                    create.write_f32_be(1.0);
+                }
+                create.write_i32_be(0);
+                create.write_i32_be(-1);
+                for _ in 0..4 {
+                    create.write_f32_be(1.0);
+                }
             }
-        }
-        create.write_bytes(&[0; 11]); // Minimal HumanVisual
-        create.write_i16_be(0);
-        self.send(create.as_slice()).await;
-        let spawn = self.game_reply(packet_id::CREATE_PLAYER).await;
-        assert_eq!(&spawn.payload[11..15], &x.to_be_bytes());
-        assert_eq!(&spawn.payload[15..19], &9383.5f32.to_be_bytes());
-        for (slot, index) in [("base:belt", 0i16), ("base:pants", 1)] {
-            let reference = [slot.as_bytes(), &index.to_be_bytes()].concat();
-            assert!(
-                spawn
-                    .payload
-                    .windows(reference.len())
-                    .any(|w| w == reference)
-            );
-        }
-        for (id, len) in [
-            (packet_id::SERVER_MAP, 26),
-            (packet_id::META_DATA, 19),
-            (packet_id::CLIMATE_MANAGER, 152),
-        ] {
-            assert_eq!(self.game_reply(id).await.payload.len() + 3, len);
+            create.write_bytes(&[0; 11]); // Minimal HumanVisual
+            create.write_i16_be(0);
+            self.send(create.as_slice()).await;
+            let spawn = self.game_reply(packet_id::CREATE_PLAYER).await;
+            assert_eq!(&spawn.payload[11..15], &x.to_be_bytes());
+            assert_eq!(&spawn.payload[15..19], &9383.5f32.to_be_bytes());
+            for (slot, index) in [("base:belt", 0i16), ("base:pants", 1)] {
+                let reference = [slot.as_bytes(), &index.to_be_bytes()].concat();
+                assert!(
+                    spawn
+                        .payload
+                        .windows(reference.len())
+                        .any(|w| w == reference)
+                );
+            }
+            for (id, len) in [
+                (packet_id::SERVER_MAP, 26),
+                (packet_id::META_DATA, 19),
+                (packet_id::CLIMATE_MANAGER, 152),
+            ] {
+                assert_eq!(self.game_reply(id).await.payload.len() + 3, len);
+            }
         }
         self.finish_loading().await;
         // Reliable bootstrap requests can overtake ReliableOrdered PlayerConnect.
@@ -603,6 +676,23 @@ impl Client {
         assert_eq!(role.payload.len(), 54);
         assert_eq!(&role.payload[..2], &id.to_be_bytes());
         self.game_reply(packet_id::CLIMATE_MANAGER).await;
+        if let Some(blob) = saved {
+            let stats = self.game_reply(packet_id::PLAYER_STATS).await;
+            let stats = PlayerStatsPacket::decode(&stats.payload).unwrap();
+            assert_eq!(stats.online_id, OnlineId(id));
+            let player = CreatePlayerResponse::decode_saved(0, &blob, &stats).unwrap();
+            assert_eq!(player.pos.x, x);
+            assert_eq!(player.display_name, name);
+            assert_eq!(player.descriptor.id, i32::from(id) + 1);
+            for (index, item) in player.inventory.iter().enumerate() {
+                assert_eq!(
+                    item.item_id,
+                    STARTER_ITEM_BASE + i32::from(id) * 128 + index as i32 + 1
+                );
+            }
+            assert_eq!(player.descriptor.forename, name);
+            assert_eq!(player.worn.len(), 2);
+        }
         id
     }
 
@@ -702,12 +792,35 @@ async fn stock_phase_one_over_udp_initializes_regions() {
 }
 
 #[tokio::test]
+async fn browser_ping_over_udp_echoes_address_before_authentication() {
+    let server = TestServer::start(ServerConfig::default()).await;
+    let mut client = server.connect().await;
+    client.send(b"\x86\x00\x74\x00\x04host").await;
+    let reply = client.game_reply(packet_id::PING).await;
+    assert_eq!(
+        PingProbePacket::decode(&reply.payload).unwrap(),
+        PingProbePacket::Reply {
+            address: "host".into(),
+            connections: 1,
+            max_players: 32,
+        }
+    );
+    assert!(client.phase_one("visitor", true).await.is_none());
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn concurrent_logins_reject_only_the_duplicate_username() {
     let server = TestServer::start(ServerConfig::default()).await;
     let (mut alice, mut bob) = tokio::join!(server.connect(), server.connect());
     tokio::join!(alice.phase_one("alice", true), bob.phase_one("bob", true));
     let mut duplicate = server.connect().await;
     duplicate.begin_login("alice", true).await;
+    let denied = duplicate.game_reply(PacketId(102)).await;
+    assert_eq!(
+        denied.reader().read_pz_string_i16().unwrap(),
+        "AlreadyConnected"
+    );
     duplicate.expect_disconnect().await;
     alice.ping().await;
     bob.ping().await;
@@ -846,6 +959,12 @@ async fn milestone_shared_world_race_and_restart_over_udp() {
     let moved = bob.game_reply(packet_id::PLAYER_UPDATE_RELIABLE).await;
     assert_eq!(&moved.payload[..2], &a.to_be_bytes());
     assert_eq!(&moved.payload[2..], &update.as_slice()[5..]);
+    let mut unreliable = update.as_slice().to_vec();
+    unreliable[2] = 14;
+    alice.send(&unreliable).await;
+    let moved = bob.game_reply(packet_id::PLAYER_UPDATE_UNRELIABLE).await;
+    assert_eq!(&moved.payload[..2], &a.to_be_bytes());
+    assert_eq!(&moved.payload[2..], &unreliable[5..]);
     let mut resync = vec![134, 0, 15];
     resync.extend_from_slice(&a.to_be_bytes());
     bob.send(&resync).await;
@@ -1414,6 +1533,8 @@ async fn udp_max_players_rejects_third_client() {
     let mut a = server.connect().await;
     let mut b = server.connect().await;
     let mut excess = server.connect().await;
+    let denied = excess.game_reply(PacketId(102)).await;
+    assert_eq!(denied.reader().read_pz_string_i16().unwrap(), "ServerFull");
     excess.expect_disconnect().await;
     a.ping().await;
     b.ping().await;
@@ -1448,6 +1569,11 @@ async fn udp_rate_limited_flooder_disconnected_healthy_peer_survives() {
         payload: game(flood_id, 8).encode(),
     };
     flooder.datagram(vec![frame; 12]).await;
+    let kicked = flooder.game_reply(PacketId(115)).await;
+    assert_eq!(
+        kicked.reader().read_pz_string_i16().unwrap(),
+        "UI_Policy_Kick"
+    );
     flooder.expect_disconnect().await;
     healthy.send(&game(SMALL, 8).encode()).await;
     healthy.wait_ack().await;
@@ -1846,13 +1972,8 @@ async fn multi_class_loot_transfer_race_and_restart_no_reseed_over_udp() {
     let bound2 = spawn_bound(dir.0.clone()).await;
     let server2 = TestServer::launch(bound2, dir);
     let mut alice2 = server2.connect().await;
-    alice2.phase_one("alice", true).await;
+    assert!(alice2.phase_one("alice", true).await.is_some());
     request_two_chunks(&mut alice2, center, neighbor).await;
-    alice2.send(create_alice.as_slice()).await;
-    alice2.game_reply(packet_id::CREATE_PLAYER).await;
-    alice2.game_reply(packet_id::SERVER_MAP).await;
-    alice2.game_reply(packet_id::META_DATA).await;
-    alice2.game_reply(packet_id::CLIMATE_MANAGER).await;
     alice2.finish_loading().await;
     alice2.send(&[134, 0, 6, 0, 13]).await;
     alice2.game_reply(PacketId(269)).await;
@@ -1865,6 +1986,7 @@ async fn multi_class_loot_transfer_race_and_restart_no_reseed_over_udp() {
     let a2 = i16::from_be_bytes(local_a2.payload[3..5].try_into().unwrap());
     alice2.game_reply(packet_id::PLAYER_ROLE).await;
     alice2.game_reply(packet_id::CLIMATE_MANAGER).await;
+    alice2.game_reply(packet_id::PLAYER_STATS).await;
 
     // Restored inventory arrives first, then the remaining 4 items in chest (fridge is NOT sent because empty!).
     let restored_inv = alice2.items(ContainerId::PlayerInventory(a2)).await;
@@ -2888,12 +3010,65 @@ async fn interactive_appliances_equip_wear_eat_and_visual_climb_relays_over_udp(
     assert_eq!(relayed_climb.char_online_id, a);
     assert!(relayed_climb.is_climb_or_vault_state());
 
-    // Confirm stove & light state persisted in WorldState while server stays live.
-    let (_summary, _dir) = server.shutdown_and_save().await;
-    let _ = ObjectKey {
-        square: stove_sq,
-        object_index: 2,
-    };
+    let (_, dir) = server.shutdown_and_save().await;
+    let world = store.load().unwrap().unwrap().world;
+    let stove_state = world
+        .stove_state(ObjectKey {
+            square: stove_sq,
+            object_index: 2,
+        })
+        .unwrap();
+    assert!(stove_state.activated);
+    assert_eq!(stove_state.max_temperature, 200.0);
+    let saved = world.profile("alice").unwrap().character.as_ref().unwrap();
+    assert_eq!(saved.calories, pstats2.nutrition[0]);
+    assert!(
+        saved.health_from_food_timer > 0.0
+            && saved.health_from_food_timer <= pstats2.health_from_food_timer
+    );
+    assert_eq!(saved.worn_items["base:hat"].0, ItemId(hat_id as u64));
+    let mut bound = BoundServer::bind(ServerConfig {
+        save_dir: dir.0.clone(),
+        bind_addr: LOCAL.parse().unwrap(),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    bound.set_chunk_provider(InteractiveChunk);
+    let restarted = TestServer::launch(bound, dir);
+    let mut returning = restarted.connect().await;
+    let id = returning.enter_world("alice", 10695.5, 1).await;
+    assert_eq!(
+        returning
+            .items(ContainerId::PlayerInventory(id))
+            .await
+            .len(),
+        2
+    );
+    assert_eq!(saved.primary_hand, Some(ItemId(axe_id as u64)));
+    assert_eq!(saved.secondary_hand, saved.primary_hand);
+    let frame = returning.game_reply(packet_id::EQUIP).await;
+    let equip = EquipSync::decode(&frame.payload).unwrap();
+    assert_eq!(equip.online_id, OnlineId(id));
+    assert_eq!(equip.secondary, HandStatus::SameAsPrimary);
+    let clothing = returning.game_reply(packet_id::SYNC_CLOTHING).await;
+    assert_eq!(
+        SyncClothingPacket::decode(&clothing.payload).unwrap().items[0].item_id,
+        hat_id
+    );
+    let stove = returning.game_reply(packet_id::SYNC_ISO_OBJECT).await;
+    assert!(
+        matches!(SyncIsoObject::decode(&stove.payload).unwrap(), SyncIsoObject::Stove { square, activated: true, .. } if square == stove_sq)
+    );
+    let light = returning.game_reply(packet_id::SYNC_ISO_OBJECT).await;
+    assert!(
+        matches!(SyncIsoObject::decode(&light.payload).unwrap(), SyncIsoObject::LightSwitch { square, activated: true, .. } if square == light_sq)
+    );
+    let window = returning.game_reply(packet_id::SYNC_ISO_OBJECT).await;
+    assert!(
+        matches!(SyncIsoObject::decode(&window.payload).unwrap(), SyncIsoObject::Window { square, open: true, .. } if square == win_sq)
+    );
+    restarted.stop().await;
 }
 
 #[tokio::test]

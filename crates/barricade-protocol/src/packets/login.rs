@@ -44,32 +44,6 @@ impl LoginRequest {
     }
 }
 
-/// LoadPlayerProfile, first local slot. Only the missing-profile reply was observed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoginStage04 {
-    Request,
-    Missing,
-}
-
-impl LoginStage04 {
-    pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
-        match payload {
-            [0] => Ok(Self::Request),
-            [0, 0] => Ok(Self::Missing),
-            _ => Err(ProtocolError::InvalidField("LoadPlayerProfile")),
-        }
-    }
-
-    pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
-        let mut w = PacketWriter::new();
-        w.write_u8(0);
-        if *self == Self::Missing {
-            w.write_bool(false);
-        }
-        Ok(frame(packet_id::LOAD_PLAYER_PROFILE, w))
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginStage02 {
     Request,

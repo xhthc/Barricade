@@ -368,6 +368,206 @@ fn rejected_transactions_preserve_ids_revision_and_indexes() {
 }
 
 #[test]
+fn character_rejects_bad_snapshots_and_detaches_transferred_or_deleted_items() {
+    let mut world = two_players();
+    let hat = world.mint_item("Base.Hat", 100, A).unwrap();
+    let axe = world.mint_item("Base.Axe", 80, A).unwrap();
+    let foreign = world.mint_item("Base.Saw", 56, B).unwrap();
+    let saved = CharacterSnapshot {
+        hunger: 0.1,
+        thirst: 0.5,
+        calories: 1600.0,
+        proteins: 0.0,
+        lipids: 0.0,
+        carbohydrates: 0.0,
+        boredom: 0.0,
+        unhappiness: 0.0,
+        health_from_food_timer: 0.0,
+        primary_hand: Some(axe),
+        secondary_hand: Some(axe),
+        worn_items: [("Hat".to_owned(), (hat, "Base.Hat".to_owned()))].into(),
+        world_version: 253,
+        dead: false,
+        split_username: "alice".into(),
+        character_blob: vec![1, 1],
+    };
+    world.mark_saved();
+    world.set_character(ALICE, saved.clone()).unwrap();
+    assert!(world.is_dirty());
+    let revision = world.world_revision();
+    world.set_character(ALICE, saved.clone()).unwrap();
+    for bad in [
+        CharacterSnapshot {
+            hunger: f32::NAN,
+            ..saved.clone()
+        },
+        CharacterSnapshot {
+            thirst: 1.01,
+            ..saved.clone()
+        },
+        CharacterSnapshot {
+            calories: f32::NEG_INFINITY,
+            ..saved.clone()
+        },
+        CharacterSnapshot {
+            health_from_food_timer: -1.0,
+            ..saved.clone()
+        },
+        CharacterSnapshot {
+            primary_hand: Some(foreign),
+            ..saved.clone()
+        },
+        CharacterSnapshot {
+            worn_items: [("Hat".to_owned(), (hat, "Base.Axe".to_owned()))].into(),
+            ..saved.clone()
+        },
+        CharacterSnapshot {
+            character_blob: vec![0; 1_000_000],
+            ..saved.clone()
+        },
+    ] {
+        assert_eq!(
+            world.set_character(ALICE, bad),
+            Err(WorldError::InvalidCharacter)
+        );
+    }
+    assert_eq!(world.world_revision(), revision);
+    assert_eq!(
+        world.profile("alice").unwrap().character.as_ref(),
+        Some(&saved)
+    );
+    world.transfer_item(axe, A, B, ALICE).unwrap();
+    world.delete_item(hat, A, ALICE).unwrap();
+    let character = world.profile("alice").unwrap().character.as_ref().unwrap();
+    assert_eq!(
+        (character.primary_hand, character.secondary_hand),
+        (None, None)
+    );
+    assert!(character.worn_items.is_empty());
+    assert_eq!(character.character_blob, saved.character_blob);
+    world.assert_invariants();
+}
+
+#[test]
+fn exhausted_interactable_revisions_do_not_apply_partial_changes() {
+    let mut world = two_players();
+    let key = |object_index| ObjectKey {
+        square: DOOR.square,
+        object_index,
+    };
+    let stove = StoveState {
+        revision: u64::MAX,
+        ..Default::default()
+    };
+    let light = LightSwitchState {
+        revision: u64::MAX,
+        ..Default::default()
+    };
+    let window = WindowState {
+        revision: u64::MAX,
+        ..Default::default()
+    };
+    assert!(world.restore_stove(key(2), stove));
+    assert!(world.restore_light_switch(key(3), light));
+    assert!(world.restore_window(key(4), window));
+    world.mark_saved();
+    assert_eq!(
+        world.toggle_stove(key(2), ALICE),
+        Err(WorldError::CounterExhausted)
+    );
+    assert_eq!(world.stove_state(key(2)), Some(&stove));
+    assert_eq!(
+        world.sync_stove(key(2), ALICE, true, 120, 250.0),
+        Err(WorldError::CounterExhausted)
+    );
+    assert_eq!(world.stove_state(key(2)), Some(&stove));
+    assert_eq!(
+        world.toggle_light_switch(key(3), ALICE),
+        Err(WorldError::CounterExhausted)
+    );
+    assert_eq!(world.light_switch_state(key(3)), Some(&light));
+    assert_eq!(
+        world.sync_light_switch(key(3), ALICE, true),
+        Err(WorldError::CounterExhausted)
+    );
+    assert_eq!(world.light_switch_state(key(3)), Some(&light));
+    assert_eq!(
+        world.toggle_window(key(4), ALICE),
+        Err(WorldError::CounterExhausted)
+    );
+    assert_eq!(world.window_state(key(4)), Some(&window));
+    assert_eq!(
+        world.sync_window(key(4), ALICE, false, false, true, true),
+        Err(WorldError::CounterExhausted)
+    );
+    assert_eq!(world.window_state(key(4)), Some(&window));
+    assert_eq!(
+        world.smash_window(key(4), ALICE, false),
+        Err(WorldError::CounterExhausted)
+    );
+    assert_eq!(world.window_state(key(4)), Some(&window));
+    assert!(!world.is_dirty());
+}
+
+#[test]
+fn object_indices_cannot_alias_across_interactable_types_or_doors() {
+    let mut world = two_players();
+    let key = ObjectKey {
+        square: DOOR.square,
+        object_index: DOOR.default_index(),
+    };
+    assert!(world.register_window(key, true, false));
+    assert!(!world.register_stove(key));
+    assert!(!world.register_light_switch(key, true, 10));
+    assert!(!world.register_door_object(DOOR, key.object_index, false, false));
+    assert_eq!(
+        world.toggle_door(DOOR, ALICE),
+        Err(WorldError::InvalidSquare(DOOR.square))
+    );
+}
+
+#[test]
+fn duplicate_registration_preserves_live_interactables() {
+    let mut world = two_players();
+    let key = |object_index| ObjectKey {
+        square: DOOR.square,
+        object_index,
+    };
+    assert!(world.register_stove(key(2)));
+    assert!(world.register_light_switch(key(3), true, 10));
+    assert!(world.register_window(key(4), true, false));
+    let (stove, _) = world.sync_stove(key(2), ALICE, true, 87, 220.5).unwrap();
+    let (light, _) = world.toggle_light_switch(key(3), ALICE).unwrap();
+    let (window, _) = world.smash_window(key(4), ALICE, false).unwrap();
+    let before = world.world_revision();
+    assert!(!world.register_stove(key(2)));
+    assert!(!world.register_light_switch(key(3), false, -1));
+    assert!(!world.register_window(key(4), false, true));
+    assert_eq!(world.stove_state(key(2)), Some(&stove));
+    assert_eq!(world.light_switch_state(key(3)), Some(&light));
+    assert_eq!(world.window_state(key(4)), Some(&window));
+    assert_eq!(world.world_revision(), before);
+}
+
+#[test]
+fn fractions_follow_existing_items_and_reject_nonfinite_updates() {
+    let mut world = two_players();
+    let food = world.mint_item("Base.Apple", 50, A).unwrap();
+    assert_eq!(world.food_fraction(food), 1.0);
+    world.set_food_fraction(food, 0.375);
+    world.transfer_item(food, A, B, ALICE).unwrap();
+    let before = world.world_revision();
+    world.set_food_fraction(food, f32::NAN);
+    world.set_food_fraction(food, 0.0);
+    world.set_food_fraction(food, f32::INFINITY);
+    world.set_food_fraction(ItemId(2), 0.25);
+    assert_eq!(world.food_fraction(food), 0.375);
+    assert_eq!(world.world_revision(), before);
+    assert_eq!(world.mint_item("Base.Apple", 50, B).unwrap(), ItemId(2));
+    assert_eq!(world.food_fraction(ItemId(2)), 1.0);
+}
+
+#[test]
 fn stove_light_and_window_sync_clamp_inputs_and_smash_window_tracks_glass() {
     let mut world = two_players();
     let stove_key = ObjectKey {

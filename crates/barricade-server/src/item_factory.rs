@@ -297,11 +297,11 @@ module Base {
 
     /// Returns `(body_location, clothing_item)` for a `WorldDictionary` short ID.
     #[must_use]
-    pub fn worn_metadata(&self, registry_id: i16) -> Option<(Option<String>, Option<String>)> {
+    pub fn worn_metadata(&self, registry_id: i16) -> Option<(String, Option<String>)> {
         let full_type = self.id_to_full_type.get(&registry_id)?;
         let def = self.catalog.get(full_type)?;
         Some((
-            get_non_empty_prop_ci(def, "BodyLocation"),
+            get_non_empty_prop_ci(def, "BodyLocation")?,
             get_non_empty_prop_ci(def, "ClothingItem"),
         ))
     }
@@ -475,9 +475,24 @@ module Base {
         if id <= 0 || id >= STARTER_ITEM_BASE {
             return Ok(None);
         }
-        let Some(spec) = self.build_wire_spec(&record.full_type, id, record.condition) else {
+        let Some(mut spec) = self.build_wire_spec(&record.full_type, id, record.condition) else {
             return Ok(None);
         };
+        if spec.class == WireItemClass::Food && record.food_fraction != 1.0 {
+            let remaining = record.food_fraction;
+            if !(0.0 < remaining && remaining <= 1.0) {
+                return Err(ProtocolError::InvalidField("food fraction"));
+            }
+            spec.weight *= remaining;
+            spec.hunger_change *= remaining;
+            spec.thirst_change *= remaining;
+            spec.calories *= remaining;
+            spec.proteins *= remaining;
+            spec.lipids *= remaining;
+            spec.carbohydrates *= remaining;
+            spec.unhappy_change *= remaining;
+            spec.boredom_change *= remaining;
+        }
         Ok(Some(InventoryItem::from_wire_spec(&spec)?))
     }
 
@@ -577,6 +592,7 @@ module Base {
         for (next_id, (full_type, def)) in (1u64..).zip(factory.catalog().iter()) {
             let cond = factory.default_condition(full_type);
             let record = ItemRecord {
+                food_fraction: 1.0,
                 id: ItemId(next_id),
                 full_type: full_type.to_owned(),
                 condition: cond,

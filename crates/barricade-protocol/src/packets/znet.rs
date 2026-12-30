@@ -1,4 +1,5 @@
-use super::{ZNET_CLIENT_HELLO, ZNET_SERVER_CONFIG, require};
+use super::{ZNET_CLIENT_HELLO, require};
+use crate::frame::ZNET_SERVER_CONFIG;
 use crate::{PacketReader, PacketWriter, ProtocolError, WireEnvelope};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -12,21 +12,6 @@
       "fingerprint": "afd16aa589ece45a"
     },
     {
-      "rule": "blocking-in-async",
-      "key": "barricade_server::engine::ServerEngine::drain",
-      "fingerprint": "2cd9626ebe3c96b9"
-    },
-    {
-      "rule": "blocking-in-async",
-      "key": "barricade_server::engine::ServerEngine::run",
-      "fingerprint": "36ccd75242d1a54a"
-    },
-    {
-      "rule": "blocking-in-async",
-      "key": "barricade_server::transport::BoundServer::bind",
-      "fingerprint": "10e641582d375e01"
-    },
-    {
       "rule": "bool-literal-argument",
       "key": "barricade_formats::item_schema::parse_bool_prop(default)",
       "fingerprint": "172caabb4668fcc8"
@@ -112,94 +97,14 @@
       "fingerprint": "db5a7b4ce1bcf86a"
     },
     {
-      "rule": "field-leak",
-      "key": "barricade_server::protocol_handler::ProtocolHandler::chunks",
-      "fingerprint": "d0b2134bc3515eeb"
-    },
-    {
-      "rule": "field-leak",
-      "key": "barricade_server::protocol_handler::ProtocolHandler::loot_tables_override",
-      "fingerprint": "107d474430abcbbe"
-    },
-    {
-      "rule": "field-leak",
-      "key": "barricade_server::world::WorldState::dirty",
-      "fingerprint": "b15f3a31e4801f3f"
-    },
-    {
-      "rule": "field-leak",
-      "key": "barricade_server::world::WorldState::doors",
-      "fingerprint": "8e14c8fcd151fbca"
-    },
-    {
-      "rule": "field-leak",
-      "key": "barricade_server::world::WorldState::next_dict_info_id",
-      "fingerprint": "41d788eceb4c2b36"
-    },
-    {
-      "rule": "field-leak",
-      "key": "barricade_server::world::WorldState::next_item_id",
-      "fingerprint": "56ac286060cb8b5a"
-    },
-    {
-      "rule": "field-leak",
-      "key": "barricade_server::world::WorldState::seeded_loot_chunks",
-      "fingerprint": "d1bc34deaf85d55f"
-    },
-    {
-      "rule": "field-leak",
-      "key": "barricade_server::world::WorldState::tick",
-      "fingerprint": "b449ad57841cca28"
-    },
-    {
-      "rule": "field-leak",
-      "key": "barricade_server::world::WorldState::world_dict",
-      "fingerprint": "7873860ab5b72a78"
-    },
-    {
-      "rule": "field-leak",
-      "key": "barricade_server::world::WorldState::world_revision",
-      "fingerprint": "960ac1679b210d7d"
-    },
-    {
-      "rule": "field-leak",
-      "key": "barricade_server::world::WorldState::world_seed",
-      "fingerprint": "a5dd9087a6de8f7d"
-    },
-    {
-      "rule": "inert-config-field",
-      "key": "barricade_server::config::ServerConfig::server_name",
-      "fingerprint": "8727bf431723b7a2"
-    },
-    {
-      "rule": "log-and-swallow",
-      "key": "barricade_server::chunks::NativeMapChunkProvider::from_game_dir barricade_formats::LootTables::load_from_game_dir",
-      "fingerprint": "87345b901ca004d7"
-    },
-    {
       "rule": "module-cycle",
       "key": "barricade_formats::catalog,barricade_formats::item_schema",
       "fingerprint": "1a0e2b8494b191a0"
     },
     {
       "rule": "module-cycle",
-      "key": "barricade_protocol::frame,barricade_protocol::packets",
-      "fingerprint": "bbbbf06266c524e6"
-    },
-    {
-      "rule": "module-cycle",
       "key": "barricade_proxy::audit,barricade_proxy::inspect",
       "fingerprint": "291da27a4e8afc37"
-    },
-    {
-      "rule": "module-cycle",
-      "key": "barricade_server::chunks,barricade_server::item_factory,barricade_server::storage,barricade_server::world",
-      "fingerprint": "16fa577cb76ad39d"
-    },
-    {
-      "rule": "module-cycle",
-      "key": "barricade_server::engine,barricade_server::protocol_handler",
-      "fingerprint": "2f5921c9e53c4971"
     },
     {
       "rule": "needless-clone",
@@ -292,39 +197,9 @@
       "fingerprint": "95d874eae9da34a2"
     },
     {
-      "rule": "panic-reachable-from-pub",
-      "key": "barricade_protocol::packets::spawn::ConnectedPlayerPacket::remote",
-      "fingerprint": "13cca0d0f5529627"
-    },
-    {
-      "rule": "panic-reachable-from-pub",
-      "key": "barricade_protocol::packets::spawn::CreatePlayerResponse::validate_slots",
-      "fingerprint": "1b26afe32ef5939f"
-    },
-    {
-      "rule": "panic-reachable-from-pub",
-      "key": "barricade_protocol::packets::spawn::fresh_health",
-      "fingerprint": "e576e927db019056"
-    },
-    {
-      "rule": "panic-reachable-from-pub",
-      "key": "barricade_server::chunks::flat_chunk",
-      "fingerprint": "4f9afa45f8ada8ed"
-    },
-    {
-      "rule": "panic-reachable-from-pub",
-      "key": "barricade_server::protocol_handler::ProtocolHandler::new",
-      "fingerprint": "5b5dede911d85687"
-    },
-    {
       "rule": "pub-without-workspace-user",
       "key": "barricade_core::InvalidChannelId",
       "fingerprint": "e79002979f5b2dc1"
-    },
-    {
-      "rule": "pub-without-workspace-user",
-      "key": "barricade_core::MIN_Z_LEVEL",
-      "fingerprint": "7f13f3fcb31f3e66"
     },
     {
       "rule": "pub-without-workspace-user",
@@ -778,11 +653,6 @@
     },
     {
       "rule": "pub-without-workspace-user",
-      "key": "barricade_protocol::codec::PacketReader::read_bytes_u32_be",
-      "fingerprint": "d81e660509ff0461"
-    },
-    {
-      "rule": "pub-without-workspace-user",
       "key": "barricade_protocol::codec::PacketReader::read_remaining",
       "fingerprint": "de62f16e7f4d44c1"
     },
@@ -835,11 +705,6 @@
       "rule": "pub-without-workspace-user",
       "key": "barricade_protocol::packets::doors::SmashWindowPacket::PAYLOAD_LEN",
       "fingerprint": "dfaf39eff811aae5"
-    },
-    {
-      "rule": "pub-without-workspace-user",
-      "key": "barricade_protocol::packets::ids::ZNET_SERVER_CONFIG",
-      "fingerprint": "fe685dbb1e2235a4"
     },
     {
       "rule": "pub-without-workspace-user",
@@ -900,11 +765,6 @@
       "rule": "pub-without-workspace-user",
       "key": "barricade_protocol::packets::ids::packet_id::SYNC_RADIO_DATA",
       "fingerprint": "e951a07336aa42b8"
-    },
-    {
-      "rule": "pub-without-workspace-user",
-      "key": "barricade_protocol::packets::ids::packet_id::ZOMBIE_REQUEST",
-      "fingerprint": "2a99da2f63501d90"
     },
     {
       "rule": "pub-without-workspace-user",
@@ -1458,16 +1318,6 @@
     },
     {
       "rule": "pub-without-workspace-user",
-      "key": "barricade_server::engine::ServerEngine::set_chunk_provider",
-      "fingerprint": "cb2d0c92af04975b"
-    },
-    {
-      "rule": "pub-without-workspace-user",
-      "key": "barricade_server::engine::ServerEngine::set_loot_tables",
-      "fingerprint": "5257966afc64a84e"
-    },
-    {
-      "rule": "pub-without-workspace-user",
       "key": "barricade_server::item_factory::ItemFactory::body_location_for_type",
       "fingerprint": "0a17032f4b57368c"
     },
@@ -1568,11 +1418,6 @@
     },
     {
       "rule": "pub-without-workspace-user",
-      "key": "barricade_server::world::StoveState",
-      "fingerprint": "b25d82c72bcaf960"
-    },
-    {
-      "rule": "pub-without-workspace-user",
       "key": "barricade_server::world::WORLD_DICT_FLAG_MODDED",
       "fingerprint": "5cb9ff8649b63796"
     },
@@ -1640,11 +1485,6 @@
       "rule": "pub-without-workspace-user",
       "key": "barricade_server::world::WorldState::smash_window",
       "fingerprint": "d51476ece6924e1e"
-    },
-    {
-      "rule": "pub-without-workspace-user",
-      "key": "barricade_server::world::WorldState::stove_state",
-      "fingerprint": "26c47d137eb601de"
     },
     {
       "rule": "pub-without-workspace-user",
@@ -2148,11 +1988,6 @@
     },
     {
       "rule": "unwired-code",
-      "key": "barricade_protocol::packets::player_sync::PlayerStatsPacket::decode",
-      "fingerprint": "26aa2fc433cede01"
-    },
-    {
-      "rule": "unwired-code",
       "key": "barricade_protocol::packets::player_sync::StatePacket::is_climb_or_vault_state",
       "fingerprint": "1f50dd13f7f60a05"
     },
@@ -2363,11 +2198,6 @@
     },
     {
       "rule": "unwired-code",
-      "key": "barricade_server::session::SessionManager::len",
-      "fingerprint": "87eaef966ce27db2"
-    },
-    {
-      "rule": "unwired-code",
       "key": "barricade_server::storage::WorldStore::save",
       "fingerprint": "72bfc955577e61f1"
     },
@@ -2395,21 +2225,6 @@
       "rule": "unwired-code",
       "key": "barricade_server::world::WorldState::register_door",
       "fingerprint": "f78296bc855b01d5"
-    },
-    {
-      "rule": "unwired-code",
-      "key": "barricade_server::world::WorldState::register_light_switch",
-      "fingerprint": "e201c22457607e10"
-    },
-    {
-      "rule": "unwired-code",
-      "key": "barricade_server::world::WorldState::register_stove",
-      "fingerprint": "09d1f9c4e0dde4ae"
-    },
-    {
-      "rule": "unwired-code",
-      "key": "barricade_server::world::WorldState::register_window",
-      "fingerprint": "1bb478e24d50a099"
     }
   ]
 }

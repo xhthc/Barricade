@@ -5,9 +5,13 @@ use super::{frame, packet_id, require};
 use crate::codec::check_limit;
 use crate::{GamePacketFrame, PacketReader, PacketWriter, ProtocolError};
 
+pub type PlayerUpdateReliable = PlayerPacket<true>;
+pub type PlayerUpdateUnreliable = PlayerPacket<false>;
+
+/// Both movement opcodes share a body; the sender must preserve the delivery mode.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PlayerUpdateReliable {
-    /// Local slot on C->S, assigned OnlineId on S->C.
+pub struct PlayerPacket<const RELIABLE: bool> {
+    /// Local slot on C->S, assigned `OnlineId` on S->C.
     pub player_slot: i16,
     pub prediction_type: u8,
     pub pos: WorldPos,
@@ -22,7 +26,7 @@ pub struct PlayerUpdateReliable {
     pub hit_vehicle_id: i16,
 }
 
-impl PlayerUpdateReliable {
+impl<const RELIABLE: bool> PlayerPacket<RELIABLE> {
     #[must_use]
     pub fn with_online_id(mut self, online_id: OnlineId) -> Self {
         self.player_slot = online_id.0;
@@ -30,7 +34,10 @@ impl PlayerUpdateReliable {
     }
 
     fn validate(&self) -> Result<(), ProtocolError> {
-        require(self.player_slot >= 0, "movement player reference")?;
+        require(
+            (0..=1023).contains(&self.player_slot),
+            "movement player reference",
+        )?;
         require(
             self.prediction_type <= 2 && self.path.is_some() == (self.prediction_type == 2),
             "movement prediction",
@@ -44,7 +51,7 @@ impl PlayerUpdateReliable {
         )?;
         check_limit("movement variables", self.variables.len(), 2)?;
         for &(id, value) in &self.variables {
-            require(id <= 2 && value.is_finite(), "movement variable")?;
+            require(id <= 13 && value.is_finite(), "movement variable")?;
         }
         Ok(())
     }
@@ -115,7 +122,12 @@ impl PlayerUpdateReliable {
         }
         w.write_bool(self.disconnected);
         w.write_i16_be(self.hit_vehicle_id);
-        Ok(frame(packet_id::PLAYER_UPDATE_RELIABLE, w))
+        let id = if RELIABLE {
+            packet_id::PLAYER_UPDATE_RELIABLE
+        } else {
+            packet_id::PLAYER_UPDATE_UNRELIABLE
+        };
+        Ok(frame(id, w))
     }
 }
 

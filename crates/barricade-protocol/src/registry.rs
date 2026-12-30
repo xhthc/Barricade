@@ -63,7 +63,10 @@ impl PacketRegistry {
     /// Payload limits on bidirectional packets apply to the incoming (client) side.
     pub fn build_42_23_default(allow_unknown: bool) -> Self {
         use crate::packet_id::*;
-        use crate::packets::{LoginRequest, MAX_REGION_BYTES};
+        use crate::packets::{
+            LoginRequest, MAX_REGION_BYTES, MAX_ZOMBIE_BATCH_BYTES, PingProbePacket,
+            ZombieDeleteOnClientPacket, ZombieListPacket, ZombieRequestPacket,
+        };
         use AuthPolicy::{AuthenticatedOnly, InWorldOnly, PreAuthAllowed};
         use DirectionPolicy::{Bidirectional, ClientToServerOnly, ServerToClientOnly};
         let mut registry = Self::new(allow_unknown);
@@ -92,9 +95,30 @@ impl PacketRegistry {
             ),
             (REQUEST_DATA, "RequestData", Bidirectional, 2, 2),
             (TIME_SYNC, "TimeSync", Bidirectional, 16, 1),
+            (
+                ACCESS_DENIED,
+                "AccessDenied",
+                ServerToClientOnly,
+                2 + i16::MAX as usize,
+                1,
+            ),
             (PLAYER_TIMEOUT, "PlayerTimeout", ServerToClientOnly, 2, 1),
             (SYNC_CLOCK, "SyncClock", ServerToClientOnly, 9, 1),
             (SERVER_QUIT, "ServerQuit", ServerToClientOnly, 0, 1),
+            (
+                KICKED,
+                "Kicked",
+                ServerToClientOnly,
+                2 * (2 + i16::MAX as usize),
+                1,
+            ),
+            (
+                PING,
+                "Ping",
+                Bidirectional,
+                PingProbePacket::MAX_REQUEST_BYTES,
+                2,
+            ),
             (
                 SPAWN_REGION,
                 "SpawnRegion",
@@ -232,6 +256,13 @@ impl PacketRegistry {
                 52,
                 1,
             ),
+            (
+                PLAYER_UPDATE_UNRELIABLE,
+                "PlayerUpdateUnreliable",
+                Bidirectional,
+                52,
+                1,
+            ),
             (NET_TIMED_ACTION, "NetTimedAction", Bidirectional, 4096, 4),
             (SYNC_ISO_OBJECT, "SyncIsoObject", Bidirectional, 1024, 2),
             (SMASH_WINDOW, "SmashWindow", Bidirectional, 13, 2),
@@ -301,7 +332,60 @@ impl PacketRegistry {
             (STATE, "State", Bidirectional, 4096, 1),
             (PLAY_SOUND, "PlaySound", Bidirectional, 512, 1),
             (STOP_SOUND, "StopSound", Bidirectional, 512, 1),
-            (ZOMBIE_REQUEST, "ZombieRequest", ClientToServerOnly, 4096, 1),
+            (
+                ZOMBIE_LIST,
+                "ZombieList",
+                ServerToClientOnly,
+                ZombieListPacket::MAX_BYTES,
+                1,
+            ),
+            (
+                ZOMBIE_SIMULATION_UNRELIABLE,
+                "ZombieSimulationUnreliable",
+                ClientToServerOnly,
+                MAX_ZOMBIE_BATCH_BYTES,
+                8,
+            ),
+            (
+                ZOMBIE_SIMULATION_RELIABLE,
+                "ZombieSimulationReliable",
+                ClientToServerOnly,
+                MAX_ZOMBIE_BATCH_BYTES,
+                8,
+            ),
+            (
+                ZOMBIE_SYNCHRONIZATION_UNRELIABLE,
+                "ZombieSynchronizationUnreliable",
+                ServerToClientOnly,
+                MAX_ZOMBIE_BATCH_BYTES,
+                1,
+            ),
+            (
+                ZOMBIE_SYNCHRONIZATION_RELIABLE,
+                "ZombieSynchronizationReliable",
+                ServerToClientOnly,
+                MAX_ZOMBIE_BATCH_BYTES,
+                1,
+            ),
+            (
+                ZOMBIE_DELETE_ON_CLIENT,
+                "ZombieDeleteOnClient",
+                ServerToClientOnly,
+                ZombieDeleteOnClientPacket::MAX_BYTES,
+                1,
+            ),
+            (
+                ZOMBIE_REQUEST,
+                "ZombieRequest",
+                ClientToServerOnly,
+                ZombieRequestPacket::MAX_BYTES,
+                4,
+            ),
+            (ZOMBIE_STAGGER, "ZombieStagger", Bidirectional, 18, 2),
+            (SLOW_FACTOR, "SlowFactor", ServerToClientOnly, 10, 1),
+            (ZOMBIE_CONTROL, "ZombieControl", ServerToClientOnly, 4, 1),
+            (THUMP, "Thump", Bidirectional, 15, 2),
+            (ZOMBIE_FALL, "ZombieFall", Bidirectional, 3, 2),
             (CLIENT_COMMAND, "ClientCommand", ClientToServerOnly, 8192, 2),
             (GENERAL_ACTION, "GeneralAction", Bidirectional, 4, 1),
             (HUMAN_VISUAL, "HumanVisual", Bidirectional, 16384, 2),
@@ -310,8 +394,9 @@ impl PacketRegistry {
             (SYNC_VISUALS, "SyncVisuals", Bidirectional, 32768, 2),
         ] {
             let auth = match id {
-                LOGIN => PreAuthAllowed,
+                LOGIN | ACCESS_DENIED | PING => PreAuthAllowed,
                 LOGIN_QUEUE_REQUEST
+                | KICKED
                 | LOGIN_QUEUE_DONE
                 | LOAD_PLAYER_PROFILE
                 | REQUEST_DATA

@@ -85,10 +85,59 @@ async fn assert_disconnect(
     id: u64,
     expected: DisconnectReason,
 ) {
+    if matches!(
+        expected,
+        DisconnectReason::ProtocolViolation | DisconnectReason::RateLimited
+    ) {
+        assert_notice(rx, id, 0x73, "UI_Policy_Kick").await;
+    }
     let command = timeout(DEADLINE, rx.recv()).await.unwrap();
     assert!(
         matches!(command, Some(ServerCommand::Disconnect { peer, reason }) if peer == PeerId(id) && reason == expected),
         "{command:?}"
+    );
+}
+
+async fn assert_notice(rx: &mut mpsc::Receiver<ServerCommand>, id: u64, opcode: u8, message: &str) {
+    let Some(ServerCommand::Send(packet)) = rx.recv().await else {
+        panic!("missing disconnect notice")
+    };
+    assert_eq!(packet.peer, PeerId(id));
+    assert_eq!(&packet.payload[..3], &[0x86, 0, opcode]);
+    let mut body = barricade_protocol::PacketReader::new(&packet.payload[3..]);
+    assert_eq!(body.read_pz_string_i16().unwrap(), message);
+    if opcode == 0x73 {
+        assert!(!body.read_pz_string_i16().unwrap().is_empty());
+    }
+    body.ensure_eof().unwrap();
+}
+
+#[tokio::test]
+async fn ping_counts_probing_peer_and_does_not_advance_login() {
+    let dir = TestDir::new();
+    let engine = ServerEngine::new(ServerConfig {
+        save_dir: dir.0.clone(),
+        max_players: 8,
+        ..ServerConfig::default()
+    })
+    .unwrap();
+    let (summary, mut commands) = replay(
+        engine,
+        vec![
+            connect(1),
+            payload(1, &[134, 0, 116, 0, 1, b'x']),
+            login(1, "probe", "42.23.0"),
+        ],
+    )
+    .await;
+    assert_eq!(summary.stats.accepted_packets, 2);
+    let Some(ServerCommand::Send(packet)) = commands.recv().await else {
+        panic!("missing ping reply")
+    };
+    assert_eq!(packet.reliability, Reliability::Unreliable);
+    assert_eq!(
+        &packet.payload[..],
+        &[134, 0, 116, 0, 1, b'x', 0, 0, 0, 1, 0, 0, 0, 8]
     );
 }
 
@@ -134,6 +183,12 @@ async fn login_rejects_invalid_names_and_builds_without_bootstrap() {
         assert!(
             matches!(commands.recv().await, Some(ServerCommand::Send(packet)) if packet.payload[0] == 45)
         );
+        let reason = if name == "dev1" {
+            "ClientVersionMismatch##42.22.2##42.23.0"
+        } else {
+            "InvalidUsername"
+        };
+        assert_notice(&mut commands, 1, 0x66, reason).await;
         assert_disconnect(&mut commands, 1, DisconnectReason::Kicked).await;
         assert!(commands.recv().await.is_none());
     }
@@ -236,6 +291,7 @@ fn configured_game_directory_requires_native_map_data() {
 async fn disconnect_releases_the_name() {
     let dir = TestDir::new();
     let engine = ServerEngine::new(ServerConfig {
+        server_name: "Rust County".into(),
         save_dir: dir.0.clone(),
         ..ServerConfig::default()
     })
@@ -264,6 +320,11 @@ async fn disconnect_releases_the_name() {
         }
     }
     let details = WorldDataChunk::reassemble(&parts).unwrap();
+    assert!(
+        details
+            .windows(23)
+            .any(|s| s == b"PublicName\0\x0bRust County")
+    );
     assert!(details.windows(7).any(|s| s == b"Bandage"));
 }
 
@@ -320,6 +381,7 @@ async fn third_peer_is_kicked_and_never_owns_a_slot() {
         ],
     )
     .await;
+    assert_notice(&mut commands, 3, 0x66, "ServerFull").await;
     assert_disconnect(&mut commands, 3, DisconnectReason::Kicked).await;
     assert!(commands.recv().await.is_none());
     assert_eq!(summary.stats.admitted_peers, 2);
@@ -460,6 +522,7 @@ async fn watch_shutdown_drains_sessions_and_reports_ticks() {
     events.send(connect(1)).await.unwrap();
     events.send(payload(1, FRAME)).await.unwrap();
     events.send(connect(2)).await.unwrap();
+    assert_notice(&mut commands, 2, 0x66, "ServerFull").await;
     assert_disconnect(&mut commands, 2, DisconnectReason::Kicked).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     shutdown.send(true).unwrap();
@@ -484,7 +547,7 @@ async fn full_command_queue_does_not_block_shutdown() {
     };
     let engine = ServerEngine::new(config).unwrap();
     let (events, rx) = mpsc::channel(1);
-    let (tx, mut commands) = mpsc::channel(1);
+    let (tx, mut commands) = mpsc::channel(2);
     let (shutdown, signal) = watch::channel(false);
     let task = tokio::spawn(engine.run(rx, tx, signal));
     for peer in 1..=4 {
@@ -495,9 +558,10 @@ async fn full_command_queue_does_not_block_shutdown() {
     }
     shutdown.send(true).unwrap();
     let summary = timeout(DEADLINE, task).await.unwrap().unwrap();
+    assert_notice(&mut commands, 2, 0x66, "ServerFull").await;
     assert_disconnect(&mut commands, 2, DisconnectReason::Kicked).await;
     assert_eq!(summary.stats.rejected_peers, 2);
-    assert_eq!(summary.unsent_commands, 2);
+    assert_eq!(summary.unsent_commands, 3);
 }
 
 #[tokio::test]
@@ -535,6 +599,7 @@ async fn watch_shutdown_saves_and_startup_restores_the_authoritative_world() {
     let task = tokio::spawn(engine.run(rx, tx, signal));
     events.send(connect(1)).await.unwrap();
     events.send(connect(2)).await.unwrap();
+    assert_notice(&mut commands, 2, 0x66, "ServerFull").await;
     assert_disconnect(&mut commands, 2, DisconnectReason::Kicked).await;
     assert!(!store.snapshot_path().exists());
     shutdown.send(true).unwrap();

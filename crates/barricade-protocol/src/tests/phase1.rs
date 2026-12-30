@@ -220,8 +220,8 @@ fn service_frames_match_the_wire_and_reject_wrong_lengths() {
             assert!($ty::decode(&extra).is_err());
         }};
     }
-    check!(LoginStage04, 4, &[0]);
-    check!(LoginStage04, 4, &[0, 0]);
+    check!(LoadPlayerProfileRequest, 4, &[0]);
+    check!(LoadPlayerProfileResponse, 4, &[0, 0]);
     check!(LoginStage02, 2, &[]);
     check!(LoginStage02, 2, &[1]);
     check!(KeepAlivePing, 3, &10078i64.to_be_bytes());
@@ -250,7 +250,8 @@ fn service_frames_match_the_wire_and_reject_wrong_lengths() {
     );
     assert!(GameTimePacket::decode(&[0; 8]).is_err());
     assert!(GameTimePacket::decode(&[0, 255, 255, 255, 255, 0, 0, 0, 0]).is_err());
-    assert!(LoginStage04::decode(&[]).is_err());
+    assert!(LoadPlayerProfileRequest::decode(&[]).is_err());
+    assert!(LoadPlayerProfileResponse::decode(&[]).is_err());
     assert!(LoginStage02::decode(&[2]).is_err());
     assert!(KeepAlivePing::decode(&[0; 7]).is_err());
     assert!(SyncClockPacket::decode(&[0; 15]).is_err());

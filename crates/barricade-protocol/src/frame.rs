@@ -2,10 +2,12 @@ use std::fmt;
 
 use bytes::Bytes;
 
-use crate::packets::{ZNET_CLIENT_HELLO, ZNET_SERVER_CONFIG};
 use crate::{PacketReader, PacketWriter, ProtocolError};
 
 pub const PZ_USER_PACKET_ID: u8 = 0x86;
+// RakVoice uses a separate one-byte namespace outside ID_USER_PACKET_ENUM.
+pub const ZNET_CLIENT_HELLO: u8 = 0x2c;
+pub(crate) const ZNET_SERVER_CONFIG: u8 = 0x2d;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireEnvelope {

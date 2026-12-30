@@ -1,0 +1,314 @@
+use barricade_core::{OnlineId, PeerId, WorldPos};
+use barricade_protocol::packets::*;
+use barricade_protocol::{GamePacketFrame, ProtocolError, TARGET_BUILD, WireEnvelope, packet_id};
+use std::time::Instant;
+use tracing::{debug, info, warn};
+
+use super::{DispatchError, ProtocolHandler, ServerCommand, actions, game, send};
+use crate::session::{LoadingStage, SessionManager, SessionState};
+use crate::world::WorldState;
+
+impl ProtocolHandler {
+    pub(super) fn handle_auth(
+        &mut self,
+        sessions: &mut SessionManager,
+        world: &mut WorldState,
+        peer: PeerId,
+        frame: GamePacketFrame,
+    ) -> Result<Vec<ServerCommand>, DispatchError> {
+        use packet_id::*;
+        let invalid = || ProtocolError::InvalidField("auth");
+        let session = sessions.get_mut(peer).ok_or_else(invalid)?;
+        let body = &frame.payload;
+        let online_id = session.online_id;
+        let reply = match frame.id {
+            LOGIN => {
+                // Stock clients with voiceEnable=false omit the RakVoice 0x2c handshake.
+                if !matches!(
+                    session.state,
+                    SessionState::Handshaking | SessionState::Authenticating
+                ) {
+                    return Err(invalid().into());
+                }
+                let login = LoginRequest::decode(body)?;
+                if login.client_version != TARGET_BUILD.to_string() {
+                    warn!(
+                        peer_id = peer.0, expected = %TARGET_BUILD, received = ?login.client_version,
+                        "client build mismatch"
+                    );
+                    return Err(DispatchError::AccessDenied(format!(
+                        "ClientVersionMismatch##{}##{TARGET_BUILD}",
+                        login.client_version
+                    )));
+                }
+                if login.auth_type != 1 {
+                    return Err(DispatchError::AccessDenied("AccessDenied".into()));
+                }
+                let name = login.username;
+                if name.is_empty()
+                    || !name
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+                {
+                    return Err(DispatchError::AccessDenied("InvalidUsername".into()));
+                }
+                if sessions.iter().any(|s| {
+                    s.username
+                        .as_ref()
+                        .is_some_and(|used| used.eq_ignore_ascii_case(&name))
+                }) {
+                    return Err(DispatchError::AccessDenied("AlreadyConnected".into()));
+                }
+                let session = sessions.get_mut(peer).ok_or_else(invalid)?;
+                session.username = Some(name);
+                session.state = SessionState::LoadingWorld;
+                info!(
+                    peer_id = peer.0, build = %TARGET_BUILD,
+                    "login accepted; sending spawn regions and connection details"
+                );
+                return Ok(self
+                    .bootstrap
+                    .iter()
+                    .cloned()
+                    .map(|frame| send(peer, WireEnvelope::Game(frame)))
+                    .collect());
+            }
+            LOAD_PLAYER_PROFILE => {
+                let slot = LoadPlayerProfileRequest::decode(body)?.slot;
+                if session.state != SessionState::LoadingWorld
+                    || session.loading != LoadingStage::Profile(slot)
+                {
+                    return Err(invalid().into());
+                }
+                let name = session.username.as_deref().ok_or_else(invalid)?;
+                if slot == 0
+                    && let Some(profile) = world.profile(name)
+                    && let Some(saved) = &profile.character
+                {
+                    if saved.world_version != 253 {
+                        return Err(DispatchError::Denied("unsupported saved character version"));
+                    }
+                    session.character.clone_from(saved);
+                    let stats = session.player_stats_packet();
+                    let mut player =
+                        CreatePlayerResponse::decode_saved(slot, &saved.character_blob, &stats)
+                            .map_err(|_| DispatchError::Denied("invalid saved character"))?;
+                    if player.display_name != name {
+                        return Err(DispatchError::Denied("saved character account mismatch"));
+                    }
+                    let pos = profile.last_pos;
+                    player.bind_session(online_id, pos)?;
+                    let response = LoadPlayerProfileResponse::Present {
+                        slot,
+                        x: pos.x,
+                        y: pos.y,
+                        z: f32::from(pos.z),
+                        saved_world_version: saved.world_version,
+                        dead: saved.dead,
+                        split_username: saved.split_username.clone(),
+                        character_blob: player.encode_saved(&stats)?.into(),
+                    }
+                    .encode()?;
+                    if !saved.dead {
+                        session.appearance = Some(player);
+                    } else {
+                        session.character = Default::default();
+                    }
+                    session.loading = LoadingStage::Profile(1);
+                    response
+                } else {
+                    session.loading = LoadingStage::Queue;
+                    LoadPlayerProfileResponse::Missing { slot }.encode()?
+                }
+            }
+            LOGIN_QUEUE_REQUEST => {
+                if session.loading != LoadingStage::Queue
+                    || LoginStage02::decode(body)? != LoginStage02::Request
+                {
+                    return Err(invalid().into());
+                }
+                session.loading = LoadingStage::Request(1);
+                LoginStage02::ConnectionImmediate.encode()?
+            }
+            REQUEST_DATA => match WorldDataRequest::decode(body)? {
+                WorldDataRequest::Ack(section) => {
+                    debug!(peer_id = peer.0, ?section, "RequestData acknowledged");
+                    return Ok(Vec::new());
+                }
+                WorldDataRequest::Request(section) => {
+                    if session.loading != LoadingStage::Request(section as u8) {
+                        return Err(invalid().into());
+                    }
+                    let parts = WorldDataChunk::split(section, initial_resource(section)?)?;
+                    let mut replies = Vec::with_capacity(parts.len());
+                    for part in parts {
+                        replies.push(send(peer, WireEnvelope::Game(part.encode()?)));
+                    }
+                    session.loading = if section == DataSection::PlayerVisited {
+                        LoadingStage::PreSpawn
+                    } else {
+                        LoadingStage::Request(section as u8 + 1)
+                    };
+                    debug!(peer_id = peer.0, ?section, "sent requested data");
+                    return Ok(replies);
+                }
+            },
+            CREATE_PLAYER => {
+                if session.loading != LoadingStage::PreSpawn
+                    || session.appearance.is_some()
+                    || session.state != SessionState::LoadingWorld
+                {
+                    return Err(invalid().into());
+                }
+                let request = CreatePlayerRequest::decode(body)?;
+                if request.slot != 0 {
+                    return Err(invalid().into());
+                }
+                let pos = session.spawn_pos(world, self.spawn);
+                let mut player = CreatePlayerResponse::from_request(
+                    &request,
+                    i32::from(online_id.0) + 1,
+                    pos,
+                    session.username.as_deref().ok_or_else(invalid)?,
+                    |name| self.items.registry_id(name),
+                )?;
+                player.resolve_worn(|id| self.items.worn_metadata(id))?;
+                let result = vec![
+                    game(peer, player.encode()?),
+                    game(peer, ServerMapPacket::initial(player.slot, pos).encode()?),
+                    game(peer, MetaDataPacket.encode()?),
+                    game(peer, ClimateManagerPacket::default().encode()?),
+                ];
+                info!(
+                    peer_id = peer.0,
+                    ?pos,
+                    worn = player.worn.len(),
+                    "CreatePlayer"
+                );
+                debug!(peer_id = peer.0, slots = ?player.worn, "starting inventory");
+                session
+                    .character
+                    .split_username
+                    .clone_from(&player.display_name);
+                session.appearance = Some(player);
+                return Ok(result);
+            }
+            PLAYER_CONNECT => {
+                let connect = PlayerConnectRequest::decode(body)?;
+                let player = session.appearance.as_ref().ok_or_else(invalid)?;
+                if session.state != SessionState::LoadingWorld
+                    || session.loading != LoadingStage::PreSpawn
+                    || connect.slot != player.slot
+                    || connect.chunk_grid_width != super::CHUNK_GRID_WIDTH
+                {
+                    return Err(invalid().into());
+                }
+                let username = session.username.clone().ok_or_else(invalid)?;
+                let pos = player.pos;
+                let mut out: Vec<_> = initial_chat()?.into_iter().map(|f| game(peer, f)).collect();
+                out.push(game(
+                    peer,
+                    ConnectedPlayerPacket::local(connect.slot, online_id, pos, &username)
+                        .encode()?,
+                ));
+                out.push(game(peer, PlayerRolePacket { online_id }.encode()?));
+                out.push(game(peer, ClimateManagerPacket::default().encode()?));
+                let newcomer =
+                    ConnectedPlayerPacket::remote(online_id, pos, &username, player)?.encode()?;
+                if let Some(profile) = world.profile(&username) {
+                    let resumed = !session.character.character_blob.is_empty();
+                    if resumed {
+                        out.push(game(peer, session.player_stats_packet().encode()?));
+                    }
+                    self.send_items(
+                        &mut out,
+                        peer,
+                        ContainerId::PlayerInventory(online_id.0),
+                        world,
+                        profile.offline_key,
+                    )?;
+                    let character = &session.character;
+                    if character.primary_hand.is_some() || character.secondary_hand.is_some() {
+                        let equip = self.build_equip_sync(
+                            online_id,
+                            character.primary_hand,
+                            character.secondary_hand,
+                            world,
+                        )?;
+                        out.push(game(peer, equip.encode()?));
+                    }
+                    if !character.worn_items.is_empty() {
+                        out.push(game(
+                            peer,
+                            actions::build_sync_clothing_packet(session).encode()?,
+                        ));
+                    }
+                }
+                if !world.spawn_player(online_id, peer, username, pos) {
+                    return Err(invalid().into());
+                }
+                world.refresh_chunk_interest(online_id);
+                let player = world.player(online_id).ok_or_else(invalid)?;
+                if let Err(error) =
+                    self.sync_chunks(&mut out, peer, world, &player.loaded_chunks, None)
+                {
+                    world.despawn_player(online_id);
+                    return Err(error);
+                }
+                for other in sessions.in_world() {
+                    let entity = world.player(other.online_id).ok_or_else(invalid)?;
+                    let existing = ConnectedPlayerPacket::remote(
+                        other.online_id,
+                        entity.pos,
+                        &entity.username,
+                        other.appearance.as_ref().ok_or_else(invalid)?,
+                    )?;
+                    out.push(game(peer, existing.encode()?));
+                    out.push(game(other.peer_id, newcomer.clone()));
+                }
+                let session = sessions.get_mut(peer).ok_or_else(invalid)?;
+                session.state = SessionState::InWorld;
+                session.was_in_world = true;
+                session.last_stats_tick = world.tick();
+                session.last_movement_tx = Some(Instant::now());
+                session.last_movement_packet =
+                    Some(stationary_player_update(online_id, pos).encode()?);
+                info!(
+                    peer_id = peer.0,
+                    online_id = online_id.0,
+                    ?pos,
+                    "PlayerConnect: InWorld"
+                );
+                return Ok(out);
+            }
+            LOGIN_QUEUE_DONE => {
+                if session.appearance.is_none()
+                    || session.state != SessionState::LoadingWorld
+                    || session.loading != LoadingStage::PreSpawn
+                {
+                    return Err(invalid().into());
+                }
+                KeepAlivePing::decode(body)?;
+                KeepAlivePing { loading_time_ms: 0 }.encode()?
+            }
+            _ => return Ok(Vec::new()),
+        };
+        Ok(vec![send(peer, WireEnvelope::Game(reply))])
+    }
+}
+fn stationary_player_update(online_id: OnlineId, pos: WorldPos) -> PlayerUpdateReliable {
+    PlayerUpdateReliable {
+        player_slot: online_id.0,
+        prediction_type: 0,
+        pos,
+        direction: 0.0,
+        move_direction: 0.0,
+        speed: 0.0,
+        distance: 0,
+        path: None,
+        state_flags: 0x4000,
+        variables: Vec::new(),
+        disconnected: false,
+        hit_vehicle_id: -1,
+    }
+}
