@@ -106,14 +106,9 @@ impl PzServerIni {
     /// and dropping empty entries.
     #[must_use]
     pub fn get_list(&self, key: &str) -> Vec<String> {
-        let Some(raw) = self.get_str(key) else {
-            return Vec::new();
-        };
-        raw.split(';')
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-            .map(str::to_owned)
-            .collect()
+        self.get_str(key)
+            .map(crate::item_schema::split_semicolon_list)
+            .unwrap_or_default()
     }
 
     /// Returns the number of parsed keys.

@@ -295,7 +295,7 @@ fn java_hashmap_bucket(s: &str, cap_mask: usize) -> usize {
     ((h ^ (h >> 16)) as usize) & cap_mask
 }
 
-fn is_txt_file(path: &Path) -> bool {
+pub(crate) fn is_txt_file(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
