@@ -98,6 +98,27 @@ impl ItemFactory {
     pub fn fallback_catalog() -> Result<ItemCatalog, ServerError> {
         const FALLBACK_SCRIPT: &str = r#"
 module Base {
+    item Sheet { ItemType = base:normal, Weight = 1.0, Tags = base:isfirefuel;base:isfiretinder;base:sheet, }
+    item SheetRope { ItemType = base:normal, Weight = 0.8, Tags = base:rope;base:isfirefuel;base:isfiretinder, }
+    item Nails { ItemType = base:normal, Weight = 0.05, Tags = base:fishinghook;base:hasmetal, }
+    item Plank { ItemType = base:weapon, Weight = 3.0, ConditionMax = 10, TreeDamage = 0, Tags = base:nomaintenancexp;base:isfirefuel;base:repairwithglue;base:repairwithtape, }
+    item BlowTorch { ItemType = base:drainable, Weight = 1.0, Tags = base:blowtorch, UseDelta = 0.1, }
+    item SheetMetal { ItemType = base:normal, Weight = 2.0, Tags = base:smeltablesteellarge;base:hasmetal, }
+    item MetalBar { ItemType = base:weapon, Weight = 1.5, ConditionMax = 8, TreeDamage = 0, Tags = base:hasmetal;base:nomaintenancexp;base:killanimal;base:smeltablesteelmediumplus, }
+    item Log { ItemType = base:normal, Weight = 9.0, Tags = base:isfirefuel;base:log, }
+    item Sapling { ItemType = base:weapon, Weight = 2.0, ConditionMax = 5, TreeDamage = 0, Tags = base:woodhandle;base:longstick;base:nomaintenancexp;base:isfirefuel;base:repairwithglue;base:repairwithtape;base:carvelongstick;base:makewoodcharcoallarge, }
+    item TreeBranch2 { Weight = 2.0, ItemType = base:weapon, ConditionMax = 5, TreeDamage = 0, Tags = base:woodhandle;base:nomaintenancexp;base:isfirefuel;base:repairwithglue;base:repairwithtape;base:makewoodcharcoallarge, }
+    item Twigs { ItemType = base:normal, Weight = 0.2, Tags = base:isfirefuel;base:isfiretinder, }
+    item Splinters { ItemType = base:normal, Weight = 0.2, Tags = base:isfirefuel;base:isfiretinder, }
+    item BookCarpentry1 { ItemType = base:literature, Weight = 1.0, LvlSkillTrained = 1, NumLevelsTrained = 2, NumberOfPages = 220, SkillTrained = Carpentry, }
+    item Magazine { ItemType = base:literature, Weight = 0.5, BoredomChange = -20, StressChange = -15, Tags = base:magazine, }
+    item MagazineCrossword { ItemType = base:literature, Weight = 0.5, BoredomChange = -20, StressChange = -15, Tags = base:consumeonread;base:magazine, }
+    item Pills { ItemType = base:drainable, Weight = 0.2, UseDelta = 0.1, Tags = base:consumable, }
+    item PillsBeta { ItemType = base:drainable, Weight = 0.2, UseDelta = 0.1, Tags = base:consumable, }
+    item PillsVitamins { ItemType = base:drainable, Weight = 0.2, UseDelta = 0.2, StressChange = 1, Tags = base:consumable, }
+    item PillsAntiDep { ItemType = base:drainable, Weight = 0.2, UseDelta = 0.1, Tags = base:consumable, }
+    item PillsSleepingTablets { ItemType = base:drainable, Weight = 0.2, UseDelta = 0.1, Tags = base:consumable, }
+    item LargeBranch { ItemType = base:weapon, Weight = 6.0, ConditionMax = 10, TreeDamage = 1, Tags = base:isfirefuel;base:repairwithglue;base:repairwithtape;base:nomaintenancexp, }
     item Apple {
         ItemType = base:food,
         Weight = 0.2,
@@ -118,6 +139,8 @@ module Base {
         MaxRange = 1.2,
         MaxDamage = 2.0,
         DoorDamage = 35,
+        TreeDamage = 35,
+        Tags = base:choptree;base:cutplant;base:removebarricade;base:sharpenable;base:killanimal;base:repairwithtape;base:repairwithglue;base:hasmetal,
         AttachmentType = BigWeapon,
     }
     item Pistol {
@@ -136,7 +159,7 @@ module Base {
         ConditionMax = 100,
         Capacity = 18,
         WeightReduction = 65,
-        BodyLocation = base:back,
+        CanBeEquipped = base:back,
         ClothingItem = Bag_DuffelBag,
     }
     item Bandage {
@@ -151,6 +174,12 @@ module Base {
         ItemType = base:weapon,
         Weight = 2.0,
         ConditionMax = 100,
+    }
+    item Jacket_Black {
+        ItemType = base:clothing,
+        Weight = 2.0,
+        BodyLocation = base:jacket,
+        ClothingItem = Jacket_Black,
     }
     item Belt2 {
         ItemType = base:clothing,
@@ -176,7 +205,8 @@ module Base {
     }
     item Hammer {
         ItemType = base:weapon,
-        Weight = 1.0,
+        Tags = base:hammer;base:removebarricade;base:hastoolhead;base:killanimal;base:repairwithglue;base:repairwithtape;base:hasmetal,
+        Weight = 1.5,
         ConditionMax = 100,
     }
     item Hat_GolfHat {
@@ -223,6 +253,15 @@ module Base {
         Weight = 1.0,
         ConditionMax = 100,
         BodyLocation = base:pants,
+    }
+    item BottleCrafted {
+        ItemType = base:normal,
+        Weight = 0.1,
+        Tags = base:glass;base:glassbottle;base:cookable,
+        component FluidContainer {
+            ContainerName = Bottle,
+            Capacity = 1.0,
+        }
     }
     item WaterBottle {
         ItemType = base:normal,
@@ -318,7 +357,7 @@ module Base {
         let full_type = self.id_to_full_type.get(&registry_id)?;
         let def = self.catalog.get(full_type)?;
         Some((
-            get_non_empty_prop_ci(def, "BodyLocation")?,
+            self.body_location_for_type(full_type)?,
             get_non_empty_prop_ci(def, "ClothingItem"),
         ))
     }
@@ -357,13 +396,13 @@ module Base {
     #[must_use]
     pub fn body_location_for_type(&self, full_type: &str) -> Option<String> {
         let def = self.lookup_def(full_type)?;
-        get_non_empty_prop_ci(def, "BodyLocation").or_else(|| {
-            matches!(
-                def.typed_stats().class,
-                ItemClass::Clothing | ItemClass::AlarmClockClothing
-            )
-            .then(|| "base:clothing".to_owned())
-        })
+        match def.typed_stats().class {
+            ItemClass::Container => get_non_empty_prop_ci(def, "CanBeEquipped"),
+            ItemClass::Clothing | ItemClass::AlarmClockClothing => {
+                get_non_empty_prop_ci(def, "BodyLocation")
+            }
+            _ => None,
+        }
     }
 
     /// Returns a human-readable display name for `full_type`.
@@ -491,6 +530,73 @@ module Base {
         world: &WorldState,
     ) -> Result<Option<InventoryItem>, ProtocolError> {
         self.encode_projected(record, world, &[], 0)
+    }
+
+    /// Recheck the projected load of every destination bag (including its enclosing bags)
+    /// at both reservation and commit. Two pending deposits cannot overbook the same gap.
+    pub(crate) fn bags_fit(
+        &self,
+        world: &WorldState,
+        moves: &[(ItemId, ContainerKey, ContainerKey)],
+    ) -> bool {
+        let mut checked = std::collections::BTreeSet::new();
+        for &(_, _, mut dest) in moves {
+            for _ in 0..8 {
+                let ContainerKey::Bag(id) = dest else { break };
+                let Some(bag) = world.get_item(id) else {
+                    return false;
+                };
+                if checked.insert(id) && self.projected_bag_mass(world, bag, moves, 1).is_none() {
+                    return false;
+                }
+                dest = bag.location;
+            }
+            if matches!(dest, ContainerKey::Bag(_)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn projected_bag_mass(
+        &self,
+        world: &WorldState,
+        bag: &ItemRecord,
+        moves: &[(ItemId, ContainerKey, ContainerKey)],
+        depth: usize,
+    ) -> Option<f32> {
+        if depth > 8 {
+            return None;
+        }
+        let stats = self.typed_stats(&bag.full_type)?;
+        if stats.class != ItemClass::Container || stats.capacity <= 0 {
+            return None;
+        }
+        let key = ContainerKey::Bag(bag.id);
+        let retained = world
+            .container_items(key)
+            .filter(|child| !moves.iter().any(|m| m.0 == child.id));
+        let incoming = moves
+            .iter()
+            .filter(|m| m.2 == key)
+            .filter_map(|m| world.get_item(m.0));
+        let mut contents = 0.0;
+        for child in retained.chain(incoming) {
+            let item = self.typed_stats(&child.full_type)?;
+            let mass = match item.class {
+                ItemClass::Container => self.projected_bag_mass(world, child, moves, depth + 1)?,
+                ItemClass::Food => item.weight * child.food_fraction,
+                _ => item.weight,
+            };
+            if !mass.is_finite() || mass < 0.0 {
+                return None;
+            }
+            contents += mass;
+            if contents > stats.capacity as f32 {
+                return None;
+            }
+        }
+        Some(stats.weight + contents)
     }
 
     /// Validate the resulting bag before a transfer commits, including all enclosing bags.

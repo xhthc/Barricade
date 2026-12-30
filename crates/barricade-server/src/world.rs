@@ -7,12 +7,21 @@ use barricade_formats::{
     ExtractedContainer, ExtractedDoor, ExtractedLightSwitch, ExtractedRoom, ExtractedStove,
     ExtractedWindow, ItemCatalog, LootTables,
 };
+use barricade_protocol::packets::PlayerStatsPacket;
 use thiserror::Error;
 use tokio::time::{self, Interval, MissedTickBehavior};
 
 use crate::config::DEFAULT_WORLD_SEED;
 
+pub(crate) mod barricades;
 mod character;
+pub(crate) mod curtains;
+mod house_objects;
+mod storage_codec;
+pub(crate) mod survival;
+pub use barricades::{MapObjectSpec, TreeSpec};
+pub(crate) use house_objects::{AppendedObject, HouseObjectKey};
+pub use survival::SurvivalState;
 mod damage;
 mod doors;
 mod transfers;
@@ -379,10 +388,32 @@ pub struct CharacterSnapshot {
     pub secondary_hand: Option<ItemId>,
     pub worn_items: BTreeMap<String, (ItemId, String)>,
     pub hotbar: BTreeMap<u8, HotbarAttachment>,
+    pub worn_visuals: BTreeMap<ItemId, barricade_protocol::packets::SyncClothingItem>,
+    pub survival: SurvivalState,
     pub world_version: i32,
     pub dead: bool,
     pub split_username: String,
     pub character_blob: Vec<u8>,
+}
+
+impl CharacterSnapshot {
+    pub(crate) fn stats_packet(&self, online_id: OnlineId) -> PlayerStatsPacket {
+        let mut pkt = PlayerStatsPacket::healthy_default(online_id);
+        self.survival.apply_stats(&mut pkt);
+        pkt.stats[1] = self.boredom.clamp(0.0, 100.0);
+        pkt.stats[7] = self.hunger.clamp(0.0, 1.0);
+        pkt.stats[19] = self.thirst.clamp(0.0, 1.0);
+        pkt.stats[20] = self.unhappiness.clamp(0.0, 100.0);
+        pkt.nutrition = [
+            self.calories,
+            self.proteins,
+            self.lipids,
+            self.carbohydrates,
+            80.0,
+        ];
+        pkt.health_from_food_timer = self.health_from_food_timer.max(0.0);
+        pkt
+    }
 }
 
 #[derive(Debug)]
@@ -450,6 +481,10 @@ pub struct WorldState {
     windows: BTreeMap<ObjectKey, WindowState>,
     square_object_counts: HashMap<SquareCoord, u16>,
     ground_objects: HashMap<ItemId, GroundObjectMeta>,
+    house_objects: house_objects::HouseObjects,
+    curtains: curtains::CurtainsState,
+    barricades: barricades::BarricadeStore,
+    survival_items: BTreeMap<ItemId, survival::SurvivalItem>,
     profiles: BTreeMap<String, PlayerProfile>,
     profile_names: Vec<String>,
     items: BTreeMap<ItemId, ItemRecord>,
@@ -481,6 +516,10 @@ impl Default for WorldState {
             windows: BTreeMap::new(),
             square_object_counts: HashMap::new(),
             ground_objects: HashMap::new(),
+            house_objects: Default::default(),
+            curtains: Default::default(),
+            barricades: Default::default(),
+            survival_items: BTreeMap::new(),
             profiles: BTreeMap::new(),
             profile_names: Vec::new(),
             items: BTreeMap::new(),
@@ -607,6 +646,59 @@ impl WorldState {
     // korsai-ignore[pub-without-workspace-user]: public WorldState inspection API for consumers of ServerEngine::world_mut.
     pub fn sandbox(&self) -> Option<&barricade_formats::SandboxConfig> {
         self.sandbox.as_ref()
+    }
+
+    pub(crate) fn sandbox_f32(&self, key: &str) -> Option<f32> {
+        self.sandbox.as_ref()?.get_f32(key)
+    }
+
+    fn door_has_house_attachments(&self, key: ObjectKey) -> bool {
+        self.has_barricade(key) || self.curtains.sheets.contains_key(&key)
+    }
+
+    fn removed_door_indices(&self, square: SquareCoord) -> [Option<u8>; 2] {
+        let mut removed = [false, true].map(|north| {
+            self.doors
+                .get(&DoorKey { square, north })
+                .filter(|door| door.destroyed())
+                .map(|door| door.object_index)
+        });
+        removed.sort_unstable();
+        removed
+    }
+
+    pub(super) fn removed_before(&self, square: SquareCoord, base: i32) -> i32 {
+        self.removed_door_indices(square)
+            .into_iter()
+            .flatten()
+            .filter(|index| i32::from(*index) < base)
+            .count() as i32
+            + self.tree_removed_before(square, base)
+    }
+
+    pub(crate) fn wire_object_index(&self, square: SquareCoord, base: u8) -> i16 {
+        i16::from(base) - self.removed_before(square, i32::from(base)) as i16
+    }
+
+    pub(crate) fn base_object_index(&self, square: SquareCoord, live: u8) -> Option<u8> {
+        let mut base = live;
+        // Fixed-point inverse of the compacted native object index.
+        loop {
+            let previous = base;
+            let count = self.removed_before(square, i32::from(base) + 1);
+            base = live.checked_add(u8::try_from(count).ok()?)?;
+            if base == previous {
+                break;
+            }
+        }
+        if self
+            .square_object_counts
+            .get(&square)
+            .is_some_and(|count| u16::from(base) >= *count)
+        {
+            return None;
+        }
+        Some(base)
     }
 
     pub(crate) fn zombie_attack_settings(&self) -> (i32, i32) {
@@ -1642,41 +1734,6 @@ impl WorldState {
         })
     }
 
-    pub fn ground_object(&self, item_id: ItemId) -> Option<GroundObjectMeta> {
-        let mut meta = *self.ground_objects.get(&item_id)?;
-        meta.object_index -= self.removed_before(meta.square, meta.object_index);
-        Some(meta)
-    }
-
-    fn attach_ground_object(&mut self, item_id: ItemId, square: SquareCoord) -> GroundObjectMeta {
-        let base = i32::from(self.square_object_counts.get(&square).copied().unwrap_or(2));
-        let existing_on_sq = self
-            .ground_objects
-            .values()
-            .filter(|m| m.square == square)
-            .count() as i32;
-        let meta = GroundObjectMeta {
-            square,
-            object_index: base + existing_on_sq,
-            xoff: 0.5,
-            yoff: 0.5,
-            zoff: 0.0,
-        };
-        self.ground_objects.insert(item_id, meta);
-        meta
-    }
-
-    fn detach_ground_object(&mut self, item_id: ItemId) -> Option<GroundObjectMeta> {
-        let removed = self.ground_objects.remove(&item_id)?;
-        // Shift higher ground object indices on the same square down by 1 (matching Java ArrayList.remove).
-        for meta in self.ground_objects.values_mut() {
-            if meta.square == removed.square && meta.object_index > removed.object_index {
-                meta.object_index -= 1;
-            }
-        }
-        Some(removed)
-    }
-
     pub fn food_fraction(&self, item_id: ItemId) -> f32 {
         self.get_item(item_id)
             .map_or(1.0, |item| item.food_fraction)
@@ -1684,8 +1741,8 @@ impl WorldState {
 
     pub fn set_food_fraction(&mut self, item_id: ItemId, fraction: f32) {
         if fraction.is_finite()
-            && fraction > 0.0
             && let Some(item) = self.items.get_mut(&item_id)
+            && (fraction > 0.0 || (fraction == 0.0 && item.full_type == "Base.BlowTorch"))
         {
             let clamped = fraction.min(1.0);
             if item.food_fraction != clamped {
@@ -1715,6 +1772,7 @@ impl WorldState {
             .ok_or(WorldError::ItemNotFound(item_id))?;
         self.unindex_item(item_id, expected_container);
         self.ammo.remove(&item_id);
+        self.survival_items.remove(&item_id);
         self.changed();
         Ok(removed)
     }
@@ -1774,7 +1832,9 @@ impl WorldState {
         if matches!(item.location, ContainerKey::DeadBody { .. }) {
             self.validate_destination(item.location)?;
         }
-        if !(0.0 < item.food_fraction && item.food_fraction <= 1.0) {
+        if !((0.0 < item.food_fraction && item.food_fraction <= 1.0)
+            || (item.food_fraction == 0.0 && item.full_type == "Base.BlowTorch"))
+        {
             return Err(WorldError::InvalidFoodFraction);
         }
         if item.full_type.trim().is_empty() || item.full_type.len() > u16::MAX as usize {

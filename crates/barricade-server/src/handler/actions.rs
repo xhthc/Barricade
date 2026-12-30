@@ -200,44 +200,27 @@ impl ProtocolHandler {
                 send_done(out)
             }
             ScheduledActionKind::Unequip { item_id } => {
-                let (hands_changed, clothing_changed, primary, secondary, clothing_pkt) = {
-                    let Some(sess) = sessions.get_mut(action.peer) else {
-                        return Ok(());
-                    };
-                    let mut hc = false;
-                    if sess.character.primary_hand == Some(item_id) {
-                        sess.character.primary_hand = None;
-                        hc = true;
-                    }
-                    if sess.character.secondary_hand == Some(item_id) {
-                        sess.character.secondary_hand = None;
-                        hc = true;
-                    }
-                    let before_worn = sess.character.worn_items.len();
-                    sess.character
-                        .worn_items
-                        .retain(|_, (id, _)| *id != item_id);
-                    let cc = sess.character.worn_items.len() != before_worn;
-                    let cp = cc.then(|| build_sync_clothing_packet(sess));
-                    (
-                        hc,
-                        cc,
-                        sess.character.primary_hand,
-                        sess.character.secondary_hand,
-                        cp,
-                    )
+                let Some(sess) = sessions.get_mut(action.peer) else {
+                    return Ok(());
                 };
-                if hands_changed {
-                    let eq = self
-                        .build_equip_sync(action.online_id, primary, secondary, world)?
-                        .encode()?;
-                    for s in sessions.in_world().filter(relevant) {
-                        out.push(game(s.peer_id, eq.clone()));
-                    }
+                let old = (sess.character.primary_hand, sess.character.secondary_hand);
+                let clothing = Self::remove_worn(sess, item_id)?;
+                if old.0 == Some(item_id) {
+                    sess.character.primary_hand = None;
                 }
-                if clothing_changed && let Some(pkt) = clothing_pkt {
-                    let cf = pkt.encode()?;
-                    for s in sessions.in_world().filter(relevant) {
+                if old.1 == Some(item_id) {
+                    sess.character.secondary_hand = None;
+                }
+                let new = (sess.character.primary_hand, sess.character.secondary_hand);
+                if old == new && clothing.is_none() {
+                    return send_reject(out);
+                }
+                let equip = self
+                    .build_equip_sync(action.online_id, new.0, new.1, world)?
+                    .encode()?;
+                for s in sessions.in_world().filter(relevant) {
+                    out.push(game(s.peer_id, equip.clone()));
+                    if let Some(cf) = &clothing {
                         out.push(game(s.peer_id, cf.clone()));
                     }
                 }
@@ -256,26 +239,27 @@ impl ProtocolHandler {
                 item_id,
                 body_location,
             } => {
-                let owner_inv = ContainerKey::PlayerInventory(action.online_id);
-                let Some(record) = world.get_item(item_id) else {
+                let Some(sess) = sessions.get_mut(action.peer) else {
+                    return Ok(());
+                };
+                let before = (sess.character.primary_hand, sess.character.secondary_hand);
+                let Some(clothing) = self.apply_wear(sess, world, item_id, &body_location)? else {
                     return send_reject(out);
                 };
-                if record.location != owner_inv {
-                    return send_reject(out);
-                }
-                let full_type = record.full_type.clone();
-                let clothing_pkt = {
-                    let Some(sess) = sessions.get_mut(action.peer) else {
-                        return Ok(());
-                    };
-                    sess.character
-                        .worn_items
-                        .insert(body_location, (item_id, full_type));
-                    build_sync_clothing_packet(sess)
+                let after = (sess.character.primary_hand, sess.character.secondary_hand);
+                let equip = if before != after {
+                    Some(
+                        self.build_equip_sync(action.online_id, after.0, after.1, world)?
+                            .encode()?,
+                    )
+                } else {
+                    None
                 };
-                let cf = clothing_pkt.encode()?;
                 for s in sessions.in_world().filter(relevant) {
-                    out.push(game(s.peer_id, cf.clone()));
+                    if let Some(eq) = &equip {
+                        out.push(game(s.peer_id, eq.clone()));
+                    }
+                    out.push(game(s.peer_id, clothing.clone()));
                 }
                 send_done(out)
             }
@@ -412,7 +396,7 @@ impl ProtocolHandler {
     ) -> Result<Vec<ServerCommand>, DispatchError> {
         if let &[transaction_id, 0, ..] = body {
             self.cancel_action(peer, transaction_id);
-            return Ok(Vec::new());
+            return Ok(self.cancel_house(peer, transaction_id)?);
         }
         let &[transaction_id, 1, _, _, ..] = body else {
             return Err(ProtocolError::InvalidField("timed action request").into());
@@ -442,6 +426,12 @@ impl ProtocolHandler {
             return reject();
         };
 
+        if let TimedAction::House(action) = &request.action {
+            return self.start_house(sessions, world, peer, actor, transaction_id, action.clone());
+        }
+        if self.house_pending_count(peer) > 0 {
+            return reject();
+        }
         if let TimedAction::Other { name, .. } = &request.action {
             if name == "ISWaitWhileGettingUp" {
                 return Ok(vec![
@@ -504,6 +494,7 @@ impl ProtocolHandler {
             .iter()
             .filter(|a| a.peer == peer)
             .count()
+            + self.house_pending_count(peer)
             >= MAX_PENDING_ACTIONS_PER_PEER
         {
             return reject();
@@ -629,20 +620,28 @@ impl ProtocolHandler {
             }
             TimedAction::Unequip {
                 character_id,
+                item_container,
                 item_id,
                 max_time_init,
                 ..
             } => {
                 let id = ItemId(item_id as u64);
+                let Some(sess) = sessions.get(peer) else {
+                    return reject();
+                };
                 if character_id != actor.0
-                    || world.get_item(id).is_none_or(|r| r.location != owner_inv)
+                    || self.container_key(world, &item_container, actor) != Some(owner_inv)
+                    || self.reserved_items.contains(&id)
+                    || (self.wearable_slot(sess, world, id).is_none()
+                        && world.get_item(id).is_none_or(|r| r.location != owner_inv))
                 {
                     return reject();
                 }
                 let dur = max_time_init
                     .map(|t| (t.saturating_mul(20)).clamp(250, 1000))
                     .unwrap_or(300);
-                (dur, None, ScheduledActionKind::Unequip { item_id: id })
+                self.reserved_items.insert(id);
+                (dur, Some(id), ScheduledActionKind::Unequip { item_id: id })
             }
             TimedAction::AttachHotbar {
                 character_id,
@@ -679,23 +678,26 @@ impl ProtocolHandler {
             }
             TimedAction::WearClothing {
                 character_id,
+                item_container,
                 item_id,
-                ..
             } => {
                 let id = ItemId(item_id as u64);
-                let Some(record) = world.get_item(id) else {
+                let Some(sess) = sessions.get(peer) else {
                     return reject();
                 };
-                if character_id != actor.0 || record.location != owner_inv {
+                if character_id != actor.0
+                    || self.container_key(world, &item_container, actor) != Some(owner_inv)
+                    || self.reserved_items.contains(&id)
+                {
                     return reject();
                 }
-                let Some(body_location) = self.items.body_location_for_type(&record.full_type)
-                else {
+                let Some(body_location) = self.wearable_slot(sess, world, id) else {
                     return reject();
                 };
+                self.reserved_items.insert(id);
                 (
-                    500i64,
-                    None,
+                    1000,
+                    Some(id),
                     ScheduledActionKind::WearClothing {
                         item_id: id,
                         body_location,
@@ -797,27 +799,6 @@ fn eat_duration_ms(stats: &ItemTypedStats, percentage: f64) -> i64 {
         max_time = 160;
     }
     max_time.saturating_mul(20)
-}
-
-fn build_sync_clothing_packet(sess: &PeerSession) -> SyncClothingPacket {
-    let items = sess
-        .character
-        .worn_items
-        .iter()
-        .map(|(body_location, (id, full_type))| SyncClothingItem {
-            item_id: id.0 as i32,
-            full_type: full_type.clone(),
-            body_location: body_location.clone(),
-            texture_choice: -1,
-            base_texture: -1,
-            tint: [1.0, 1.0, 1.0, 1.0],
-            patches: Vec::new(),
-        })
-        .collect();
-    SyncClothingPacket {
-        player_id: sess.online_id.0,
-        items,
-    }
 }
 
 #[cfg(test)]

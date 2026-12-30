@@ -9,6 +9,15 @@ mod doors;
 #[path = "packets/actions/hotbar.rs"]
 mod hotbar;
 mod ids;
+#[path = "packets/actions/item_fields.rs"]
+mod item_fields;
+#[path = "packets/actions/object_change.rs"]
+mod object_change;
+#[path = "packets/actions/world_events.rs"]
+mod world_events;
+pub use item_fields::*;
+pub use object_change::*;
+pub use world_events::*;
 mod item_codec;
 mod items;
 mod lifecycle;
@@ -114,3 +123,6 @@ fn require(valid: bool, field: &'static str) -> Result<(), ProtocolError> {
         Err(ProtocolError::InvalidField(field))
     }
 }
+#[cfg(test)]
+#[path = "packets/actions/wave2_tests.rs"]
+mod wave2_tests;

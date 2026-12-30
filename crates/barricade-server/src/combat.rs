@@ -421,6 +421,11 @@ pub(crate) fn bite(
     Ok(Some((index, death)))
 }
 
+pub(crate) enum ThumpEffect {
+    Opening(Vec<ObjectKey>),
+    Barricade(crate::world::barricades::BarricadeUpdate),
+}
+
 /// `0xa3` uses the server zombie's position, owner and strength.
 pub(crate) fn thump(
     world: &mut WorldState,
@@ -428,7 +433,7 @@ pub(crate) fn thump(
     zombie: &ZombieEntity,
     key: ObjectKey,
     surrounding: i32,
-) -> Result<Vec<ObjectKey>, WorldError> {
+) -> Result<ThumpEffect, WorldError> {
     if !can_hit(zombie, sender, object_pos(key)) {
         return Err(WorldError::InvalidDamage);
     }
@@ -442,6 +447,9 @@ pub(crate) fn thump(
         }
         _ => 3,
     };
+    if let Some(update) = world.thump_barricade(key, zombie.pos, strength) {
+        return Ok(ThumpEffect::Barricade(update));
+    }
     let damage = if let Some(window) = world.window_state(key) {
         if window.is_open || window.destroyed {
             return Err(WorldError::InvalidDamage);
@@ -458,7 +466,9 @@ pub(crate) fn thump(
         // ThumpOnConstruction gates IsoThumpable, not native map doors or windows.
         strength + if lore == 1 { 2 * surrounding } else { 0 }
     };
-    world.damage_object(key, None, damage)
+    world
+        .damage_object(key, None, damage)
+        .map(ThumpEffect::Opening)
 }
 
 #[cfg(test)]

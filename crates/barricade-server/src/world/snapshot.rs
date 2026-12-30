@@ -1,5 +1,9 @@
 //! World snapshot payload and validation. File headers and atomic replacement live in storage.
 
+#[path = "house_snapshot.rs"]
+mod house_extension;
+
+use super::storage_codec::write_square;
 use std::collections::BTreeMap;
 use std::io;
 
@@ -59,12 +63,6 @@ pub enum StorageError {
 pub struct LoadedWorld {
     pub world_name: String,
     pub world: WorldState,
-}
-
-fn write_square(w: &mut PacketWriter, square: SquareCoord) {
-    w.write_i32_be(square.x);
-    w.write_i32_be(square.y);
-    w.write_i8(square.z);
 }
 
 fn write_character(
@@ -317,28 +315,15 @@ pub(crate) fn encode(world: &WorldState, world_name: &str) -> Result<PacketWrite
         w.write_bool(window.glass_removed);
         w.write_i32_be(window.health);
     }
+    world.write_house_extension(&mut w)?;
     Ok(w)
 }
 
 fn read_square(r: &mut PacketReader<'_>) -> Result<SquareCoord, StorageError> {
-    let square = SquareCoord {
-        x: r.read_i32_be()?,
-        y: r.read_i32_be()?,
-        z: r.read_i8()?,
-    };
-    if !SquareCoord::is_valid_z(square.z) {
-        return Err(StorageError::InvalidData("invalid square level"));
-    }
-    Ok(square)
+    super::storage_codec::read_square(r, StorageError::InvalidData("invalid square level"))
 }
-
 fn count(r: &mut PacketReader<'_>, min_size: usize) -> Result<usize, StorageError> {
-    let len = r.read_u32_be()? as usize;
-    r.check_collection_len(len)?;
-    if len > r.remaining() / min_size {
-        return Err(StorageError::InvalidLength);
-    }
-    Ok(len)
+    super::storage_codec::count(r, min_size, StorageError::InvalidLength)
 }
 
 fn read_character(r: &mut PacketReader<'_>) -> Result<CharacterSnapshot, StorageError> {
@@ -406,6 +391,8 @@ fn read_character(r: &mut PacketReader<'_>) -> Result<CharacterSnapshot, Storage
         secondary_hand,
         worn_items,
         hotbar,
+        worn_visuals: BTreeMap::new(),
+        survival: Default::default(),
         world_version,
         dead,
         split_username,
@@ -681,6 +668,10 @@ pub(crate) fn decode(payload: &[u8], version: u16) -> Result<LoadedWorld, Storag
     if version >= 5 {
         world.validate_characters()?;
         read_interactables(&mut r, &mut world)?;
+        if r.remaining() > 0 {
+            world.read_house_extension(&mut r)?;
+            world.validate_characters()?;
+        }
     }
     r.ensure_eof()?;
     world.restore_counters(tick, revision, next_item_id, seed);

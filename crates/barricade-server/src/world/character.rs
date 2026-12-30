@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use barricade_core::OnlineId;
+use barricade_protocol::packets::{CreatePlayerResponse, STARTER_ITEM_BASE, SyncClothingPacket};
 
 use super::{CharacterSnapshot, ItemId, ItemRecord, PlayerProfile, WorldError, WorldState};
 
@@ -12,7 +13,9 @@ impl Default for CharacterSnapshot {
             primary_hand: None,
             secondary_hand: None,
             worn_items: BTreeMap::new(),
+            worn_visuals: BTreeMap::new(),
             hotbar: BTreeMap::new(),
+            survival: Default::default(),
             hunger: 0.0,
             thirst: 0.1,
             calories: 1600.0,
@@ -33,9 +36,11 @@ impl Default for CharacterSnapshot {
 impl CharacterSnapshot {
     pub(crate) fn die(&mut self) {
         self.dead = true;
+        self.survival = Default::default();
         self.primary_hand = None;
         self.secondary_hand = None;
         self.worn_items.clear();
+        self.worn_visuals.clear();
         self.hotbar.clear();
     }
 
@@ -46,6 +51,7 @@ impl CharacterSnapshot {
             }
         }
         self.worn_items.retain(|_, (id, _)| *id != item);
+        self.worn_visuals.remove(&item);
         self.hotbar.retain(|_, attached| attached.item != item);
     }
 
@@ -96,6 +102,73 @@ impl CharacterSnapshot {
         (hunger as u8, food as u8)
     }
 
+    fn validate_clothing_visuals(&self) -> Result<(), WorldError> {
+        if self.worn_visuals.is_empty() {
+            return Ok(());
+        }
+        let invalid = WorldError::InvalidCharacter;
+        if self.worn_visuals.len() > 127 {
+            return Err(invalid);
+        }
+        let base = STARTER_ITEM_BASE as u64;
+        let has_starters = self.worn_visuals.keys().any(|id| id.0 >= base);
+        let starter = if has_starters {
+            Some(
+                CreatePlayerResponse::decode_saved(
+                    0,
+                    &self.character_blob,
+                    &self.stats_packet(OnlineId(0)),
+                )
+                .map_err(|_| WorldError::InvalidCharacter)?,
+            )
+        } else {
+            None
+        };
+        for (key, visual) in &self.worn_visuals {
+            if i32::try_from(key.0) != Ok(visual.item_id)
+                || !(-1..=127).contains(&visual.texture_choice)
+                || !(-1..=127).contains(&visual.base_texture)
+            {
+                return Err(invalid);
+            }
+            if key.0 < base {
+                if self.worn_items.get(&visual.body_location)
+                    != Some(&(*key, visual.full_type.clone()))
+                {
+                    return Err(invalid);
+                }
+            } else {
+                let Some(index) = key
+                    .0
+                    .checked_sub(base + 1)
+                    .and_then(|i| u16::try_from(i).ok())
+                else {
+                    return Err(invalid);
+                };
+                let Some(player) = starter.as_ref() else {
+                    return Err(invalid);
+                };
+                if self.worn_items.contains_key(&visual.body_location)
+                    || !player.starter_outfit().any(|entry| {
+                        entry.is_ok_and(|s| {
+                            s.index == index
+                                && s.visual.full_type == visual.full_type
+                                && s.location == visual.body_location
+                        })
+                    })
+                {
+                    return Err(invalid);
+                }
+            }
+        }
+        let packet = SyncClothingPacket {
+            player_id: 0,
+            items: self.worn_visuals.values().cloned().collect(),
+        };
+        packet.encode().map_err(|_| invalid)?;
+        Ok(())
+    }
+
     /// Full 0x0004 frame: header, existence, slot, XYZ, version, death, name and blob lengths.
     pub(crate) const MAX_CONTENT_BYTES: usize = 1_000_000 - (3 + 2 + 12 + 4 + 1 + 2 + 4);
 
@@ -142,6 +215,7 @@ impl CharacterSnapshot {
                 return Err(WorldError::InvalidCharacter);
             }
         }
+        self.validate_clothing_visuals()?;
         let mut worn = BTreeSet::new();
         for (slot, (id, full_type)) in &self.worn_items {
             if slot.trim().is_empty()

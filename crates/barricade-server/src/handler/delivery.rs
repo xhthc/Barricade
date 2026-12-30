@@ -8,7 +8,7 @@ pub(super) fn packet_delivery_policy(id: PacketId) -> (Reliability, ChannelId) {
     use Reliability::{Reliable, ReliableOrdered, Unreliable, UnreliableSequenced};
     use barricade_protocol::packet_id::*;
     match id {
-        ACCESS_DENIED | KICKED => (Reliable, ChannelId(0)),
+        ACCESS_DENIED | KICKED | PacketId(20 | 28 | 183) => (Reliable, ChannelId(0)),
         PacketId(45 | 46 | 48 | 93 | 116 | 289..=291) => (Unreliable, ChannelId(0)),
         PacketId(118 | 186) => (UnreliableSequenced, ChannelId(0)),
         // SGlobalObjectNetwork.sendPacket @55 calls endPacketImmediate (0/3/0).

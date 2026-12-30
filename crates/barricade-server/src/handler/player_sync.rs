@@ -123,10 +123,7 @@ impl ProtocolHandler {
             }
             SYNC_CLOTHING => {
                 let pkt = SyncClothingPacket::decode(body)?;
-                if pkt.player_id != 0 {
-                    return Err(ProtocolError::InvalidField("sync clothing slot").into());
-                }
-                pkt.with_online_id(online_id).encode()?
+                self.accept_clothing(session, pkt)?
             }
             SYNC_VISUALS => {
                 let pkt = SyncVisualsPacket::decode(body)?;

@@ -143,6 +143,7 @@ impl ProtocolHandler {
                         return Err(DispatchError::Denied("saved character account mismatch"));
                     }
                     let pos = profile.last_pos;
+                    self.clothing_rules.reconcile_legacy(&mut player, saved)?;
                     player.bind_session(online_id, pos)?;
                     if !saved.dead {
                         session.parts = player.body_state()?;
@@ -324,18 +325,22 @@ impl ProtocolHandler {
                         )?;
                         out.push(game(peer, equip.encode()?));
                     }
-                    // Skip partial 0x0011 SyncClothing on join: Build 42.23 removes any currently
-                    // worn non-bandage item absent from the list, and starter clothing lives only
-                    // inside character_blob until full authoritative worn tracking is implemented.
                 }
+                let newcomer_clothing = Self::clothing_frame(session)?;
+                out.push(game(peer, newcomer_clothing.clone()));
                 if !world.spawn_player(online_id, peer, username, pos) {
                     return Err(invalid().into());
                 }
                 world.refresh_chunk_interest(online_id);
                 let player = world.player(online_id).ok_or_else(invalid)?;
-                if let Err(error) =
-                    self.sync_chunks(&mut out, peer, world, &player.loaded_chunks, None)
-                {
+                if let Err(error) = self.sync_chunks(
+                    &mut out,
+                    peer,
+                    world,
+                    &player.loaded_chunks,
+                    None,
+                    super::chunks::TerrainSync::Fresh,
+                ) {
                     world.despawn_player(online_id);
                     return Err(error);
                 }
@@ -349,7 +354,9 @@ impl ProtocolHandler {
                     )?;
                     existing.attachments = other.connected_attachments(world)?;
                     out.push(game(peer, existing.encode()?));
+                    out.push(game(peer, Self::clothing_frame(other)?));
                     out.push(game(other.peer_id, newcomer.clone()));
+                    out.push(game(other.peer_id, newcomer_clothing.clone()));
                 }
                 let session = sessions.get_mut(peer).ok_or_else(invalid)?;
                 session.chunk_grid_width = connect.chunk_grid_width;
@@ -365,6 +372,7 @@ impl ProtocolHandler {
                     ?pos,
                     "PlayerConnect: InWorld"
                 );
+                self.resync_survival(sessions, world, online_id, &mut out)?;
                 return Ok(out);
             }
             LOGIN_QUEUE_DONE => {

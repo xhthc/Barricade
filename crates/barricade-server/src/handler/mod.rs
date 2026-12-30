@@ -1,13 +1,24 @@
 mod actions;
 mod auth;
+mod barricades;
 mod chat;
 mod chunks;
+#[path = "house_actions/clothing.rs"]
+mod clothing;
 mod combat;
+#[path = "house_actions/curtains.rs"]
+mod curtains;
 mod delivery;
 mod hotbar;
+#[path = "house_actions/house.rs"]
+mod house;
+#[path = "house_actions/house_replay.rs"]
+mod house_replay;
 mod inventory;
 mod medical;
 mod player_sync;
+#[path = "house_actions/survival.rs"]
+mod survival;
 mod world_objects;
 mod zombies;
 
@@ -31,6 +42,17 @@ use crate::item_factory::ItemFactory;
 use crate::session::{SessionManager, SessionState};
 use crate::storage::StorageError;
 use crate::world::{ContainerKey, ItemId, WorldState};
+
+fn tagged(def: &barricade_formats::ItemDef, tag: &str) -> bool {
+    def.property("Tags").is_some_and(|s| {
+        s.split(';').any(|t| {
+            t.trim()
+                .rsplit(':')
+                .next()
+                .is_some_and(|t| t.eq_ignore_ascii_case(tag))
+        })
+    })
+}
 
 const INTERACTION_REACH_SQUARES: f64 = 12.0;
 const CHUNK_GRID_WIDTH: u8 = 13;
@@ -81,6 +103,8 @@ pub(crate) struct ProtocolHandler {
     max_players: i32,
     pub(crate) pvp: PvpSettings,
     day_seconds: u32,
+    tick_rate_hz: u32,
+    minutes_per_page: f32,
     stats_decrease: f32,
     remove_zombie_loot: bool,
     started: Instant,
@@ -91,6 +115,8 @@ pub(crate) struct ProtocolHandler {
     items: ItemFactory,
     pending_transactions: Vec<PendingTransfer>,
     pending_actions: Vec<PendingTimedAction>,
+    pending_house: Vec<house::PendingHouse>,
+    clothing_rules: clothing::ClothingRules,
     reserved_items: HashSet<ItemId>,
     pm_chats: HashMap<i32, PmChatRoom>,
     next_pm_chat_id: i32,
@@ -149,6 +175,16 @@ impl ProtocolHandler {
             world.next_dict_info_id(),
         )?;
         let (sandbox, pvp) = world.configure_sandbox(config)?;
+        let minutes_per_page = sandbox
+            .get_f32("MinutesPerPage")
+            .or_else(|| {
+                config
+                    .sandbox
+                    .get("MinutesPerPage")
+                    .and_then(|v| v.parse::<f32>().ok())
+            })
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(2.0);
         let day_seconds = if config.game_dir.is_none()
             && !config.sandbox.contains_key("DayLength")
             && config.day_length_seconds != 3600
@@ -233,6 +269,8 @@ impl ProtocolHandler {
             max_players: config.max_players as i32,
             pvp,
             day_seconds,
+            tick_rate_hz: config.tick_rate_hz,
+            minutes_per_page,
             stats_decrease,
             remove_zombie_loot: sandbox.get_bool("RemoveZombieLoot").unwrap_or(false),
             spawn,
@@ -244,6 +282,8 @@ impl ProtocolHandler {
             items,
             pending_transactions: Vec::new(),
             pending_actions: Vec::new(),
+            pending_house: Vec::new(),
+            clothing_rules: clothing::ClothingRules::load(config.game_dir.as_deref())?,
             reserved_items: HashSet::new(),
             pm_chats: HashMap::new(),
             next_pm_chat_id: FIRST_PM_CHAT_ID,
@@ -281,6 +321,7 @@ impl ProtocolHandler {
         }
         self.pending_data.remove(&peer);
         self.pending_chunks.remove(&peer);
+        self.disconnect_house(peer);
         for tx in self
             .pending_transactions
             .extract_if(.., |tx| tx.peer == peer)
@@ -337,6 +378,7 @@ impl ProtocolHandler {
             }
         }
 
+        self.poll_house(now, sessions, world, &mut out);
         if let Some(zombies) = &mut self.zombies {
             let elapsed = now.saturating_duration_since(self.started);
             if let Err(error) = zombies.tick(elapsed, sessions, world, &mut out) {
@@ -443,6 +485,7 @@ impl ProtocolHandler {
                 let cancel = GeneralActionPacket::decode(body)?;
                 if cancel.state == 0 && cancel.player_ref == 0 {
                     self.cancel_action(peer, cancel.transaction_id);
+                    return Ok(self.cancel_house(peer, cancel.transaction_id)?);
                 }
                 return Ok(Vec::new());
             }

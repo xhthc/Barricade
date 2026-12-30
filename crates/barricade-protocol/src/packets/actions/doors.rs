@@ -8,6 +8,9 @@ use crate::{GamePacketFrame, PacketReader, PacketWriter, ProtocolError};
 #[path = "medical.rs"]
 mod medical;
 pub use medical::{MedicalAction, Treatment};
+#[path = "house.rs"]
+mod house;
+pub use house::{HouseAction, HouseActionKind, HouseItem, HouseTarget};
 
 const DOOR_ACTION: &str = "ISOpenCloseDoor";
 const WINDOW_ACTION: &str = "ISOpenCloseWindow";
@@ -75,6 +78,7 @@ pub struct NetTimedActionPacket {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TimedAction {
     Medical(MedicalAction),
+    House(HouseAction),
     OpenCloseDoor {
         character_id: i16,
         square: SquareCoord,
@@ -359,6 +363,10 @@ fn parse_named_action(
     let strict_door = name == DOOR_ACTION;
     let (_ctor, pairs) = read_arg_table(args, player_ref, strict_door)?;
     let parsed = match name {
+        name if house::known(name) => {
+            require(_ctor.is_empty(), "house constructor")?;
+            Some(TimedAction::House(house::parse(name, &pairs, player_ref)?))
+        }
         name if medical::known(name) => Some(TimedAction::Medical(medical::parse(
             name, &pairs, player_ref,
         )?)),
@@ -528,6 +536,7 @@ impl NetTimedActionPacket {
             | TimedAction::Unequip { .. }
             | TimedAction::WearClothing { .. }
             | TimedAction::EatFood { .. }
+            | TimedAction::House(_)
             | TimedAction::Medical(_)
             | TimedAction::Other { .. } => require(self.player_ref < 4, "action slot"),
             TimedAction::Accept { duration_ms } => require(*duration_ms >= -1, "action duration"),
@@ -770,10 +779,11 @@ impl NetTimedActionPacket {
                 w.write_u8(2);
                 w.write_f64_be(*percentage);
             }
+            TimedAction::House(action) => action.write(&mut w, self.player_ref as u8)?,
             TimedAction::Medical(medical) => medical.encode_args(&mut w, self.player_ref as u8)?,
             TimedAction::Other { name, arguments } => {
                 require(
-                    !name.is_empty() && !medical::known(name),
+                    !name.is_empty() && !medical::known(name) && !house::known(name),
                     "other action name",
                 )?;
                 require(
@@ -877,6 +887,11 @@ impl SyncIsoObjectPacket {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SyncIsoObject {
     Door(SyncIsoObjectPacket),
+    Curtain {
+        square: SquareCoord,
+        object_index: i16,
+        open: bool,
+    },
     /// `class_id = 16`, `state = activated`, exact `24 B` payload (`16 B` prefix + `i32` + `f32`).
     Stove {
         square: SquareCoord,
@@ -920,6 +935,14 @@ impl SyncIsoObject {
         let class_id = r.read_u8()?;
 
         let obj = match class_id {
+            8 => {
+                require(state <= 1, "curtain state")?;
+                Self::Curtain {
+                    square,
+                    object_index,
+                    open: state == 1,
+                }
+            }
             CLASS_STOVE => {
                 require(state <= 1, "stove state")?;
                 let seconds_timer = r.read_i32_be()?;
@@ -1034,6 +1057,13 @@ impl SyncIsoObject {
         };
 
         match self {
+            Self::Curtain {
+                square,
+                object_index,
+                open,
+            } => {
+                write_prefix(&mut w, *square, *object_index, u8::from(*open), 8)?;
+            }
             Self::Door(door) => {
                 require(door.last_player_online_id >= -1, "door lastPlayerOnlineId")?;
                 check_limit("garage parts", door.parts.len(), MAX_GARAGE_PARTS)?;

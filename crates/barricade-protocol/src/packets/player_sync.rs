@@ -120,11 +120,6 @@ pub struct SyncClothingPacket {
 }
 
 impl SyncClothingPacket {
-    pub fn with_online_id(mut self, online_id: OnlineId) -> Self {
-        self.player_id = online_id.0;
-        self
-    }
-
     pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
         check_limit("SyncClothing", payload.len(), 16_384)?;
         let mut r = PacketReader::new(payload);
@@ -171,7 +166,11 @@ impl SyncClothingPacket {
         w.write_u8(self.items.len() as u8);
         for item in &self.items {
             require(
-                item.item_id > 0 && !item.full_type.is_empty() && !item.body_location.is_empty(),
+                item.item_id > 0
+                    && !item.full_type.is_empty()
+                    && item.full_type.len() <= MAX_TEXT
+                    && !item.body_location.is_empty()
+                    && item.body_location.len() <= MAX_TEXT,
                 "sync clothing item",
             )?;
             w.write_i32_be(item.item_id);
@@ -185,6 +184,7 @@ impl SyncClothingPacket {
             }
             write_patches(&mut w, &item.patches)?;
         }
+        check_limit("SyncClothing", w.len(), 16_384)?;
         Ok(frame(packet_id::SYNC_CLOTHING, w))
     }
 }
@@ -828,6 +828,19 @@ pub struct ItemStatsPacket {
 }
 
 impl ItemStatsPacket {
+    pub(super) fn write_common_fields(&self, w: &mut PacketWriter) -> Result<(), ProtocolError> {
+        require(
+            self.item_id > 0 && self.used_delta.is_finite() && self.heat.is_finite(),
+            "item stats",
+        )?;
+        self.container.write(w)?;
+        w.write_i32_be(self.item_id);
+        w.write_i32_be(self.condition);
+        w.write_i32_be(self.uses);
+        w.write_f32_be(self.used_delta);
+        Ok(())
+    }
+
     pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
         check_limit("ItemStats", payload.len(), 4096)?;
         let mut r = PacketReader::new(payload);
@@ -982,16 +995,8 @@ impl ItemStatsPacket {
     }
 
     pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
-        require(
-            self.item_id > 0 && self.used_delta.is_finite() && self.heat.is_finite(),
-            "item stats",
-        )?;
         let mut w = PacketWriter::with_capacity(64);
-        self.container.write(&mut w)?;
-        w.write_i32_be(self.item_id);
-        w.write_i32_be(self.condition);
-        w.write_i32_be(self.uses);
-        w.write_f32_be(self.used_delta);
+        self.write_common_fields(&mut w)?;
         w.write_bool(false); // no FluidContainer delta
         w.write_f32_be(self.heat);
         if let Some(food) = &self.food {

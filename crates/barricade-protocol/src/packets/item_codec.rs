@@ -638,7 +638,15 @@ fn drainable_uses(spec: &ItemWireSpec) -> Result<Option<i32>, ProtocolError> {
         return Ok(None);
     }
     if let Some(uses) = spec.remaining_uses {
-        require((1..=10_000).contains(&uses), "drainable remaining uses")?;
+        // Base.BlowTorch has KeepOnDeplete=true: its last use leaves the ordinary
+        // drainable header's explicit i32 count at zero, not the absent default (one).
+        let empty_torch = uses == 0
+            && spec.class == WireItemClass::Drainable
+            && spec.full_type.as_deref() == Some("Base.BlowTorch");
+        require(
+            empty_torch || (1..=10_000).contains(&uses),
+            "drainable remaining uses",
+        )?;
         return Ok((uses != 1).then_some(uses));
     }
     require(spec.use_delta.is_finite(), "drainable use_delta")?;
@@ -1204,6 +1212,23 @@ mod tests {
     use crate::packets::{
         AddInventoryItemToContainerPacket, ContainerId, InventoryItem, PacketDecode,
     };
+
+    #[test]
+    fn only_a_known_empty_blowtorch_encodes_an_explicit_zero() {
+        let mut spec = ItemWireSpec {
+            class: WireItemClass::Drainable,
+            full_type: Some("Base.BlowTorch".into()),
+            remaining_uses: Some(0),
+            ..ItemWireSpec::default()
+        };
+        let empty = encode_inventory_item(&spec).unwrap();
+        assert_eq!(&empty[8..12], &[0; 4]);
+        spec.remaining_uses = Some(1);
+        assert_eq!(encode_inventory_item(&spec).unwrap().len() + 4, empty.len());
+        spec.remaining_uses = Some(0);
+        spec.full_type = Some("Base.GLue".into());
+        assert!(encode_inventory_item(&spec).is_err());
+    }
 
     fn non_animal_classes() -> [WireItemClass; 15] {
         [

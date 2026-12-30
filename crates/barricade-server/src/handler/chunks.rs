@@ -19,6 +19,12 @@ const MAX_GRID_CHUNKS: usize = (MAX_CHUNK_GRID_WIDTH as usize).pow(2);
 const CHUNKS_PER_TICK: usize = 64;
 const CHUNKS_PER_PEER: usize = 16;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TerrainSync {
+    Fresh,
+    StatePoll,
+}
+
 impl ProtocolHandler {
     pub(super) fn flush_chunks(
         &mut self,
@@ -208,6 +214,7 @@ impl ProtocolHandler {
                     world,
                     &player.loaded_chunks,
                     Some(&requested),
+                    TerrainSync::StatePoll,
                 )?;
                 Ok(out)
             }
@@ -244,6 +251,13 @@ impl ProtocolHandler {
             .doors()
             .filter(|(_, door)| door.destroyed())
             .map(|(key, _)| key.square.chunk_coord())
+            .chain(world.felled_trees().map(|key| key.square.chunk_coord()))
+            .chain(
+                world
+                    .appended_objects()
+                    .map(|(square, _)| square.chunk_coord()),
+            )
+            .chain(world.curtain_anchors().map(|key| key.square.chunk_coord()))
             .filter(|coord| requested.contains(coord))
             .collect();
         for entry in requests {
@@ -317,15 +331,13 @@ impl ProtocolHandler {
                 peer,
                 requested.intersection(&player.loaded_chunks).copied(),
             )?;
-            replay_door_removals(&mut out, peer, world, |coord| {
-                destroyed.contains(&coord) && player.loaded_chunks.contains(&coord)
-            })?;
             self.sync_chunks(
                 &mut out,
                 peer,
                 world,
                 &player.loaded_chunks,
                 Some(&requested),
+                TerrainSync::Fresh,
             )?;
         }
         Ok(out)
@@ -338,13 +350,15 @@ impl ProtocolHandler {
         world: &WorldState,
         subscribed: &ChunkInterest,
         requested: Option<&ChunkInterest>,
+        terrain: TerrainSync,
     ) -> Result<(), DispatchError> {
         let visible = |coord: ChunkCoord| {
             subscribed.contains(&coord) && requested.is_none_or(|chunks| chunks.contains(&coord))
         };
         // A state poll doesn't reload terrain. Repeating 0x84 would remove the next object.
-        if requested.is_none() {
-            replay_door_removals(out, peer, world, visible)?;
+        if terrain == TerrainSync::Fresh {
+            replay_native_removals(out, peer, world, visible)?;
+            self.replay_house_terrain(out, peer, world, visible)?;
         }
         for (&key, door) in world.doors() {
             if !door.destroyed()
@@ -438,7 +452,9 @@ impl ProtocolHandler {
                     };
                     self.send_items(out, peer, target, world, key)?;
                 }
-                ContainerKey::GroundSquare(square) if visible(square.chunk_coord()) => {
+                ContainerKey::GroundSquare(square)
+                    if visible(square.chunk_coord()) && !world.has_house_objects_at(square) =>
+                {
                     if out.len() >= 4096 {
                         return Err(DispatchError::Denied("world update too large"));
                     }
@@ -451,7 +467,7 @@ impl ProtocolHandler {
     }
 }
 
-fn replay_door_removals(
+fn replay_native_removals(
     out: &mut Vec<ServerCommand>,
     peer: PeerId,
     world: &WorldState,
@@ -464,6 +480,14 @@ fn replay_door_removals(
                 return Err(DispatchError::Denied("world update too large"));
             }
             removed.push((key.square, door.object_index));
+        }
+    }
+    for key in world.felled_trees() {
+        if visible(key.square.chunk_coord()) {
+            if out.len() + removed.len() >= 4096 {
+                return Err(DispatchError::Denied("world update too large"));
+            }
+            removed.push((key.square, key.object_index));
         }
     }
     // Remove higher indices first: vanilla's RemoveTileObject compacts square.objects.

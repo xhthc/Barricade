@@ -683,6 +683,8 @@ fn character_rejects_bad_snapshots_and_detaches_transferred_or_deleted_items() {
         secondary_hand: Some(axe),
         worn_items: [("Hat".to_owned(), (hat, "Base.Hat".to_owned()))].into(),
         hotbar: Default::default(),
+        worn_visuals: Default::default(),
+        survival: Default::default(),
         world_version: 253,
         dead: false,
         split_username: "alice".into(),

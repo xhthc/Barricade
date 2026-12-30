@@ -76,38 +76,6 @@ impl WorldState {
         })
     }
 
-    fn removed_door_indices(&self, square: SquareCoord) -> [Option<u8>; 2] {
-        let mut removed = [false, true].map(|north| {
-            self.door_state(DoorKey { square, north })
-                .filter(|door| door.destroyed())
-                .map(|door| door.object_index)
-        });
-        removed.sort_unstable();
-        removed
-    }
-
-    pub(super) fn removed_before(&self, square: SquareCoord, base: i32) -> i32 {
-        self.removed_door_indices(square)
-            .into_iter()
-            .flatten()
-            .filter(|index| i32::from(*index) < base)
-            .count() as i32
-    }
-
-    pub(crate) fn wire_object_index(&self, square: SquareCoord, base: u8) -> i16 {
-        i16::from(base) - self.removed_before(square, i32::from(base)) as i16
-    }
-
-    pub(crate) fn base_object_index(&self, square: SquareCoord, live: u8) -> Option<u8> {
-        let mut base = live;
-        for removed in self.removed_door_indices(square).into_iter().flatten() {
-            if removed <= base {
-                base = base.checked_add(1)?;
-            }
-        }
-        Some(base)
-    }
-
     pub(super) fn damage_door(
         &mut self,
         object: ObjectKey,
@@ -126,6 +94,17 @@ impl WorldState {
         let lethal = damage >= door.health;
         if lethal {
             self.destruction_parts(key, door, &mut parts);
+            // Reject grouped destruction until attached objects can be removed atomically.
+            if parts.iter().any(|k| {
+                self.door_state(*k).is_some_and(|d| {
+                    self.door_has_house_attachments(ObjectKey {
+                        square: k.square,
+                        object_index: d.object_index,
+                    })
+                })
+            }) {
+                return Err(WorldError::InvalidDamage);
+            }
         }
         if parts
             .iter()

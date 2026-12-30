@@ -70,6 +70,7 @@ pub(super) fn read_body_part(r: &mut PacketReader<'_>) -> Result<SavedPart, Prot
     let [_, stiffness, ..] = read_floats::<5>(r)?;
     require((0.0..=100.0).contains(&stiffness), "body part stiffness")?;
     let state = BodyPartState {
+        stiffness,
         cut,
         bitten,
         scratched,
@@ -161,10 +162,18 @@ impl SavedPart {
         );
         write_text(w, p.bandage_type.as_deref().unwrap_or(""))?;
         w.write_f32_be(p.cut_time);
+        // [wetness, stiffness, three poultice factors]. Preserve even the raw bits of untouched fields.
+        let modifiers = source
+            .get(self.modifiers.clone())
+            .ok_or(ProtocolError::InvalidField("body part modifiers"))?;
+        let (wetness, rest) = modifiers
+            .split_at_checked(4)
+            .ok_or(ProtocolError::InvalidField("body part wetness"))?;
+        w.write_bytes(wetness);
+        w.write_f32_be(p.stiffness);
         w.write_bytes(
-            source
-                .get(self.modifiers.clone())
-                .ok_or(ProtocolError::InvalidField("body part modifiers"))?,
+            rest.get(4..)
+                .ok_or(ProtocolError::InvalidField("body part treatments"))?,
         );
         Ok(())
     }
@@ -173,6 +182,27 @@ impl SavedPart {
 impl CreatePlayerResponse {
     /// Reads the authoritative perk level, not the client's reported action duration.
     pub fn doctor_level(&self) -> Result<u8, ProtocolError> {
+        self.perk_level("Doctor")
+    }
+
+    /// Match a stock profession, not a mod's namesake in another namespace.
+    #[must_use]
+    pub fn has_profession(&self, base_key: &str) -> bool {
+        let key = self.descriptor.profession.as_str();
+        let (namespace, name) = key.split_once(':').unwrap_or(("base", key));
+        namespace.eq_ignore_ascii_case("base") && name.eq_ignore_ascii_case(base_key)
+    }
+
+    /// Match stock traits only; a mod may register the same key in a different namespace.
+    #[must_use]
+    pub fn has_trait(&self, base_key: &str) -> bool {
+        self.traits.iter().any(|key| {
+            let (namespace, name) = key.split_once(':').unwrap_or(("base", key.as_str()));
+            namespace.eq_ignore_ascii_case("base") && name.eq_ignore_ascii_case(base_key)
+        })
+    }
+
+    pub fn perk_level(&self, perk: &str) -> Result<u8, ProtocolError> {
         let mut r = PacketReader::new(&self.xp);
         r.read_bytes_exact(12)?;
         for _ in 0..super::count(r.read_u32_be()? as usize)? {
@@ -182,7 +212,7 @@ impl CreatePlayerResponse {
         for _ in 0..super::count(r.read_u32_be()? as usize)? {
             let name = text(&mut r)?;
             let level = r.read_i32_be()?;
-            if name == "Doctor" {
+            if name == perk {
                 return Ok(level.clamp(0, 10) as u8);
             }
         }

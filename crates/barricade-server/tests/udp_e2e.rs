@@ -2184,9 +2184,24 @@ async fn interactive_appliances_equip_wear_eat_and_visual_climb_relays_over_udp(
             .await;
         let decoded = SyncClothingPacket::decode(&cloth.payload).unwrap();
         assert_eq!(decoded.player_id, a);
-        assert_eq!(decoded.items.len(), 1);
-        assert_eq!(decoded.items[0].item_id, hat_id);
-        assert_eq!(decoded.items[0].body_location, "base:hat");
+        assert_eq!(decoded.items.len(), 3);
+        assert!(
+            decoded
+                .items
+                .iter()
+                .any(|i| i.item_id == hat_id && i.body_location == "base:hat")
+        );
+        for (slot, kind) in [
+            ("base:belt", "Base.Belt2"),
+            ("base:pants", "Base.Trousers_Denim"),
+        ] {
+            assert!(
+                decoded
+                    .items
+                    .iter()
+                    .any(|i| i.body_location == slot && i.full_type == kind)
+            );
+        }
     }
     alice
         .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)

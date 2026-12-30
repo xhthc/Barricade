@@ -44,6 +44,9 @@ impl ProtocolHandler {
             Ok(())
         };
 
+        if !self.items.bags_fit(world, &pending.moves) {
+            return reject(out);
+        }
         let mut checked_bags = std::collections::HashSet::new();
         let mut updates = Vec::with_capacity(pending.moves.len());
         for (&(id, from, to), transfer) in pending.moves.iter().zip(pending.entries) {
@@ -117,6 +120,7 @@ impl ProtocolHandler {
         }
         // Removing the highest indices first preserves the remaining Java ArrayList indices.
         updates.sort_by_key(|u| std::cmp::Reverse(u.0));
+        let mut clothing_changed = false;
         for (ground, id, from, to, remove, add) in updates {
             if matches!(from, ContainerKey::PlayerInventory(_))
                 && let Some(actor) = sessions.get_mut(pending.peer)
@@ -127,6 +131,7 @@ impl ProtocolHandler {
                     .values()
                     .find(|slot| slot.item == id)
                     .map(|slot| slot.model.clone());
+                clothing_changed |= actor.character.worn_items.values().any(|(i, _)| *i == id);
                 actor.character.detach_item(id);
                 if let Some(model) = detached {
                     Self::relay_hotbar_clear(pending.online_id, &model, sessions, world, out)?;
@@ -158,8 +163,27 @@ impl ProtocolHandler {
                 if destination
                     || source && ground.is_none() && !matches!(to, ContainerKey::GroundSquare(_))
                 {
-                    out.push(game(session.peer_id, add.clone()));
+                    // Item hydration depends on the new root-inventory item already existing.
+                    if to == ContainerKey::PlayerInventory(session.online_id)
+                        && let Some(record) = world.get_item(id)
+                        && world.survival_item(id).is_some()
+                    {
+                        out.push(super::game_ordered_ch0(session.peer_id, add.clone()));
+                        for f in self.item_survival_frames(world, session.online_id, record)? {
+                            out.push(super::game_ordered_ch0(session.peer_id, f));
+                        }
+                    } else {
+                        out.push(game(session.peer_id, add.clone()));
+                    }
                 }
+            }
+        }
+        if clothing_changed && let Some(actor) = sessions.get(pending.peer) {
+            let frame = Self::clothing_frame(actor)?;
+            for s in sessions.in_world().filter(|s| {
+                super::player_sync::player_relevant(world, s.online_id, pending.online_id)
+            }) {
+                out.push(game(s.peer_id, frame.clone()));
             }
         }
         out.push(game(pending.peer, pending.done));
@@ -208,7 +232,12 @@ impl ProtocolHandler {
                 count = items.len(),
                 "AddInventoryItemToContainer"
             );
-            out.push(game(
+            let send = if matches!(key, ContainerKey::OfflinePlayer(_)) {
+                super::game_ordered_ch0
+            } else {
+                game
+            };
+            out.push(send(
                 peer,
                 AddInventoryItemToContainerPacket {
                     container: Some(container),
@@ -350,7 +379,7 @@ impl ProtocolHandler {
             }
             moves.push((id, from, to));
         }
-        if world.validate_batch(&moves, actor).is_err() {
+        if world.validate_batch(&moves, actor).is_err() || !self.items.bags_fit(world, &moves) {
             return reject();
         }
         batch.packet = ItemTransactionPacket::AcceptBatch {

@@ -1,3 +1,4 @@
+mod house_tiles;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -33,7 +34,61 @@ pub struct LoadedChunk {
     pub square_rooms: HashMap<SquareCoord, String>,
 }
 
+/// Evidence for the rope's vertical path. Missing map information is not clear air.
+#[derive(Debug, Clone, Copy)]
+pub struct RopeTile {
+    pub solid_floor: bool,
+    pub climbable: bool,
+    pub tie: bool,
+}
+
+pub struct RopeOpening {
+    pub north: bool,
+    pub accepts_sheet: bool,
+}
+
 pub trait ChunkProvider: Send + Sync {
+    fn open_door_sheet_inside(
+        &self,
+        _key: crate::world::ObjectKey,
+        _north: bool,
+        _actor: WorldPos,
+    ) -> Option<bool> {
+        None
+    }
+    fn house_tile_property(&self, _sprite: &str, _key: &str) -> Option<&str> {
+        None
+    }
+    fn rope_opening(&self, key: crate::world::ObjectKey) -> Option<RopeOpening> {
+        let obj = self.map_object_at(key)?;
+        let has = |k| self.house_tile_property(&obj.sprite_name, k).is_some();
+        let hop = (has("HoppableN"), has("HoppableW"));
+        let frame = (has("WindowN"), has("WindowW"));
+        let (north, west) = match obj.class {
+            0 => hop,
+            41 => frame,
+            18 => (hop.0 || frame.0, hop.1 || frame.1),
+            _ => return None,
+        };
+        (north || west).then_some(RopeOpening {
+            north,
+            accepts_sheet: obj.class == 41,
+        })
+    }
+
+    fn map_object_at(&self, _key: crate::world::ObjectKey) -> Option<crate::world::MapObjectSpec> {
+        None
+    }
+    fn tree_at(&self, key: crate::world::ObjectKey) -> Option<crate::world::TreeSpec> {
+        self.map_object_at(key)?.tree
+    }
+    fn house_sprite(&self, _name: &str) -> Option<i32> {
+        None
+    }
+    fn rope_tile(&self, _square: SquareCoord) -> Option<RopeTile> {
+        None
+    }
+
     /// IsoRegion square flags, one 8x8 plane per non-negative level.
     fn region_flags(&self, _coord: ChunkCoord) -> Option<Vec<u8>> {
         None
@@ -81,6 +136,7 @@ pub use crate::world::{match_container_room, match_container_room_exact};
 
 pub struct NativeMapChunkProvider {
     loader: Mutex<NativeMapLoader>,
+    house_tiles: house_tiles::HouseTiles,
     loot_tables: Option<LootTables>,
     cache: Mutex<VecDeque<(ChunkCoord, Arc<LoadedChunk>)>>,
 }
@@ -89,6 +145,7 @@ impl NativeMapChunkProvider {
     fn new(loader: NativeMapLoader, loot_tables: Option<LootTables>) -> Self {
         Self {
             loader: Mutex::new(loader),
+            house_tiles: Default::default(),
             loot_tables,
             cache: Mutex::new(VecDeque::new()),
         }
@@ -110,7 +167,9 @@ impl NativeMapChunkProvider {
             rooms = loot_tables.rooms.len(),
             "loaded vanilla loot tables"
         );
-        Ok(Self::new(loader, Some(loot_tables)))
+        let mut provider = Self::new(loader, Some(loot_tables));
+        provider.house_tiles = house_tiles::HouseTiles::load(game_dir)?;
+        Ok(provider)
     }
 
     #[must_use]
@@ -268,6 +327,77 @@ fn zombie_outfit(roll: u32) -> i32 {
 }
 
 impl ChunkProvider for NativeMapChunkProvider {
+    fn open_door_sheet_inside(
+        &self,
+        key: crate::world::ObjectKey,
+        north: bool,
+        actor: WorldPos,
+    ) -> Option<bool> {
+        let closed = self.map_object_at(key)?;
+        if closed.class != 17 {
+            return None;
+        }
+        let loader = self.loader.lock().ok()?;
+        let defs = loader.tile_defs()?;
+        let open = defs.get_by_id(defs.get_by_id(closed.sprite_id)?.door_open_sprite_id())?;
+        let flags = self.house_tiles.find(&open.name)?;
+        Some(flags.open_door_inside(
+            north,
+            actor.x.floor() as i32,
+            actor.y.floor() as i32,
+            key.square,
+        ))
+    }
+    fn house_tile_property(&self, sprite: &str, key: &str) -> Option<&str> {
+        self.house_tiles.find(sprite)?.property(key)
+    }
+    fn map_object_at(&self, key: crate::world::ObjectKey) -> Option<crate::world::MapObjectSpec> {
+        self.with_tiles(key.square.chunk_coord(), |tiles, header, defs, _| {
+            crate::world::barricades::native_object(key, tiles, header, defs)
+        })
+        .ok()
+        .flatten()
+        .flatten()
+    }
+    fn house_sprite(&self, name: &str) -> Option<i32> {
+        self.loader
+            .lock()
+            .ok()?
+            .tile_defs()?
+            .sprite_id_by_name(name)
+    }
+
+    fn rope_tile(&self, square: SquareCoord) -> Option<RopeTile> {
+        self.with_tiles(square.chunk_coord(), |tiles, header, _defs, _| {
+            let x = square.x.rem_euclid(CHUNK_SIZE_SQUARES) as u8;
+            let y = square.y.rem_euclid(CHUNK_SIZE_SQUARES) as u8;
+            let tile = tiles
+                .squares
+                .iter()
+                .find(|t| (t.local_x, t.local_y, t.z) == (x, y, square.z));
+            let mut result = RopeTile {
+                solid_floor: false,
+                climbable: true,
+                tie: false,
+            };
+            if let Some(tile) = tile {
+                for &i in &tile.tile_indices {
+                    let flags = self.house_tiles.find(header.tile_names.get(i)?)?;
+                    result.solid_floor |= flags.floor;
+                    result.climbable &= !flags.blocked;
+                    result.tie |= flags.tie;
+                }
+            }
+            if square.z == 0 && !result.solid_floor && header.min_level < 0 {
+                return None;
+            }
+            Some(result)
+        })
+        .ok()
+        .flatten()
+        .flatten()
+    }
+
     fn region_flags(&self, coord: ChunkCoord) -> Option<Vec<u8>> {
         self.with_tiles(coord, |tiles, header, defs, _| {
             // IsoRegions.calculateSquareFlags: N/W walls, openings and solid floor.

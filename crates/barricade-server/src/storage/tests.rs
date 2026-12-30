@@ -44,6 +44,8 @@ fn v5_preserves_character_inventory_and_objects_through_reconnect_and_chunk_load
         secondary_hand: Some(axe),
         worn_items: [("Hat".to_owned(), (hat, "Base.Hat".to_owned()))].into(),
         hotbar: Default::default(),
+        worn_visuals: Default::default(),
+        survival: Default::default(),
         world_version: 252,
         dead: true,
         split_username: "Alicia".into(),

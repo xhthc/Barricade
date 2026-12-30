@@ -1,10 +1,10 @@
 //! First aid: resolve the patient and inventory again at completion.
 use super::player_sync::player_relevant;
-use super::{ProtocolHandler, ServerCommand, game};
+use super::{ProtocolHandler, ServerCommand, game, tagged};
 use crate::session::{SessionManager, SessionState};
 use crate::world::{ContainerKey, ItemId, WorldState};
 use barricade_core::OnlineId;
-use barricade_formats::{ItemClass, ItemDef};
+use barricade_formats::ItemClass;
 use barricade_protocol::ProtocolError;
 use barricade_protocol::packets::*;
 
@@ -17,17 +17,6 @@ pub(super) struct MedicalPlan {
     alcoholic: bool,
     short_stitch: bool,
     use_delta: Option<f32>,
-}
-
-fn tagged(def: &ItemDef, tag: &str) -> bool {
-    def.property("Tags").is_some_and(|s| {
-        s.split(';').any(|t| {
-            t.trim()
-                .rsplit(':')
-                .next()
-                .is_some_and(|t| t.eq_ignore_ascii_case(tag))
-        })
-    })
 }
 
 impl ProtocolHandler {

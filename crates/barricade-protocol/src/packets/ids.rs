@@ -15,6 +15,12 @@ pub mod packet_id {
     pub const HUMAN_VISUAL: PacketId = PacketId(16);
     pub const SYNC_CLOTHING: PacketId = PacketId(17);
     pub const SYNC_VISUALS: PacketId = PacketId(18);
+    pub const OBJECT_CHANGE: PacketId = PacketId(200);
+    pub const PLAY_WORLD_SOUND: PacketId = PacketId(183);
+    pub const PLAYER_EFFECTS: PacketId = PacketId(171);
+    pub const SYNC_ITEM_FIELDS: PacketId = PacketId(149);
+    pub const SYNC_PLAYER_FIELDS: PacketId = PacketId(28);
+    pub const ADD_XP_MULTIPLIER: PacketId = PacketId(20);
     pub const EQUIP: PacketId = PacketId(19);
     pub const PLAYER_DEATH: PacketId = PacketId(22);
     pub const GAME_CHARACTER_ATTACHED_ITEM: PacketId = PacketId(25);

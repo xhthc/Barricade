@@ -16,11 +16,15 @@ impl ProtocolHandler {
         body: &[u8],
     ) -> Result<Vec<ServerCommand>, DispatchError> {
         let mut r = PacketReader::new(body);
-        if !matches!(r.read_i8()?, -1 | 0)
-            || r.read_bytes_u16_be()? != b"stove"
-            || r.read_bytes_u16_be()? != b"setOvenParamsAndToggle"
-        {
+        if !matches!(r.read_i8()?, -1 | 0) {
             return Ok(Vec::new());
+        }
+        match r.read_bytes_u16_be()? {
+            b"object" if r.read_bytes_u16_be()? == b"openCloseCurtain" => {
+                return Ok(self.direct_curtain(sessions, world, actor, r)?);
+            }
+            b"stove" if r.read_bytes_u16_be()? == b"setOvenParamsAndToggle" => {}
+            _ => return Ok(Vec::new()),
         }
         let (square, seconds_timer, max_temperature) = stove_args(r)?;
         if !can_access(world, actor, ContainerKey::GroundSquare(square))
@@ -193,7 +197,7 @@ impl ProtocolHandler {
                 .encode()?;
                 (frame, notify)
             }
-            SyncIsoObject::Door(_) => return Ok(Vec::new()),
+            SyncIsoObject::Door(_) | SyncIsoObject::Curtain { .. } => return Ok(Vec::new()),
         };
 
         let mut out = Vec::new();

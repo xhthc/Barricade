@@ -6,6 +6,7 @@ use barricade_core::OnlineId;
 /// Mutable wound fields shared by the v253 character blob and BodyPartSync.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BodyPartState {
+    pub stiffness: f32,
     pub health: f32,
     pub cut: bool,
     pub bitten: bool,
@@ -36,6 +37,7 @@ impl Default for BodyPartState {
     fn default() -> Self {
         Self {
             health: 100.0,
+            stiffness: 0.0,
             cut: false,
             bitten: false,
             scratched: false,
@@ -79,6 +81,7 @@ impl BodyPartState {
     pub(super) fn validate(&self) -> Result<(), ProtocolError> {
         require(
             (0.0..=100.0).contains(&self.health)
+                && (0.0..=100.0).contains(&self.stiffness)
                 && [
                     self.cut_time,
                     self.bite_time,
@@ -141,10 +144,20 @@ impl BodyPartState {
                 25 => w.write_bool(self.bandage_xp),
                 39 => w.write_bool(self.cut),
                 40 => w.write_f32_be(self.cut_time),
+                41 => w.write_f32_be(self.stiffness),
                 _ => return Err(ProtocolError::InvalidField("unsupported medical field")),
             }
         }
         Ok(frame(packet_id::BODY_PART_SYNC, w))
+    }
+
+    /// One-based field 41 in BodyPart.syncWrite (stiffness, distinct from additional pain).
+    pub fn sync_stiffness(
+        &self,
+        player: OnlineId,
+        part: u8,
+    ) -> Result<GamePacketFrame, ProtocolError> {
+        self.sync_treatment(player, part, 1 << 40)
     }
 
     /// Send only wound fields; ordered PlayerHealth owns the 17 health values.

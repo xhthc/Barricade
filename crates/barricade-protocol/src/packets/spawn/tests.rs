@@ -134,7 +134,9 @@ fn saved_injuries_and_xp_survive_a_checkpoint_and_remote_join() {
     let mut saved = CreatePlayerResponse::decode_saved(2, &blob, &stats).unwrap();
     assert_eq!(saved.encode_saved(&stats).unwrap(), blob);
     let mut parts = saved.body_state().unwrap();
+    assert_eq!(parts[0].stiffness, 15.0);
     parts[16] = BodyPartState {
+        stiffness: 7.5,
         health: 85.0,
         bitten: true,
         infected: true,

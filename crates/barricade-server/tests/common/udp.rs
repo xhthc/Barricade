@@ -94,6 +94,8 @@ pub struct Client {
     received: std::collections::HashSet<U24>,
     hold_until: usize,
     in_world: bool,
+    pending: std::collections::VecDeque<WireEnvelope>,
+    pub joined_clothing: std::collections::BTreeMap<i16, SyncClothingPacket>,
 }
 
 impl Client {
@@ -110,6 +112,8 @@ impl Client {
             received: Default::default(),
             hold_until: 0,
             in_world: false,
+            pending: Default::default(),
+            joined_clothing: Default::default(),
         };
         let request = OfflinePacket::OpenConnectionRequest1(OpenConnectionRequest1 {
             protocol_version: DEFAULT_PROTOCOL_VERSION,
@@ -290,6 +294,30 @@ impl Client {
     }
 
     pub async fn receive_app(&mut self) -> WireEnvelope {
+        let message = match self.pending.pop_front() {
+            Some(message) => message,
+            None => self.receive_network_app().await,
+        };
+        if let WireEnvelope::Game(frame) = &message {
+            if frame.id == packet_id::CONNECTED_PLAYER {
+                let presence = ConnectedPlayerPacket::decode(&frame.payload).unwrap();
+                // Each *new* presence is paired with one full look. A 0x0f
+                // resync returns only 0x07; later wear-action packets stay visible.
+                if !self.joined_clothing.contains_key(&presence.online_id.0) {
+                    self.collect_join_clothing(presence.online_id.0).await;
+                }
+                if matches!(presence.kind, ConnectedPlayerKind::Local(_)) {
+                    self.in_world = true;
+                }
+            } else if frame.id == packet_id::PLAYER_TIMEOUT {
+                let gone = PlayerTimeoutPacket::decode(&frame.payload).unwrap();
+                self.joined_clothing.remove(&gone.online_id.0);
+            }
+        }
+        message
+    }
+
+    async fn receive_network_app(&mut self) -> WireEnvelope {
         loop {
             match self.recv().await {
                 DecodedDatagram::Ack { .. } => continue,
@@ -328,9 +356,25 @@ impl Client {
                     let envelope = WireEnvelope::decode(bytes.clone()).unwrap();
                     match &envelope {
                         WireEnvelope::Game(GamePacketFrame {
+                            id: PacketId(20 | 28 | 125 | 136 | 149 | 171),
+                            ..
+                        }) if !self.in_world => {
+                            assert_eq!(frame.reliability, WireReliability::ReliableOrdered);
+                            assert_eq!(
+                                frame.ordering_channel,
+                                Some(ChannelId(0)),
+                                "join hydration: {envelope:?}"
+                            );
+                        }
+                        WireEnvelope::Game(GamePacketFrame {
                             id:
                                 PacketId(
                                     16
+                                    | 20
+                                    | 28
+                                    | 149
+                                    | 183
+                                    | 198
                                     | 25
                                     | 40
                                     | 43
@@ -386,6 +430,7 @@ impl Client {
                                         }
                                     }
                                     169 => 14,
+                                    171 => 13,
                                     _ => 0,
                                 },
                                 _ => 0,
@@ -403,6 +448,27 @@ impl Client {
                 other => panic!("unexpected datagram: {other:?}"),
             }
         }
+    }
+
+    // A joining player has a full 0x11 visual snapshot. Keep preceding inventory,
+    // equipment and chunk frames in arrival order for the caller's own assertions.
+    async fn collect_join_clothing(&mut self, subject: i16) {
+        let visual = timeout(DEADLINE, async {
+            loop {
+                let wire = self.receive_network_app().await;
+                if let WireEnvelope::Game(frame) = &wire
+                    && frame.id == packet_id::SYNC_CLOTHING
+                {
+                    let visual = SyncClothingPacket::decode(&frame.payload).unwrap();
+                    assert_eq!(visual.player_id, subject);
+                    break visual;
+                }
+                self.pending.push_back(wire);
+            }
+        })
+        .await
+        .expect("missing full clothing at join");
+        self.joined_clothing.insert(subject, visual);
     }
 
     pub async fn game_reply(&mut self, id: PacketId) -> GamePacketFrame {
@@ -782,9 +848,16 @@ impl Client {
                 );
             }
             assert!(player.descriptor.forename.eq_ignore_ascii_case(name));
-            assert_eq!(player.worn.len(), 2);
+            for (slot, index) in [("base:belt", 0), ("base:pants", 1)] {
+                assert!(
+                    player
+                        .worn
+                        .iter()
+                        .any(|(location, item)| location == slot && *item == index),
+                    "missing original saved starter clothing reference {slot}/{index}"
+                );
+            }
         }
-        self.in_world = true;
         id
     }
 

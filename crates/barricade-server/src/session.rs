@@ -151,20 +151,7 @@ impl PeerSession {
     }
 
     pub(crate) fn player_stats_packet(&self) -> PlayerStatsPacket {
-        let mut pkt = PlayerStatsPacket::healthy_default(self.online_id);
-        pkt.stats[1] = self.character.boredom.clamp(0.0, 100.0);
-        pkt.stats[7] = self.character.hunger.clamp(0.0, 1.0);
-        pkt.stats[19] = self.character.thirst.clamp(0.0, 1.0);
-        pkt.stats[20] = self.character.unhappiness.clamp(0.0, 100.0);
-        pkt.nutrition = [
-            self.character.calories,
-            self.character.proteins,
-            self.character.lipids,
-            self.character.carbohydrates,
-            80.0,
-        ];
-        pkt.health_from_food_timer = self.character.health_from_food_timer.max(0.0);
-        pkt
+        self.character.stats_packet(self.online_id)
     }
 }
 

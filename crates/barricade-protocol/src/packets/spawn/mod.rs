@@ -649,7 +649,84 @@ fn starter_item_id(descriptor_id: i32, index: usize) -> i32 {
     STARTER_ITEM_BASE + (descriptor_id - 1) * 128 + index as i32 + 1
 }
 
+/// Starter visual linked to its saved inventory index and this session's item ID.
+pub struct StarterWorn<'a> {
+    pub index: u16,
+    pub item_id: i32,
+    pub location: &'a str,
+    pub visual: &'a ItemVisual,
+}
+
 impl CreatePlayerResponse {
+    /// Resolve the reserved ID only against this character's actual inventory.
+    pub fn starter_clothing(&self, id: i32) -> Option<(u16, &SpawnItem)> {
+        self.inventory.iter().enumerate().find_map(|(i, entry)| {
+            if entry.item_id != id || !matches!(entry.kind, SpawnItemKind::Clothing { .. }) {
+                return None;
+            }
+            Some((u16::try_from(i).ok()?, entry))
+        })
+    }
+
+    /// Resolve every worn reference, failing closed rather than omitting unknown clothing.
+    pub fn starter_outfit(&self) -> impl Iterator<Item = Result<StarterWorn<'_>, ProtocolError>> {
+        self.worn.iter().map(|(slot, idx)| {
+            let item = self
+                .inventory
+                .get(usize::from(*idx))
+                .ok_or(ProtocolError::InvalidField("worn item index"))?;
+            let SpawnItemKind::Clothing { visual, .. } = &item.kind else {
+                return Err(ProtocolError::InvalidField("worn item class"));
+            };
+            Ok(StarterWorn {
+                index: *idx,
+                item_id: item.item_id,
+                location: slot,
+                visual,
+            })
+        })
+    }
+
+    /// Remove conflicting starter slots and optionally equip another owned starter.
+    pub fn replace_starter_worn(
+        &mut self,
+        location: &str,
+        index: Option<u16>,
+        conflicts: impl Fn(&str, &str) -> bool,
+    ) -> Result<Vec<u16>, ProtocolError> {
+        if let Some(idx) = index {
+            require(
+                self.inventory
+                    .get(usize::from(idx))
+                    .is_some_and(|s| matches!(s.kind, SpawnItemKind::Clothing { .. })),
+                "worn item class",
+            )?;
+        }
+        let mut removed = Vec::new();
+        self.worn.retain(|(slot, idx)| {
+            if conflicts(slot, location) {
+                removed.push(*idx);
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(idx) = index {
+            self.worn.push((location.to_owned(), idx));
+        }
+        Ok(removed)
+    }
+
+    /// Removes only the named starter from the outfit; it stays inside the inventory.
+    pub fn remove_starter_worn(&mut self, id: i32) -> bool {
+        let Some((idx, _)) = self.starter_clothing(id) else {
+            return false;
+        };
+        let before = self.worn.len();
+        self.worn.retain(|(_, index)| *index != idx);
+        before != self.worn.len()
+    }
+
     /// Resolve against the very same dictionary advertised in ConnectionDetails.
     /// Each positive, server-assigned descriptor ID reserves 128 consecutive item IDs.
     pub fn from_request(

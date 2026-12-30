@@ -335,9 +335,17 @@ impl ProtocolHandler {
                 let original: Vec<_> = packet
                     .hits
                     .iter()
-                    .map(|h| base_key(world, h.target))
+                    .map(|h| {
+                        let k = object_key(h.target)?;
+                        match world.house_lookup(k.square, i16::from(k.object_index)) {
+                            Some(crate::world::HouseObjectKey::Barricade(owner, _)) => Some(owner),
+                            Some(_) => None,
+                            None => base_key(world, h.target),
+                        }
+                    })
                     .collect();
                 let mut targets = original.into_iter();
+                let mut barricade_changes = Vec::new();
                 let mut changed = Vec::new();
                 packet.hits.retain(|hit| {
                     let id = ZombieId(hit.zombie_id);
@@ -351,7 +359,10 @@ impl ProtocolHandler {
                         return false;
                     };
                     zombies.record_hit(id, now);
-                    changed.extend(updates);
+                    match updates {
+                        combat::ThumpEffect::Opening(keys) => changed.extend(keys),
+                        combat::ThumpEffect::Barricade(update) => barricade_changes.push(update),
+                    }
                     true
                 });
                 if !packet.hits.is_empty() {
@@ -374,6 +385,9 @@ impl ProtocolHandler {
                                 ZombieHitThumpablePacket { hits }.encode()?,
                             ));
                         }
+                    }
+                    for update in barricade_changes {
+                        broadcast(sessions, world, update.square(), update.frame()?, &mut out)
                     }
                     object_updates(sessions, world, changed, &mut out)?;
                 }
@@ -491,7 +505,11 @@ impl ProtocolHandler {
                     let Some(damage) = attack.object_damage(world, key) else {
                         return Ok(out);
                     };
-                    if bare || !contact || objects.contains(&(key, damage)) {
+                    if bare
+                        || !contact
+                        || world.has_barricade(key)
+                        || objects.contains(&(key, damage))
+                    {
                         return Ok(out);
                     }
                     objects.push((key, damage));

@@ -143,11 +143,6 @@
     },
     {
       "rule": "pub-without-workspace-user",
-      "key": "barricade_formats::chunk::synthesize_chunk_42_23_with_tiles",
-      "fingerprint": "d0f8ac0441fb33ac"
-    },
-    {
-      "rule": "pub-without-workspace-user",
       "key": "barricade_formats::ini::MAX_INI_BYTES",
       "fingerprint": "134f67c0ccd3607a"
     },
@@ -495,11 +490,6 @@
       "rule": "pub-without-workspace-user",
       "key": "barricade_formats::tiles::TileSpriteDef::container_slots",
       "fingerprint": "a4602ce238b552b9"
-    },
-    {
-      "rule": "pub-without-workspace-user",
-      "key": "barricade_formats::tiles::TileSpriteDef::door_open_sprite_id",
-      "fingerprint": "8ed72820c57bdcbd"
     },
     {
       "rule": "pub-without-workspace-user",
@@ -1273,11 +1263,6 @@
     },
     {
       "rule": "pub-without-workspace-user",
-      "key": "barricade_server::world::WorldState::ground_object",
-      "fingerprint": "b17e58e1af55d56e"
-    },
-    {
-      "rule": "pub-without-workspace-user",
       "key": "barricade_server::world::WorldState::is_dirty",
       "fingerprint": "2c7bcb63edf8ebd0"
     },
@@ -1545,11 +1530,6 @@
       "rule": "unwired-code",
       "key": "barricade_formats::spawnpoints::load_vanilla_regions",
       "fingerprint": "b3e211c50bfadc79"
-    },
-    {
-      "rule": "unwired-code",
-      "key": "barricade_formats::tiles::TileDefinitions::get_by_id",
-      "fingerprint": "33c4467ffd9003e4"
     },
     {
       "rule": "unwired-code",
