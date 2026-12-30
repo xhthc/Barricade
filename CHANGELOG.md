@@ -4,7 +4,24 @@ All notable changes in Barricade are tracked here against `main` commits. Target
 
 ## Unreleased (`main`)
 
-### TZ-22: Live M3 screenshots, verification checkpoint log, and status sync
+### TZ-25B: Public showcase docs sync and `-SandboxPreset` dev launcher flag
+- Synced `README.md`, `README_RU.md`, `docs/KNOWN_ISSUES.md`, `docs/ROADMAP.md`, and `CHANGELOG.md` with `07bbe0e` (`93 / 306` top-level opcodes, `352` offline unit/E2E tests + `11` local `#[ignore]` checks, `0` remaining crate module cycles, and measured `2 / 32 / 100`-player `--release` benchmarks).
+- Promoted live-verified `112d0f7` / `f0dfea1` / `07bbe0e` playtest milestones (clothed living zombies `Generic01..05`, stomp kills, visible corpses, non-one-shot per-body-part bites/scratches/lacerations/bleeding, and player/zombie window breaking) and documented three fresh live gaps (dead corpses strip naked and shift slightly on kill, hotbar Back/Belt attach not wired yet, first-aid bandaging/bleeding treatment and zombie door destruction in progress).
+- Added optional `-SandboxPreset <String>` parameter to `tools/dev/play-barricade.ps1` and `tools/dev/start-barricade.ps1` (defaulting to server `Apocalypse` and passing `--sandbox-preset <name>`), documented in `tools/dev/README.md`.
+
+### TZ-24 (`b99e945`, merged in `07bbe0e`): Zero crate module cycles, 2/32/100-player `--release` bench, 16-channel RakNet stress, and `-Zombies` launcher
+- Broke the last crate-internal module cycle (`barricade-proxy` `audit <-> inspect` via `decode.rs`), bringing active module cycles across all 6 workspace crates to `0`.
+- Added the headless `barricade-proxy bench` load driver and recorded `--release` multi-player benchmarks in [docs/BENCHMARKS.md](docs/BENCHMARKS.md): `2` players (`59.19 MiB` private, `3.02 / 3.19 ms` join, `0.81%` CPU), `32` players (`60.73 MiB` private, `29.62 / 34.44 ms` join, `14.63%` CPU), and `100` players (`63.96 MiB` private / `~50 KiB/player`, `110.25 / 155.70 ms` join, `16,900/16,900` chunks, `84,943` S->C pkt/s, `110.61%` of 1 core due to co-located `O(N^2)` movement fan-out, `0` disconnects/errors).
+- Added 16-channel mixed-reliability loopback stress coverage in `barricade-raknet` and a `-Zombies` switch to `tools/dev/play-barricade.ps1` and `tools/dev/start-barricade.ps1`.
+
+### TZ-23 (`f0dfea1`): All `269 / 269` Build `42.23.0` `SandboxOptions`, 5 vanilla presets, and per-part zombie wounds
+- Implemented data-driven parsing of all `269 / 269` Build `42.23.0` `SandboxOptions` (matching M1 `SAND` key order) and all 5 stock presets (`Apocalypse`, `Extinction`, `Outbreak`, `Rising`, `SixMonthsLater`) with `--sandbox-preset`, `SandboxVars.lua`, `sandbox.toml`, and `[sandbox]` overrides (`[UNIT-VERIFIED]` / `[E2E-VERIFIED]`).
+- Registered `0x00A9 PlayerHealth` and `0x012A BodyPartSync` (`93 / 306` top-level opcodes) and replaced uniform 17-part damage with single-part wound rolls (bites, scratches, lacerations, bleeding) and a `1,100 ms` per-zombie cooldown, fixing single-bite player one-shots (`[LIVE-VERIFIED]` on `07bbe0e`).
+
+### TZ-21 (`112d0f7`): Clothed living zombies (`Generic01..05`), stomp kills, and visible corpses
+- Assigned valid `PersistentOutfits` IDs (`Generic01..05`) to living outdoor zombies and fixed hit/death sync so zombies no longer vanish on melee hit (`[LIVE-VERIFIED]`: clothed zombies, stomp kills, and visible corpses on the ground).
+
+### TZ-22 (`e9cc6bc`): Live M3 screenshots, verification checkpoint log, and status sync
 - Added 3 cropped, metadata-stripped live Build `42.23.0` playtest screenshots (`assets/screenshots/04-muldraugh-trees-zombies.png`, `05-highway-streaming-zombies.png`, `06-first-kill-death-screen.png`) and [assets/screenshots/README.md](assets/screenshots/README.md), wired into `README.md` and `README_RU.md`.
 - Added a permanent reverse-chronological `## Checkpoint & Playtest Log` table and verification-promotion rule to [docs/STATUS.md](docs/STATUS.md), and mirrored the 1-line verification rule in [CONTRIBUTING.md](CONTRIBUTING.md).
 - Recorded the `093585d` live `--zombies` playtest across `README.md`, `README_RU.md`, `docs/STATUS.md`, `docs/KNOWN_ISSUES.md`, and `docs/ROADMAP.md`: promoted seasonal trees and bushes, expanded Muldraugh highway streaming past `x=10640`, outdoor zombie spawns, first zombie kill, and `0x0016 PlayerDeath` to `[LIVE-VERIFIED]`, kept unconfirmed items (`0x00C6` stove dial, `0x009A` axe-vs-window, vanilla eat durations, `#3` reconnect) at `[E2E-VERIFIED]`, and logged two open live bugs for `TZ-21` (naked `PSTZ`/`outfit_id` zombies and vanish-on-hit `0x009C`/`0x0035`/`0x0032`).
