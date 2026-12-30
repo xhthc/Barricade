@@ -4,7 +4,21 @@ All notable changes in Barricade are tracked here against `main` commits. Target
 
 ## Unreleased (`main`)
 
-### TZ-25B: Public showcase docs sync and `-SandboxPreset` dev launcher flag
+### TZ-27B: Build `42.23.0` `VehicleCatalog` parser, `1e58857` docs sync, and Issue `#9` update
+- Added `barricade_formats::VehicleCatalog` (`crates/barricade-formats/src/vehicles.rs`) with ordered script parsing, `template` / `template!` / sub-part / sub-passenger inheritance, wildcard `part *` resolution, and vanilla `TruckBed`/`GasTank` capacities; parses all `241` Build `42.23.0` vanilla vehicles cleanly (`3` synthetic unit tests + `1` local `PZ_GAME_DIR` smoke test, `0` new `korsai` or `deslop-please` findings, `crates/barricade-formats/src/` kept at `15` entries).
+- Synced `README.md`, `README_RU.md`, `CHANGELOG.md`, `docs/KNOWN_ISSUES.md`, `docs/ROADMAP.md`, and `docs/ARCHITECTURE.md` with `1e58857` (`100 / 306` top-level opcodes + `2` RakVoice, `26` typed timed actions, `420` offline unit/E2E tests + `19` local `#[ignore]` checks, Wave 1 & Wave 2 tagged `[E2E-VERIFIED]` / `[UNIT-VERIFIED]`, `OutfitCatalog`, `CraftRecipeCatalog`, `VehicleCatalog`, `chunk/` split, and `#9` static overlay parity) and posted a progress update on Issue `#9`.
+
+### TZ-26B / B2 (`4e0c2e9`, `6fe6d07`, merged in `1e58857`): `OutfitCatalog`, `CraftRecipeCatalog`, `chunk/` split (`#12`), and road overlay fix (`#9`)
+- Added `barricade_formats::OutfitCatalog` (`409` vanilla outfits: `170` female + `239` male, `1,495` matched clothing GUIDs), `CraftRecipeCatalog` (`965` Build `42.23.0` `craftRecipe` definitions), and Wave 3/4 defense/medical/literature/firearm fields in `ItemTypedStats` (`4e0c2e9`).
+- Split monolithic `crates/barricade-formats/src/chunk.rs` into `chunk/{mod,loader,synth,verify,tests}.rs` (`#12`), cleared all remaining `panic-reachable-from-pub` hotspots in `barricade-formats` (`0` left in `barricade-formats`), and refined `find_wall_overlay_parent` (garage doors, windows, first-wall priority) plus `f_bushes_1_` erosion triggers (`6fe6d07`), reaching `0` static `.lotpack` overlay grouping diffs across `1,219` `server-ref` chunks (`78,008` squares, `#9`).
+
+### TZ-26A / Wave 2 (`78fb93f`): House survival loop, clothing/backpacks, and `100 / 306` opcodes
+- Expanded `PacketRegistry` to `100 / 306` top-level opcodes + `2` RakVoice frames and `NetTimedAction` to `26` typed actions (`[E2E-VERIFIED]` / `[UNIT-VERIFIED]`, headless — awaiting live GUI sign-off): door sheets, class-8 window curtains, two-storey sheet ropes, 4-plank barricades, native Muldraugh class-28 tree felling (`ISChopTreeAction`), timed reading, painkillers, bottle/sink water, resting, full starter + worn clothing sync, persistent backpack (`0x08`) transfers, and optional `WV21` v5 persistence tail.
+
+### TZ-25A / Wave 1 (`70c9218`): Corpse pose fix, hotbar attach, first aid, and zombie door destruction
+- Fixed dead zombie corpse coordinates to use the final validated `Fall` pose (`[E2E-VERIFIED]`), added hotbar Back/Belt attach (`ISAttachItemHotbar` + `0x0019`), added first-aid treatment (`ISApplyBandage`, `ISDisinfect`, `ISRemoveGlass`, `ISStitch`), and wired zombie door thump damage and removal (`0x00A3` / `0x0038` / `0x0084`, `[E2E-VERIFIED]` / `[UNIT-VERIFIED]`, headless — awaiting live GUI sign-off; dead corpse clothing sync remains `[OPEN]`).
+
+### TZ-25B (`44c672f`, merged in `eabf76c`): Public showcase docs sync and `-SandboxPreset` dev launcher flag
 - Synced `README.md`, `README_RU.md`, `docs/KNOWN_ISSUES.md`, `docs/ROADMAP.md`, and `CHANGELOG.md` with `07bbe0e` (`93 / 306` top-level opcodes, `352` offline unit/E2E tests + `11` local `#[ignore]` checks, `0` remaining crate module cycles, and measured `2 / 32 / 100`-player `--release` benchmarks).
 - Promoted live-verified `112d0f7` / `f0dfea1` / `07bbe0e` playtest milestones (clothed living zombies `Generic01..05`, stomp kills, visible corpses, non-one-shot per-body-part bites/scratches/lacerations/bleeding, and player/zombie window breaking) and documented three fresh live gaps (dead corpses strip naked and shift slightly on kill, hotbar Back/Belt attach not wired yet, first-aid bandaging/bleeding treatment and zombie door destruction in progress).
 - Added optional `-SandboxPreset <String>` parameter to `tools/dev/play-barricade.ps1` and `tools/dev/start-barricade.ps1` (defaulting to server `Apocalypse` and passing `--sandbox-preset <name>`), documented in `tools/dev/README.md`.
