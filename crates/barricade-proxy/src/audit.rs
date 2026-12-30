@@ -28,6 +28,8 @@ const PZ_PLAYER_ROLE: u16 = 0x0130;
 
 const PICKUP_LOOP_REPEAT_THRESHOLD: u32 = 3;
 const MAX_TRACKED_PENDING_ITEMS: usize = 4_096;
+// Bound the audit's work per sync packet, including extra IDs in Add stacks.
+const MAX_CONTAINER_ITEM_IDS: usize = 1_024;
 
 /// Outcome status for one Milestone 1 audit checklist row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,36 +148,29 @@ impl M1AuditCollector {
                 }
             }
             (PacketDirection::ServerToClient, PZ_REMOVE_ITEM_FROM_CONTAINER) => {
-                let removed_ids = parse_remove_container_item_ids(payload);
-                if !removed_ids.is_empty() {
-                    self.resolve_matching(|item_id| removed_ids.contains(&item_id));
-                } else {
-                    let body = payload.get(3..).unwrap_or(&[]);
-                    self.resolve_matching(|item_id| slice_contains_i32_be(body, item_id));
+                if let Some(ids) = parse_remove_container_item_ids(payload) {
+                    self.resolve_matching(ids);
                 }
             }
             (PacketDirection::ServerToClient, PZ_ADD_ITEM_TO_CONTAINER) => {
-                let body = payload.get(3..).unwrap_or(&[]);
-                self.resolve_matching(|item_id| slice_contains_i32_be(body, item_id));
+                if let Some(ids) = parse_add_container_item_ids(payload) {
+                    self.resolve_matching(ids);
+                }
             }
             _ => {}
         }
     }
 
-    fn resolve_matching(&mut self, mut predicate: impl FnMut(i32) -> bool) {
-        let matched: Vec<(i16, i32)> = self
+    fn resolve_matching(&mut self, mut ids: Vec<i32>) {
+        ids.sort_unstable();
+        let matched = self
             .pending_item_txs
-            .keys()
-            .copied()
-            .filter(|&(_, item_id)| predicate(item_id))
-            .collect();
-        for key in matched {
-            if let Some(streak) = self.pending_item_txs.remove(&key)
-                && streak.count > PICKUP_LOOP_REPEAT_THRESHOLD
-            {
+            .extract_if(.., |&(_, id), _| ids.binary_search(&id).is_ok());
+        for ((player_id, item_id), streak) in matched {
+            if streak.count > PICKUP_LOOP_REPEAT_THRESHOLD {
                 self.anomalies.push(PickupLoopAnomaly {
-                    player_id: key.0,
-                    item_id: key.1,
+                    player_id,
+                    item_id,
                     repeat_count: streak.count,
                     first_delta_us: streak.first_delta_us,
                     last_delta_us: streak.last_delta_us,
@@ -512,51 +507,87 @@ fn parse_item_tx_request(payload: &[u8]) -> Option<(u8, i16, i32)> {
     Some((state, player_id, i32::from_be_bytes(arr)))
 }
 
-fn container_id_wire_len(type_byte: u8) -> Option<usize> {
-    match type_byte {
-        0x00 => Some(1),
-        0x01 => Some(12),
-        0x04 => Some(14),
-        0x07 => Some(3),
-        _ => None,
-    }
+fn container_id_wire_len(payload: &[u8]) -> Option<usize> {
+    let type_byte = *payload.get(3)?;
+    let cid_len = match type_byte {
+        0x00 => 1,
+        0x01 | 0x03 => 12,
+        0x02 | 0x04 | 0x06 => 14,
+        0x05 => 18,
+        0x07 => 3,
+        0x08 => 7,
+        0x09 => {
+            let coordinate_count = usize::from(*payload.get(3 + 10)?);
+            if coordinate_count > 127 {
+                return None;
+            }
+            11usize.checked_add(coordinate_count.checked_mul(8)?)?
+        }
+        _ => return None,
+    };
+    let cid_end = 3usize.checked_add(cid_len)?;
+    payload.get(3..cid_end)?;
+    Some(cid_len)
 }
 
-fn parse_remove_container_item_ids(payload: &[u8]) -> Vec<i32> {
-    let Some(&type_byte) = payload.get(3) else {
-        return Vec::new();
-    };
-    let Some(cid_len) = container_id_wire_len(type_byte) else {
-        return Vec::new();
-    };
-    let count_pos = 3 + cid_len;
-    let Some(count_bytes) = payload.get(count_pos..count_pos + 2) else {
-        return Vec::new();
-    };
-    let Ok(count_arr) = <[u8; 2]>::try_from(count_bytes) else {
-        return Vec::new();
-    };
-    let count = usize::from(u16::from_be_bytes(count_arr));
-    let ids_start = count_pos + 2;
-    let Some(ids_bytes) = payload.get(ids_start..) else {
-        return Vec::new();
-    };
-    let max_entries = (ids_bytes.len() / 4).min(count).min(1024);
-    let mut ids = Vec::with_capacity(max_entries);
-    for idx in 0..max_entries {
-        let off = idx * 4;
-        if let Some(chunk) = ids_bytes.get(off..off + 4)
-            && let Ok(arr) = <[u8; 4]>::try_from(chunk)
-        {
-            ids.push(i32::from_be_bytes(arr));
+fn container_entries(payload: &[u8]) -> Option<(usize, &[u8])> {
+    let offset = 3 + container_id_wire_len(payload)?;
+    let (count, entries) = payload.get(offset..)?.split_first_chunk::<2>()?;
+    let count = usize::from(u16::from_be_bytes(*count));
+    (1..=MAX_CONTAINER_ITEM_IDS)
+        .contains(&count)
+        .then_some((count, entries))
+}
+
+fn positive_i32(bytes: &[u8; 4]) -> Option<i32> {
+    let value = i32::from_be_bytes(*bytes);
+    (value > 0).then_some(value)
+}
+
+fn parse_remove_container_item_ids(payload: &[u8]) -> Option<Vec<i32>> {
+    let (count, bytes) = container_entries(payload)?;
+    let (ids, trailing) = bytes.as_chunks::<4>();
+    if ids.len() != count || !trailing.is_empty() {
+        return None;
+    }
+    ids.iter().map(positive_i32).collect()
+}
+
+fn take_positive_size(bytes: &mut &[u8]) -> Option<usize> {
+    let (size, rest) = bytes.split_first_chunk()?;
+    let size = usize::try_from(positive_i32(size)?).ok()?;
+    *bytes = rest;
+    Some(size)
+}
+
+fn parse_add_container_item_ids(payload: &[u8]) -> Option<Vec<i32>> {
+    let (groups, mut bytes) = container_entries(payload)?;
+    // Each group needs two i32 sizes and at least eight bytes of InventoryItem.
+    if groups > bytes.len() / 16 {
+        return None;
+    }
+    let mut ids = Vec::with_capacity(groups);
+    for _ in 0..groups {
+        let multiplicity = take_positive_size(&mut bytes)?;
+        let item_len = take_positive_size(&mut bytes)?;
+        if ids.len().checked_add(multiplicity)? > MAX_CONTAINER_ITEM_IDS || item_len < 8 {
+            return None;
+        }
+
+        // Stack IDs follow the entire length-delimited item, including its class fields.
+        let item = bytes.split_off(..item_len)?;
+        let stack_ids = bytes.split_off(..(multiplicity - 1) * 4)?;
+        let (registry_id, rest) = item.split_first_chunk::<2>()?;
+        let (&reserved, rest) = rest.split_first()?;
+        if i16::from_be_bytes(*registry_id) < 0 || reserved != 0xff {
+            return None;
+        }
+        ids.push(positive_i32(rest.first_chunk()?)?);
+        for id in stack_ids.as_chunks::<4>().0 {
+            ids.push(positive_i32(id)?);
         }
     }
-    ids
-}
-
-fn slice_contains_i32_be(haystack: &[u8], value: i32) -> bool {
-    let needle = value.to_be_bytes();
-    haystack.windows(4).any(|w| w == needle)
+    bytes.is_empty().then_some(ids)
 }
 
 #[cfg(test)]
@@ -615,12 +646,330 @@ mod tests {
         pz(PZ_ITEM_TRANSACTION, &body)
     }
 
-    fn remove_item_s2c(item_id: i32) -> Vec<u8> {
-        let mut body = Vec::new();
-        body.extend_from_slice(&[0x07, 0x00, 0x00]); // PlayerInventory ContainerID (3B)
-        body.extend_from_slice(&1u16.to_be_bytes());
-        body.extend_from_slice(&item_id.to_be_bytes());
+    fn remove_items_s2c(item_ids: &[i32]) -> Vec<u8> {
+        let mut body = vec![0x07, 0, 0]; // PlayerInventory
+        body.extend_from_slice(&(item_ids.len() as u16).to_be_bytes());
+        for id in item_ids {
+            body.extend_from_slice(&id.to_be_bytes());
+        }
         pz(PZ_REMOVE_ITEM_FROM_CONTAINER, &body)
+    }
+
+    fn append_add_group(
+        body: &mut Vec<u8>,
+        registry_id: i16,
+        item_id: i32,
+        fields: &[u8],
+        stack_ids: &[i32],
+    ) {
+        body.extend_from_slice(&(1 + stack_ids.len() as i32).to_be_bytes());
+        body.extend_from_slice(&(7 + fields.len() as i32).to_be_bytes());
+        body.extend_from_slice(&registry_id.to_be_bytes());
+        body.push(0xff);
+        body.extend_from_slice(&item_id.to_be_bytes());
+        body.extend_from_slice(fields);
+        for id in stack_ids {
+            body.extend_from_slice(&id.to_be_bytes());
+        }
+    }
+
+    fn add_item_s2c(item_id: i32) -> Vec<u8> {
+        let mut body = vec![0x07, 0, 0, 0, 1]; // PlayerInventory, one group
+        append_add_group(&mut body, 1, item_id, &[0], &[]);
+        pz(PZ_ADD_ITEM_TO_CONTAINER, &body)
+    }
+
+    fn stacked_add_s2c() -> Vec<u8> {
+        // Same two items as the protocol's stack_ids_follow_the_length_delimited_item.
+        let mut body = vec![0x00, 0, 2]; // World sync, two groups
+        let fields = [0x40, 2, 0, 0x20, 0, 0, 0, 0, 0];
+        let with_condition = [0x44, 10, 2, 0, 0x20, 0, 0, 0, 0, 0];
+        append_add_group(&mut body, 1, 25, &fields, &[26, 27]);
+        append_add_group(&mut body, 2, 30, &with_condition, &[]);
+        pz(PZ_ADD_ITEM_TO_CONTAINER, &body)
+    }
+
+    #[test]
+    fn parses_fixed_and_variable_container_id_lengths_with_bounds_checks() {
+        for (kind, len) in [
+            (0x00, 1),
+            (0x01, 12),
+            (0x02, 14),
+            (0x03, 12),
+            (0x04, 14),
+            (0x05, 18),
+            (0x06, 14),
+            (0x07, 3),
+            (0x08, 7),
+        ] {
+            let mut packet = pz(PZ_REMOVE_ITEM_FROM_CONTAINER, &[kind]);
+            packet.resize(3 + len, 0);
+            assert_eq!(container_id_wire_len(&packet), Some(len), "kind {kind:#x}");
+            packet.pop();
+            assert_eq!(container_id_wire_len(&packet), None, "kind {kind:#x}");
+        }
+
+        let mut floor = vec![ID_USER_PACKET_ENUM, 0x00, 0x7E, 0x09];
+        floor.resize(3 + 11, 0);
+        floor[3 + 10] = 2;
+        assert_eq!(container_id_wire_len(&floor), None);
+        floor.resize(3 + 11 + 2 * 8, 0);
+        assert_eq!(container_id_wire_len(&floor), Some(27));
+        floor.truncate(3 + 11 + 2 * 8 - 1);
+        assert_eq!(container_id_wire_len(&floor), None);
+    }
+
+    #[test]
+    fn floor_accepts_127_coordinates_but_rejects_a_fully_present_128th() {
+        for count in [127u8, 128] {
+            let mut body = vec![0x09];
+            body.resize(11 + usize::from(count) * 8, 0);
+            body[10] = count;
+            body.extend_from_slice(&1u16.to_be_bytes());
+            body.extend_from_slice(&25i32.to_be_bytes());
+            let packet = pz(PZ_REMOVE_ITEM_FROM_CONTAINER, &body);
+            assert_eq!(
+                parse_remove_container_item_ids(&packet),
+                (count == 127).then_some(vec![25])
+            );
+        }
+    }
+
+    #[test]
+    fn parses_item_ids_only_from_counted_container_item_records() {
+        let item_id = 0x695B_F810i32;
+        assert_eq!(
+            parse_remove_container_item_ids(&remove_items_s2c(&[item_id, 25])),
+            Some(vec![item_id, 25])
+        );
+        assert_eq!(
+            parse_add_container_item_ids(&add_item_s2c(item_id)),
+            Some(vec![item_id])
+        );
+    }
+
+    #[test]
+    fn stack_ids_follow_the_length_delimited_item() {
+        assert_eq!(
+            parse_add_container_item_ids(&stacked_add_s2c()),
+            Some(vec![25, 26, 27, 30])
+        );
+    }
+
+    #[test]
+    fn rejects_empty_lists_and_flat_ids_in_add() {
+        assert_eq!(
+            parse_remove_container_item_ids(&remove_items_s2c(&[])),
+            None
+        );
+        let empty = pz(PZ_ADD_ITEM_TO_CONTAINER, &[0, 0, 0]);
+        assert_eq!(parse_add_container_item_ids(&empty), None);
+        let flat = pz(PZ_ADD_ITEM_TO_CONTAINER, &[0, 0, 1, 0, 0, 0, 25]);
+        assert_eq!(parse_add_container_item_ids(&flat), None);
+    }
+
+    #[test]
+    fn rejects_negative_registry_ids_and_invalid_reserved_bytes() {
+        for header in [[0xff, 0xff, 0xff], [0, 1, 0]] {
+            let mut packet = add_item_s2c(25);
+            packet[16..19].copy_from_slice(&header);
+            assert_eq!(parse_add_container_item_ids(&packet), None);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_add_sizes_and_missing_stack_ids() {
+        // The player container and group count end at byte 8 of the framed packet.
+        for multiplicity in [-1i32, 0, 2, i32::MAX] {
+            let mut packet = add_item_s2c(25);
+            packet[8..12].copy_from_slice(&multiplicity.to_be_bytes());
+            assert_eq!(
+                parse_add_container_item_ids(&packet),
+                None,
+                "multiplicity {multiplicity}"
+            );
+        }
+        for len in [-1i32, 0, 7, 9, i32::MAX] {
+            let mut packet = add_item_s2c(25);
+            packet[12..16].copy_from_slice(&len.to_be_bytes());
+            assert_eq!(parse_add_container_item_ids(&packet), None, "length {len}");
+        }
+    }
+
+    #[test]
+    fn rejects_truncation_and_trailing_bytes_in_both_formats() {
+        let mut add = stacked_add_s2c();
+        for end in 0..add.len() {
+            assert_eq!(
+                parse_add_container_item_ids(&add[..end]),
+                None,
+                "Add at {end}"
+            );
+        }
+        add.push(0);
+        assert_eq!(parse_add_container_item_ids(&add), None);
+
+        let mut remove = remove_items_s2c(&[25]);
+        for end in 0..remove.len() {
+            assert_eq!(
+                parse_remove_container_item_ids(&remove[..end]),
+                None,
+                "Remove at {end}"
+            );
+        }
+        remove.push(0);
+        assert_eq!(parse_remove_container_item_ids(&remove), None);
+    }
+
+    #[test]
+    fn rejects_nonpositive_primary_stack_and_removed_ids() {
+        for id in [0, -1] {
+            assert_eq!(parse_add_container_item_ids(&add_item_s2c(id)), None);
+            let mut add = vec![0, 0, 1];
+            append_add_group(&mut add, 1, 25, &[0], &[26, id]);
+            assert_eq!(
+                parse_add_container_item_ids(&pz(PZ_ADD_ITEM_TO_CONTAINER, &add)),
+                None
+            );
+
+            let remove = remove_items_s2c(&[25, id]);
+            assert_eq!(parse_remove_container_item_ids(&remove), None);
+        }
+    }
+
+    #[test]
+    fn limits_total_ids_across_add_groups_and_remove_entries() {
+        for count in [MAX_CONTAINER_ITEM_IDS, MAX_CONTAINER_ITEM_IDS + 1] {
+            let expected = (count == MAX_CONTAINER_ITEM_IDS).then_some(count);
+            let mut add = vec![0, 0, 2];
+            append_add_group(&mut add, 1, 25, &[0], &vec![26; count - 2]);
+            append_add_group(&mut add, 2, 30, &[0], &[]);
+            let added = parse_add_container_item_ids(&pz(PZ_ADD_ITEM_TO_CONTAINER, &add));
+            assert_eq!(added.map(|ids| ids.len()), expected);
+
+            let removed = parse_remove_container_item_ids(&remove_items_s2c(&vec![25; count]));
+            assert_eq!(removed.map(|ids| ids.len()), expected);
+        }
+    }
+
+    #[test]
+    fn add_alone_resolves_only_primary_and_stack_ids() {
+        let mut collector = M1AuditCollector::default();
+        for id in [3, 16, 25, 26, 27, 30] {
+            collector.record_pz_packet(
+                PacketDirection::ClientToServer,
+                PZ_ITEM_TRANSACTION,
+                100,
+                &item_tx_c2s(1, 7, id),
+            );
+        }
+        collector.record_pz_packet(
+            PacketDirection::ServerToClient,
+            PZ_ADD_ITEM_TO_CONTAINER,
+            200,
+            &stacked_add_s2c(),
+        );
+        assert_eq!(
+            collector
+                .pending_item_txs
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            [(7, 3), (7, 16)]
+        );
+    }
+
+    #[test]
+    fn malformed_later_add_group_and_trailing_remove_leave_streak_pending() {
+        let mut collector = M1AuditCollector::default();
+        for tx in 1..=4 {
+            collector.record_pz_packet(
+                PacketDirection::ClientToServer,
+                PZ_ITEM_TRANSACTION,
+                u64::from(tx),
+                &item_tx_c2s(tx, 7, 25),
+            );
+        }
+        let mut add = vec![0, 0, 2];
+        append_add_group(&mut add, 1, 25, &[0], &[26]);
+        append_add_group(&mut add, 2, 30, &[], &[]); // Seven-byte item, missing flags.
+        collector.record_pz_packet(
+            PacketDirection::ServerToClient,
+            PZ_ADD_ITEM_TO_CONTAINER,
+            5,
+            &pz(PZ_ADD_ITEM_TO_CONTAINER, &add),
+        );
+        let mut remove = remove_items_s2c(&[25]);
+        remove.push(0);
+        collector.record_pz_packet(
+            PacketDirection::ServerToClient,
+            PZ_REMOVE_ITEM_FROM_CONTAINER,
+            6,
+            &remove,
+        );
+        assert_eq!(
+            collector.pending_item_txs.get(&(7, 25)).map(|tx| tx.count),
+            Some(4)
+        );
+        assert!(collector.anomalies.is_empty());
+
+        collector.record_pz_packet(
+            PacketDirection::ServerToClient,
+            PZ_REMOVE_ITEM_FROM_CONTAINER,
+            7,
+            &remove_items_s2c(&[42, 25]),
+        );
+        assert!(collector.pending_item_txs.is_empty());
+        assert_eq!(collector.anomalies.len(), 1);
+    }
+
+    #[test]
+    fn ignores_item_id_bytes_in_container_coordinates() {
+        let remove_item_id = 0x1122_3344i32;
+        let add_item_id = 0x5566_7788i32;
+        let mut remove_body = vec![0x02];
+        remove_body.extend_from_slice(&remove_item_id.to_be_bytes());
+        remove_body.extend_from_slice(&[0; 9]); // Remaining WorldObject ContainerID bytes.
+        remove_body.extend_from_slice(&1u16.to_be_bytes());
+        remove_body.extend_from_slice(&25i32.to_be_bytes());
+        let mut add_body = vec![0x02];
+        add_body.extend_from_slice(&add_item_id.to_be_bytes());
+        add_body.extend_from_slice(&[0; 9]); // Remaining WorldObject ContainerID bytes.
+        add_body.extend_from_slice(&1u16.to_be_bytes());
+        append_add_group(&mut add_body, 1, 30, &[0], &[]);
+
+        let mut collector = M1AuditCollector::default();
+        collector.record_pz_packet(
+            PacketDirection::ClientToServer,
+            PZ_ITEM_TRANSACTION,
+            100,
+            &item_tx_c2s(1, 7, remove_item_id),
+        );
+        collector.record_pz_packet(
+            PacketDirection::ServerToClient,
+            PZ_REMOVE_ITEM_FROM_CONTAINER,
+            200,
+            &pz(PZ_REMOVE_ITEM_FROM_CONTAINER, &remove_body),
+        );
+        collector.record_pz_packet(
+            PacketDirection::ClientToServer,
+            PZ_ITEM_TRANSACTION,
+            300,
+            &item_tx_c2s(2, 8, add_item_id),
+        );
+        collector.record_pz_packet(
+            PacketDirection::ServerToClient,
+            PZ_ADD_ITEM_TO_CONTAINER,
+            400,
+            &pz(PZ_ADD_ITEM_TO_CONTAINER, &add_body),
+        );
+
+        assert!(
+            collector
+                .pending_item_txs
+                .contains_key(&(7, remove_item_id))
+        );
+        assert!(collector.pending_item_txs.contains_key(&(8, add_item_id)));
     }
 
     fn write_test_capture(tag: &str, records: &[(u64, PacketDirection, Vec<u8>)]) -> PathBuf {
@@ -674,8 +1023,6 @@ mod tests {
         };
 
         let item_id = 0x695B_F810i32;
-        let mut add_body = vec![0x07, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01];
-        add_body.extend_from_slice(&item_id.to_be_bytes());
 
         let records = vec![
             (
@@ -850,12 +1197,12 @@ mod tests {
             (
                 240,
                 PacketDirection::ServerToClient,
-                next_s(remove_item_s2c(item_id)),
+                next_s(remove_items_s2c(&[item_id])),
             ),
             (
                 250,
                 PacketDirection::ServerToClient,
-                next_s(pz(PZ_ADD_ITEM_TO_CONTAINER, &add_body)),
+                next_s(add_item_s2c(item_id)),
             ),
         ];
 
