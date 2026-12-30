@@ -7,6 +7,11 @@ use std::path::{Path, PathBuf};
 
 use barricade_core::{CHUNK_SIZE_SQUARES, CHUNKS_PER_CELL, CellCoord, ChunkCoord, SquareCoord};
 
+use crate::binary::{read_i32_be, read_i64_be, read_u8, read_u16_be, read_u64_be};
+use crate::chunk_verify::{
+    VerifiedObjectCounts, verify_chunk_footer_v253, verify_chunk_header_v253,
+    verify_iso_object_v253, verify_square_erosion, verify_square_secondary_v253,
+};
 use crate::error::FormatError;
 use crate::lotpack::{
     ExtractedContainer, ExtractedDoor, ExtractedLightSwitch, ExtractedRoom, ExtractedStove,
@@ -41,34 +46,27 @@ const ISO_OBJ_FLAG_NORMAL: u8 = 0x00;
 const ISO_OBJ_FLAG_SPECIAL: u8 = 0x02;
 
 const ISO_CLASS_OBJECT: u8 = 0x00;
-const ISO_CLASS_CURTAIN: u8 = 0x08;
 const ISO_CLASS_STOVE: u8 = 0x10;
 const ISO_CLASS_DOOR: u8 = 0x11;
 const ISO_CLASS_WINDOW: u8 = 0x1A;
 const ISO_CLASS_TREE: u8 = 0x1C;
 const ISO_CLASS_LIGHT_SWITCH: u8 = 0x1D;
-const ISO_CLASS_WINDOW_FRAME: u8 = 0x29;
 
 const ISO_SQUARE_BIT_1_OBJ: u8 = 0x11;
 const ISO_SQUARE_BIT_2_OBJ: u8 = 0x13;
 const ISO_SQUARE_BIT_3_OBJ: u8 = 0x15;
 const ISO_SQUARE_BIT_N_OBJ: u8 = 0x19;
+const ISO_SQUARE_BIT_HAVE_ROOF: u8 = 0x20;
+const ISO_SQUARE_BIT_SECONDARY: u8 = 0x40;
 
 const OBJ_BH_ATTACHED_LIST: u8 = 0x01;
 const OBJ_BH_ATTACHED_SINGLE: u8 = 0x03;
-const OBJ_BH_NAME_FLAGS: u8 = 0x04;
-const OBJ_BH_NO_FREE_SPACE: u8 = 0x10;
 const OBJ_BH_OUTLINE: u8 = 0x20;
 const OBJ_BH_EXTENDED: u8 = 0x40;
 
 const OBJ_EXT_CONTAINERS: u16 = 0x0002;
-const OBJ_EXT_KEY_ID: u16 = 0x0010;
-const OBJ_EXT_RENDER_OFFSET: u16 = 0x0080;
-const OBJ_EXT_FLAG_0100: u16 = 0x0100;
-const OBJ_EXT_GAME_ENTITY: u16 = 0x1000;
 
 const ATTACH_COPY_TARGET_ALPHA: u8 = 0x08;
-const ATTACH_HAS_ALPHA_F32: u8 = 0x10;
 
 const WINDOW_DEFAULT_HEALTH: i32 = 50;
 
@@ -163,7 +161,9 @@ struct SerializedSquareObject {
     attachments: Vec<i32>,
     containers: Vec<(String, i32)>,
     is_solid_floor: bool,
+    is_block_rain: bool,
     is_diamond_floor: bool,
+    is_countertop_attach: bool,
     wall_edges: u8,
 }
 
@@ -246,7 +246,9 @@ pub fn build_flat_chunk_42_23(
                     attachments: Vec::new(),
                     containers: Vec::new(),
                     is_solid_floor: true,
+                    is_block_rain: false,
                     is_diamond_floor: false,
+                    is_countertop_attach: false,
                     wall_edges: 0,
                 }],
             );
@@ -388,6 +390,12 @@ pub fn synthesize_chunk_42_23_with_tiles(
                 {
                     parent.attachments.push(def.sprite_id);
                     continue;
+                } else if def.is_countertop
+                    && let Some(parent) = objects.iter_mut().rev().find(|o| o.is_countertop_attach)
+                    && parent.attachments.len() < usize::from(u8::MAX)
+                {
+                    parent.attachments.push(def.sprite_id);
+                    continue;
                 }
 
                 let diamond_floor = def.is_diamond_floor && !def.is_transparent_floor;
@@ -474,7 +482,9 @@ pub fn synthesize_chunk_42_23_with_tiles(
                     attachments: Vec::new(),
                     containers: slots,
                     is_solid_floor: def.is_solid_floor,
+                    is_block_rain: def.is_block_rain,
                     is_diamond_floor: diamond_floor,
+                    is_countertop_attach: def.is_countertop_attach,
                     wall_edges: def.wall_edges,
                 });
                 continue;
@@ -487,7 +497,9 @@ pub fn synthesize_chunk_42_23_with_tiles(
                 attachments: Vec::new(),
                 containers: Vec::new(),
                 is_solid_floor: false,
+                is_block_rain: false,
                 is_diamond_floor: false,
+                is_countertop_attach: false,
                 wall_edges: 0,
             });
         }
@@ -645,10 +657,15 @@ fn encode_iso_chunk_v253(
     for row in columns {
         for level_map in row {
             let mut z_mask = 0u64;
+            let mut highest_rain_blocker: Option<i8> = None;
             for (&z, objs) in level_map {
                 if !objs.is_empty() && SquareCoord::is_valid_z(z) {
                     let bit = (i32::from(z) + 32) as u32;
                     z_mask |= 1u64 << bit;
+                    if objs.iter().any(|o| o.is_solid_floor || o.is_block_rain) {
+                        highest_rain_blocker =
+                            Some(highest_rain_blocker.map_or(z, |prev| prev.max(z)));
+                    }
                 }
             }
             raw.extend_from_slice(&z_mask.to_be_bytes());
@@ -661,11 +678,16 @@ fn encode_iso_chunk_v253(
                 // Square erosion flag: 0x00 = uninitialized (1 byte, zero extra fields).
                 raw.push(0x00);
 
-                // IsoGridSquare BitHeader object count encoding.
+                // IsoGridSquare BitHeader object count + overlayDone (0x10) + haveRoof (0x20).
+                let roof_flag = if highest_rain_blocker.is_some_and(|top| z < top) {
+                    ISO_SQUARE_BIT_HAVE_ROOF
+                } else {
+                    0x00
+                };
                 match objs.len() {
-                    1 => raw.push(ISO_SQUARE_BIT_1_OBJ),
-                    2 => raw.push(ISO_SQUARE_BIT_2_OBJ),
-                    3 => raw.push(ISO_SQUARE_BIT_3_OBJ),
+                    1 => raw.push(ISO_SQUARE_BIT_1_OBJ | roof_flag),
+                    2 => raw.push(ISO_SQUARE_BIT_2_OBJ | roof_flag),
+                    3 => raw.push(ISO_SQUARE_BIT_3_OBJ | roof_flag),
                     n => {
                         let count_u16 =
                             u16::try_from(n).map_err(|_| FormatError::LimitExceeded {
@@ -673,7 +695,7 @@ fn encode_iso_chunk_v253(
                                 len: n,
                                 max: usize::from(u16::MAX),
                             })?;
-                        raw.push(ISO_SQUARE_BIT_N_OBJ);
+                        raw.push(ISO_SQUARE_BIT_N_OBJ | roof_flag);
                         raw.extend_from_slice(&count_u16.to_be_bytes());
                     }
                 }
@@ -682,7 +704,7 @@ fn encode_iso_chunk_v253(
                     write_iso_object_v253(&mut raw, obj)?;
                 }
 
-                // IsoGridSquare trailer bitheader (0x00 = no staticMovingObjects / modData / overlays).
+                // IsoGridSquare visibility byte (0x00 in multiplayer).
                 raw.push(0x00);
             }
         }
@@ -691,13 +713,14 @@ fn encode_iso_chunk_v253(
     // 4. 28-byte IsoChunk WorldVersion 253 trailer.
     raw.push(0x01); // erosion.init = true
     raw.extend_from_slice(&0i32.to_be_bytes()); // eTickStamp
-    raw.extend_from_slice(&0i32.to_be_bytes()); // eHaveSpawned
+    raw.extend_from_slice(&0i32.to_be_bytes()); // epoch
     raw.extend_from_slice(&0.5f32.to_be_bytes()); // moisture
     raw.extend_from_slice(&0.5f32.to_be_bytes()); // minerals
-    raw.push(0x00); // epoch
-    raw.extend_from_slice(&0i32.to_be_bytes()); // soil
-    raw.extend_from_slice(&(-1i32).to_be_bytes()); // sentinel
-    raw.extend_from_slice(&0u16.to_be_bytes()); // extra trailer entry count = 0
+    raw.push(0x00); // soil
+    raw.extend_from_slice(&0i16.to_be_bytes()); // generator count = 0
+    raw.extend_from_slice(&0i16.to_be_bytes()); // vehicle count = 0
+    raw.extend_from_slice(&(-1i32).to_be_bytes()); // lootRespawnHour = -1
+    raw.extend_from_slice(&0i16.to_be_bytes()); // spawnedRoom count = 0
 
     // 5. Patch total_len and IEEE CRC-32 over raw[17..].
     let total_len = i32::try_from(raw.len()).map_err(|_| FormatError::LimitExceeded {
@@ -925,7 +948,13 @@ pub fn verify_iso_chunk_42_23(raw: &[u8]) -> Result<ChunkVerifyStats, FormatErro
     }
 
     let mut cursor = 0usize;
-    let _outer_flags = read_u8_be(raw, &mut cursor, "iso chunk outer flags")?;
+    let debug_save = read_u8(raw, &mut cursor, "iso chunk debug flag")?;
+    if debug_save != 0x00 {
+        return Err(FormatError::InvalidLayout {
+            context: "iso chunk",
+            message: format!("unsupported debug save flag 0x{debug_save:02x}"),
+        });
+    }
     let world_version = read_i32_be(raw, &mut cursor, "iso chunk world_version")?;
     if world_version != WORLD_VERSION_42_23 {
         return Err(FormatError::UnsupportedVersion {
@@ -966,40 +995,7 @@ pub fn verify_iso_chunk_42_23(raw: &[u8]) -> Result<ChunkVerifyStats, FormatErro
         });
     }
 
-    // 19+ byte IsoChunk header.
-    let _chunk_flags = read_u8_be(raw, &mut cursor, "iso chunk flags")?;
-    let _neighbor_mask = read_u8_be(raw, &mut cursor, "iso chunk neighbor blend mask")?;
-    let blend_entries = usize::from(read_u8_be(raw, &mut cursor, "iso chunk blend count")?);
-    skip_exact(
-        raw,
-        &mut cursor,
-        blend_entries.saturating_mul(4),
-        "iso chunk blend entries",
-    )?;
-    skip_exact(raw, &mut cursor, 4, "iso chunk header constants")?;
-
-    let max_level = read_i32_be(raw, &mut cursor, "iso chunk max_level")?;
-    let min_level = read_i32_be(raw, &mut cursor, "iso chunk min_level")?;
-    if !(-32..=31).contains(&min_level) || !(-32..=31).contains(&max_level) || min_level > max_level
-    {
-        return Err(FormatError::InvalidLayout {
-            context: "iso chunk",
-            message: format!(
-                "invalid vertical bounds min_level={min_level}, max_level={max_level}"
-            ),
-        });
-    }
-    let splat_count_raw = read_i32_be(raw, &mut cursor, "iso chunk floor blood splat count")?;
-    let splat_count = usize::try_from(splat_count_raw).map_err(|_| FormatError::InvalidLayout {
-        context: "iso chunk",
-        message: format!("negative floor blood splat count {splat_count_raw}"),
-    })?;
-    if splat_count > 0 {
-        return Err(FormatError::InvalidLayout {
-            context: "iso chunk",
-            message: format!("unsupported non-zero floor blood splat count {splat_count}"),
-        });
-    }
+    let (min_level, max_level) = verify_chunk_header_v253(raw, &mut cursor)?;
 
     let mut stats = ChunkVerifyStats {
         world_version,
@@ -1009,6 +1005,7 @@ pub fn verify_iso_chunk_42_23(raw: &[u8]) -> Result<ChunkVerifyStats, FormatErro
         max_level,
         ..ChunkVerifyStats::default()
     };
+    let mut obj_counts = VerifiedObjectCounts::default();
 
     // 64 square columns (8x8, X-major, Y-minor).
     for _col in 0..64 {
@@ -1027,7 +1024,13 @@ pub fn verify_iso_chunk_42_23(raw: &[u8]) -> Result<ChunkVerifyStats, FormatErro
             stats.populated_squares += 1;
             verify_square_erosion(raw, &mut cursor)?;
 
-            let sq_bh = read_u8_be(raw, &mut cursor, "square bitheader")?;
+            let sq_bh = read_u8(raw, &mut cursor, "square bitheader")?;
+            if (sq_bh & 0x80) != 0 {
+                return Err(FormatError::InvalidLayout {
+                    context: "iso square",
+                    message: format!("unsupported square bitheader 0x{sq_bh:02x}"),
+                });
+            }
             let obj_count: usize = match sq_bh & 0x0F {
                 0x00 => 0,
                 0x01 => 1,
@@ -1044,458 +1047,31 @@ pub fn verify_iso_chunk_42_23(raw: &[u8]) -> Result<ChunkVerifyStats, FormatErro
 
             for _ in 0..obj_count {
                 stats.total_objects += 1;
-                verify_iso_object_v253(raw, &mut cursor, &mut stats)?;
+                verify_iso_object_v253(raw, &mut cursor, &mut obj_counts)?;
             }
 
-            let sq_trailer = read_u8_be(raw, &mut cursor, "square trailer")?;
-            if sq_trailer != 0x00 {
+            if (sq_bh & ISO_SQUARE_BIT_SECONDARY) != 0 {
+                verify_square_secondary_v253(raw, &mut cursor)?;
+            }
+
+            let visibility = read_u8(raw, &mut cursor, "square visibility")?;
+            if visibility > 0x0F {
                 return Err(FormatError::InvalidLayout {
                     context: "iso square",
-                    message: format!("unsupported non-zero square trailer 0x{sq_trailer:02x}"),
+                    message: format!("unsupported square visibility 0x{visibility:02x}"),
                 });
             }
         }
     }
 
-    // Trailing IsoChunk footer (28 bytes standard when erosion_init == 1 and extra_count == 0).
-    let trailer_start = cursor;
-    let erosion_init = read_u8_be(raw, &mut cursor, "chunk trailer erosion_init")?;
-    match erosion_init {
-        0x01 => skip_exact(raw, &mut cursor, 21, "chunk trailer erosion data")?,
-        0x00 => skip_exact(raw, &mut cursor, 4, "chunk trailer minimal header")?,
-        other => {
-            return Err(FormatError::InvalidLayout {
-                context: "iso chunk trailer",
-                message: format!("invalid erosion_init byte 0x{other:02x}"),
-            });
-        }
-    }
-    let _sentinel = read_i32_be(raw, &mut cursor, "chunk trailer sentinel")?;
-    let extra_count = usize::from(read_u16_be(raw, &mut cursor, "chunk trailer extra_count")?);
-    if extra_count > 0 {
-        skip_exact(
-            raw,
-            &mut cursor,
-            extra_count.saturating_mul(8),
-            "chunk trailer spawned rooms",
-        )?;
-    }
-    if cursor != raw.len() {
-        return Err(FormatError::InvalidLayout {
-            context: "iso chunk trailer",
-            message: format!(
-                "trailing {} unconsumed bytes after chunk footer",
-                raw.len().saturating_sub(cursor)
-            ),
-        });
-    }
-    stats.trailer_len = raw.len().saturating_sub(trailer_start);
-
+    stats.door_count = obj_counts.door_count;
+    stats.window_count = obj_counts.window_count;
+    stats.stove_count = obj_counts.stove_count;
+    stats.light_switch_count = obj_counts.light_switch_count;
+    stats.container_count = obj_counts.container_count;
+    stats.tree_count = obj_counts.tree_count;
+    stats.trailer_len = verify_chunk_footer_v253(raw, &mut cursor)?;
     Ok(stats)
-}
-
-fn verify_square_erosion(raw: &[u8], cursor: &mut usize) -> Result<(), FormatError> {
-    let ef = read_u8_be(raw, cursor, "square erosion flags")?;
-    if ef == 0x00 {
-        return Ok(());
-    }
-    if (ef & 0x01) == 0 {
-        return Err(FormatError::InvalidLayout {
-            context: "square erosion",
-            message: format!("unsupported erosion flags 0x{ef:02x}"),
-        });
-    }
-    // noiseMainByte + magicNumByte + soil
-    skip_exact(raw, cursor, 3, "square erosion base")?;
-    let region_count = match ef & !0x03 {
-        0x00 => 0usize,
-        0x04 => 1,
-        0x08 => 2,
-        0x0C => 3,
-        other => {
-            return Err(FormatError::InvalidLayout {
-                context: "square erosion",
-                message: format!("unsupported erosion region mask 0x{other:02x}"),
-            });
-        }
-    };
-    for _ in 0..region_count {
-        let region_id = read_u8_be(raw, cursor, "erosion region_id")?;
-        let cat_id = read_u8_be(raw, cursor, "erosion category_id")?;
-        match (region_id, cat_id) {
-            (0, 0) => {
-                let _b0 = read_u8_be(raw, cursor, "erosion tree header b0")?;
-                let b1 = read_u8_be(raw, cursor, "erosion tree header b1")?;
-                let extra = if (b1 & 0x80) != 0 { 5 } else { 4 };
-                skip_exact(raw, cursor, extra, "erosion tree payload")?;
-            }
-            (0, 1) => skip_exact(raw, cursor, 6, "erosion bush payload")?,
-            (0, 2) => skip_exact(raw, cursor, 5, "erosion plants payload")?,
-            (0, 3) => skip_exact(raw, cursor, 7, "erosion grass payload")?,
-            (1 | 2, 0) => skip_exact(raw, cursor, 11, "erosion cracks payload")?,
-            (2, 1) => skip_exact(raw, cursor, 14, "erosion vines payload")?,
-            (3, 0) => skip_exact(raw, cursor, 3, "erosion flowerbed payload")?,
-            _ => {
-                return Err(FormatError::InvalidLayout {
-                    context: "square erosion",
-                    message: format!("unsupported erosion category ({region_id}, {cat_id})"),
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-fn verify_iso_object_v253(
-    raw: &[u8],
-    cursor: &mut usize,
-    stats: &mut ChunkVerifyStats,
-) -> Result<(), FormatError> {
-    let _obj_flags = read_u8_be(raw, cursor, "object flags")?;
-    let serialize = read_u8_be(raw, cursor, "object serialize flag")?;
-    if serialize != 0x01 {
-        return Err(FormatError::InvalidLayout {
-            context: "iso object",
-            message: format!("expected serialize=0x01, got 0x{serialize:02x}"),
-        });
-    }
-    let class_id = read_u8_be(raw, cursor, "object class_id")?;
-    let _sprite_id = read_i32_be(raw, cursor, "object sprite_id")?;
-    let obh = read_u8_be(raw, cursor, "object bit_header")?;
-
-    let known_obh_mask = OBJ_BH_ATTACHED_SINGLE
-        | OBJ_BH_NAME_FLAGS
-        | OBJ_BH_NO_FREE_SPACE
-        | OBJ_BH_OUTLINE
-        | OBJ_BH_EXTENDED;
-    if (obh & !known_obh_mask) != 0 {
-        return Err(FormatError::InvalidLayout {
-            context: "iso object",
-            message: format!("unsupported object bit_header 0x{obh:02x}"),
-        });
-    }
-
-    if (obh & OBJ_BH_ATTACHED_LIST) != 0 {
-        let count = if (obh & 0x02) != 0 {
-            1usize
-        } else {
-            usize::from(read_u8_be(raw, cursor, "attached anim sprite count")?)
-        };
-        for _ in 0..count {
-            let _att_sprite = read_i32_be(raw, cursor, "attached sprite_id")?;
-            let att_flags = read_u8_be(raw, cursor, "attached sprite flags")?;
-            if (att_flags & !(ATTACH_COPY_TARGET_ALPHA | ATTACH_HAS_ALPHA_F32)) != 0 {
-                return Err(FormatError::InvalidLayout {
-                    context: "attached sprite",
-                    message: format!("unsupported attached sprite flags 0x{att_flags:02x}"),
-                });
-            }
-            if (att_flags & ATTACH_HAS_ALPHA_F32) != 0 {
-                skip_exact(raw, cursor, 4, "attached sprite alpha f32")?;
-            }
-        }
-    }
-
-    if (obh & OBJ_BH_NAME_FLAGS) != 0 {
-        let nbh = read_u8_be(raw, cursor, "object name flags bitheader")?;
-        if (nbh & !0x1E) != 0 {
-            return Err(FormatError::InvalidLayout {
-                context: "iso object",
-                message: format!("unsupported name flags bitheader 0x{nbh:02x}"),
-            });
-        }
-        if (nbh & 0x04) != 0 {
-            skip_exact(raw, cursor, 1, "object name sub-flag byte")?;
-        }
-        if (nbh & 0x08) != 0 {
-            skip_string_utf(raw, cursor, "object custom name")?;
-        }
-    }
-
-    if (obh & OBJ_BH_EXTENDED) != 0 {
-        let ext = read_u16_be(raw, cursor, "object extended bitheader")?;
-        let known_ext = OBJ_EXT_CONTAINERS
-            | OBJ_EXT_KEY_ID
-            | OBJ_EXT_RENDER_OFFSET
-            | OBJ_EXT_FLAG_0100
-            | OBJ_EXT_GAME_ENTITY;
-        if (ext & !known_ext) != 0 {
-            return Err(FormatError::InvalidLayout {
-                context: "iso object",
-                message: format!("unsupported extended bitheader 0x{ext:04x}"),
-            });
-        }
-        if (ext & OBJ_EXT_CONTAINERS) != 0 {
-            let cont_count = usize::from(read_u8_be(raw, cursor, "container count")?);
-            for _ in 0..cont_count {
-                verify_item_container_v253(raw, cursor)?;
-                stats.container_count += 1;
-            }
-        }
-        if (ext & OBJ_EXT_KEY_ID) != 0 {
-            let _key_id = read_i32_be(raw, cursor, "object key_id")?;
-        }
-        if (ext & OBJ_EXT_RENDER_OFFSET) != 0 {
-            skip_exact(raw, cursor, 4, "object renderYOffset f32")?;
-        }
-        if (ext & OBJ_EXT_GAME_ENTITY) != 0 {
-            let comp_count = usize::from(read_u8_be(raw, cursor, "game entity component count")?);
-            for _ in 0..comp_count {
-                let comp_len_raw = read_i32_be(raw, cursor, "game entity component len")?;
-                let comp_len =
-                    usize::try_from(comp_len_raw).map_err(|_| FormatError::InvalidLayout {
-                        context: "game entity",
-                        message: format!("negative component length {comp_len_raw}"),
-                    })?;
-                skip_exact(raw, cursor, comp_len, "game entity component payload")?;
-            }
-        }
-    }
-
-    match class_id {
-        ISO_CLASS_OBJECT => {}
-        ISO_CLASS_CURTAIN => skip_exact(raw, cursor, 14, "IsoCurtain payload")?,
-        ISO_CLASS_STOVE => {
-            stats.stove_count += 1;
-            let activated = read_u8_be(raw, cursor, "IsoStove activated")?;
-            let _seconds_timer = read_i32_be(raw, cursor, "IsoStove secondsTimer")?;
-            let _max_temp = read_i32_be(raw, cursor, "IsoStove maxTemperature")?;
-            let first_turn_on = read_u8_be(raw, cursor, "IsoStove firstTurnOn")?;
-            let broken = read_u8_be(raw, cursor, "IsoStove broken")?;
-            if activated > 1 || first_turn_on > 1 || broken > 1 {
-                return Err(FormatError::InvalidLayout {
-                    context: "IsoStove",
-                    message: format!(
-                        "invalid stove flags activated={activated} firstTurnOn={first_turn_on} broken={broken}"
-                    ),
-                });
-            }
-        }
-        ISO_CLASS_DOOR => {
-            stats.door_count += 1;
-            // open(1), locked(1), north(1), health(4), maxHealth(4), closedSprite(4),
-            // openSprite(4), keyId(4), lockedByKey(1), curtainMask(1) = exact 25 bytes.
-            skip_exact(raw, cursor, 25, "IsoDoor payload")?;
-        }
-        ISO_CLASS_WINDOW => {
-            stats.window_count += 1;
-            // open(1), north(1), health(4), locked(1), permaLocked(1), destroyed(1), glassRemoved(1) = 10 bytes
-            skip_exact(raw, cursor, 10, "IsoWindow core payload")?;
-            for _ in 0..4 {
-                let present = read_u8_be(raw, cursor, "IsoWindow sprite present")?;
-                if present != 0 {
-                    let _sid = read_i32_be(raw, cursor, "IsoWindow sprite_id")?;
-                }
-            }
-            let _max_health = read_i32_be(raw, cursor, "IsoWindow maxHealth")?;
-        }
-        ISO_CLASS_TREE => {
-            stats.tree_count += 1;
-            skip_exact(raw, cursor, 2, "IsoTree payload")?;
-        }
-        ISO_CLASS_LIGHT_SWITCH => {
-            stats.light_switch_count += 1;
-            // Exact Build 42.23.0 IsoLightSwitch tail (03-world-chunks-objects.md §3):
-            // B lightRoom, i64 roomId, B activated, B canBeModified,
-            // optional (B useBattery, B hasBattery, B hasBulb, [S bulbItem], 5*f32),
-            // always i64 lastMinuteStamp, i32 bulbBurnMinutes.
-            let light_room = read_u8_be(raw, cursor, "IsoLightSwitch lightRoom")?;
-            let _room_id = read_i64_be(raw, cursor, "IsoLightSwitch roomId")?;
-            let activated = read_u8_be(raw, cursor, "IsoLightSwitch activated")?;
-            let can_mod = read_u8_be(raw, cursor, "IsoLightSwitch canBeModified")?;
-            if light_room > 1 || activated > 1 || can_mod > 1 {
-                return Err(FormatError::InvalidLayout {
-                    context: "IsoLightSwitch",
-                    message: format!(
-                        "invalid lightswitch flags lightRoom={light_room} activated={activated} canBeModified={can_mod}"
-                    ),
-                });
-            }
-            if can_mod != 0 {
-                let use_battery = read_u8_be(raw, cursor, "IsoLightSwitch useBattery")?;
-                let has_battery = read_u8_be(raw, cursor, "IsoLightSwitch hasBattery")?;
-                let has_bulb = read_u8_be(raw, cursor, "IsoLightSwitch hasBulb")?;
-                if use_battery > 1 || has_battery > 1 || has_bulb > 1 {
-                    return Err(FormatError::InvalidLayout {
-                        context: "IsoLightSwitch",
-                        message: format!(
-                            "invalid lightswitch modifiable flags useBattery={use_battery} hasBattery={has_battery} hasBulb={has_bulb}"
-                        ),
-                    });
-                }
-                if has_bulb != 0 {
-                    skip_string_utf(raw, cursor, "IsoLightSwitch bulbItem")?;
-                }
-                skip_exact(raw, cursor, 20, "IsoLightSwitch power/delta/rgb")?;
-            }
-            let _last_minute = read_i64_be(raw, cursor, "IsoLightSwitch lastMinuteStamp")?;
-            let _burn_minutes = read_i32_be(raw, cursor, "IsoLightSwitch bulbBurnMinutes")?;
-        }
-        ISO_CLASS_WINDOW_FRAME => {
-            let _north = read_u8_be(raw, cursor, "IsoWindowFrame north")?;
-        }
-        other => {
-            return Err(FormatError::InvalidLayout {
-                context: "iso object",
-                message: format!("unsupported object class_id 0x{other:02x}"),
-            });
-        }
-    }
-
-    Ok(())
-}
-
-fn verify_item_container_v253(raw: &[u8], cursor: &mut usize) -> Result<(), FormatError> {
-    skip_string_utf(raw, cursor, "ItemContainer type")?;
-    let explored = read_u8_be(raw, cursor, "ItemContainer explored")?;
-    if explored > 1 {
-        return Err(FormatError::InvalidLayout {
-            context: "ItemContainer",
-            message: format!("invalid explored bool 0x{explored:02x}"),
-        });
-    }
-    let group_count = usize::from(read_u16_be(raw, cursor, "ItemContainer group_count")?);
-    for _ in 0..group_count {
-        let instances_raw = read_i32_be(raw, cursor, "ItemContainer group instances")?;
-        let instances = usize::try_from(instances_raw).map_err(|_| FormatError::InvalidLayout {
-            context: "ItemContainer",
-            message: format!("negative item group instance count {instances_raw}"),
-        })?;
-        let item_len_raw = read_i32_be(raw, cursor, "ItemContainer item payload len")?;
-        let item_len = usize::try_from(item_len_raw).map_err(|_| FormatError::InvalidLayout {
-            context: "ItemContainer",
-            message: format!("negative item payload len {item_len_raw}"),
-        })?;
-        skip_exact(raw, cursor, item_len, "ItemContainer item payload")?;
-        if instances > 1 {
-            let extra_ids = instances.saturating_sub(1).saturating_mul(4);
-            skip_exact(raw, cursor, extra_ids, "ItemContainer extra instance IDs")?;
-        }
-    }
-    let has_been_looted = read_u8_be(raw, cursor, "ItemContainer hasBeenLooted")?;
-    if has_been_looted > 1 {
-        return Err(FormatError::InvalidLayout {
-            context: "ItemContainer",
-            message: format!("invalid hasBeenLooted bool 0x{has_been_looted:02x}"),
-        });
-    }
-    let _capacity = read_i32_be(raw, cursor, "ItemContainer capacity")?;
-    Ok(())
-}
-
-fn read_u8_be(bytes: &[u8], cursor: &mut usize, context: &'static str) -> Result<u8, FormatError> {
-    let remaining = bytes.len().saturating_sub(*cursor);
-    let b = *bytes.get(*cursor).ok_or(FormatError::UnexpectedEof {
-        context,
-        needed: 1,
-        remaining,
-    })?;
-    *cursor += 1;
-    Ok(b)
-}
-
-fn read_exact_arr<const N: usize>(
-    bytes: &[u8],
-    cursor: &mut usize,
-    context: &'static str,
-) -> Result<[u8; N], FormatError> {
-    let remaining = bytes.len().saturating_sub(*cursor);
-    let end = cursor.checked_add(N).ok_or(FormatError::UnexpectedEof {
-        context,
-        needed: N,
-        remaining,
-    })?;
-    let slice = bytes.get(*cursor..end).ok_or(FormatError::UnexpectedEof {
-        context,
-        needed: N,
-        remaining,
-    })?;
-    let mut out = [0u8; N];
-    out.copy_from_slice(slice);
-    *cursor = end;
-    Ok(out)
-}
-
-fn read_u16_be(
-    bytes: &[u8],
-    cursor: &mut usize,
-    context: &'static str,
-) -> Result<u16, FormatError> {
-    Ok(u16::from_be_bytes(read_exact_arr::<2>(
-        bytes, cursor, context,
-    )?))
-}
-
-fn read_i32_be(
-    bytes: &[u8],
-    cursor: &mut usize,
-    context: &'static str,
-) -> Result<i32, FormatError> {
-    Ok(i32::from_be_bytes(read_exact_arr::<4>(
-        bytes, cursor, context,
-    )?))
-}
-
-fn read_i64_be(
-    bytes: &[u8],
-    cursor: &mut usize,
-    context: &'static str,
-) -> Result<i64, FormatError> {
-    Ok(i64::from_be_bytes(read_exact_arr::<8>(
-        bytes, cursor, context,
-    )?))
-}
-
-fn read_u64_be(
-    bytes: &[u8],
-    cursor: &mut usize,
-    context: &'static str,
-) -> Result<u64, FormatError> {
-    Ok(u64::from_be_bytes(read_exact_arr::<8>(
-        bytes, cursor, context,
-    )?))
-}
-
-fn skip_exact(
-    bytes: &[u8],
-    cursor: &mut usize,
-    len: usize,
-    context: &'static str,
-) -> Result<(), FormatError> {
-    let remaining = bytes.len().saturating_sub(*cursor);
-    if len > remaining {
-        return Err(FormatError::UnexpectedEof {
-            context,
-            needed: len,
-            remaining,
-        });
-    }
-    *cursor = cursor.saturating_add(len);
-    Ok(())
-}
-
-fn skip_string_utf(
-    bytes: &[u8],
-    cursor: &mut usize,
-    context: &'static str,
-) -> Result<(), FormatError> {
-    let len = usize::from(read_u16_be(bytes, cursor, context)?);
-    let remaining = bytes.len().saturating_sub(*cursor);
-    let end = cursor.checked_add(len).ok_or(FormatError::UnexpectedEof {
-        context,
-        needed: len,
-        remaining,
-    })?;
-    let slice = bytes.get(*cursor..end).ok_or(FormatError::UnexpectedEof {
-        context,
-        needed: len,
-        remaining,
-    })?;
-    if std::str::from_utf8(slice).is_err() {
-        return Err(FormatError::InvalidUtf8 { context });
-    }
-    *cursor = end;
-    Ok(())
 }
 
 struct CachedCell {
@@ -1595,6 +1171,28 @@ impl NativeMapLoader {
     #[must_use]
     pub fn cached_cells(&self) -> usize {
         self.cache.len()
+    }
+
+    /// Returns the `.lotheader` zombie population intensity byte (`0..=255`) for `coord`, or
+    /// `Ok(None)` if the enclosing cell files do not exist.
+    // korsai-ignore[unwired-code]: additive M3 public API exported for Sprint 9 zombie population spawner
+    pub fn chunk_zombie_intensity(&mut self, coord: ChunkCoord) -> Result<Option<u8>, FormatError> {
+        let cell = coord.cell_coord();
+        self.ensure_cell_cached(cell)?;
+        let Some((_, entry)) = self.cache.back() else {
+            return Err(FormatError::InvalidLayout {
+                context: "cell cache",
+                message: "cache unexpectedly empty after load".to_owned(),
+            });
+        };
+        let CellCacheEntry::Loaded(loaded) = entry else {
+            return Ok(None);
+        };
+        let local_cx = coord.x.rem_euclid(CHUNKS_PER_CELL) as u8;
+        let local_cy = coord.y.rem_euclid(CHUNKS_PER_CELL) as u8;
+        Ok(Some(
+            loaded.header.chunk_zombie_intensity(local_cx, local_cy),
+        ))
     }
 
     /// Loads and synthesizes the Build `42.23.0` chunk at `coord`, returning `Ok(None)` cleanly if
@@ -2671,5 +2269,292 @@ mod tests {
         assert_eq!(chunk.doors[0].garage_door_index, None);
         assert_eq!(chunk.doors[1].double_door_index, None);
         assert_eq!(chunk.doors[1].garage_door_index, Some(2));
+    }
+
+    fn finalize_synthetic_chunk(body: Vec<u8>) -> Vec<u8> {
+        let total_len = (ISO_CHUNK_OUTER_HEADER_LEN + body.len()) as i32;
+        let crc = i64::from(crc32_ieee(&body));
+        let mut raw = Vec::with_capacity(ISO_CHUNK_OUTER_HEADER_LEN + body.len());
+        raw.push(0x00); // debug = false
+        raw.extend_from_slice(&WORLD_VERSION_42_23.to_be_bytes());
+        raw.extend_from_slice(&total_len.to_be_bytes());
+        raw.extend_from_slice(&crc.to_be_bytes());
+        raw.extend_from_slice(&body);
+        raw
+    }
+
+    #[test]
+    fn verify_iso_chunk_v253_covers_blood_splats_generators_erosion_and_objects() {
+        let mut body = Vec::new();
+        // Header with partial blending depths (bm=0x07 != 0x0F, partial=1 -> 4 depth bytes)
+        // + 1 partial attachment coord (12 B) + 2 floor blood splats (18 B).
+        body.push(0x00); // blendingDoneFull
+        body.push(0x07); // blendingModified (missing E)
+        body.push(0x01); // blendingDonePartial
+        body.extend_from_slice(&[1, 2, 3, 4]); // 4 i8 blending depths
+        body.push(0x00); // attachmentsDoneFull
+        body.push(0x07); // attachmentsState
+        body.extend_from_slice(&1i16.to_be_bytes()); // partial coord count = 1
+        body.extend_from_slice(&[0u8; 12]); // xyz partial coord
+        body.extend_from_slice(&0i32.to_be_bytes()); // max_level
+        body.extend_from_slice(&0i32.to_be_bytes()); // min_level
+        body.extend_from_slice(&2i32.to_be_bytes()); // blood splat count = 2
+        body.extend_from_slice(&[0u8; 18]); // 2 * 9 B splats
+
+        // Column 0 has z=0 square with:
+        // - erosion 0x10 (3 categories): WallVines (2,0) w/ top, WallCracks (2,1) w/ top + stage escape 0x80, NatureTrees (0,0)
+        // - 3 objects: absent (serialize=0), Barricade (cls 27), Radio w/ DeviceData (cls 9)
+        // - secondary extension 0x02 (KahluaTable) + visibility 0x03
+        body.extend_from_slice(&(1u64 << 32).to_be_bytes());
+        body.push(0x11); // erosion: init (0x01) + count=3 (0x10)
+        body.extend_from_slice(&[10, 5, 2]); // noiseMain, soil, magicNum
+        // Cat 1: WallVines (2,0), top=1
+        body.extend_from_slice(&[2, 0, 1, 0x08]);
+        body.extend_from_slice(&[0u8; 8]); // trees tail + curId
+        body.push(1); // top = true
+        body.extend_from_slice(&[0u8; 7]);
+        // Cat 2: WallCracks (2,1), stage escape 0x80, top=1
+        body.extend_from_slice(&[2, 1, 1, 0x80, 6]);
+        body.extend_from_slice(&[0u8; 11]);
+        body.push(1); // top = true
+        body.extend_from_slice(&[0u8; 11]);
+        // Cat 3: NatureTrees (0,0)
+        body.extend_from_slice(&[0, 0, 2, 0x08]);
+        body.extend_from_slice(&[0u8; 4]);
+
+        body.push(0x15 | ISO_SQUARE_BIT_SECONDARY); // 3 objects + overlayDone + secondary
+        // Obj 1: absent (serialize=0)
+        body.extend_from_slice(&[0x00, 0x00]);
+        // Obj 2: IsoBarricade (cls 27, no O): dir(1), count(4), 4*i16 + 2*i16
+        body.extend_from_slice(&[0x02, 0x01, 27, 0, 4]);
+        body.extend_from_slice(&[0u8; 12]);
+        // Obj 3: IsoRadio (cls 9) with custom RGB (0x08) and DeviceData (device=1, no presets, no media)
+        body.extend_from_slice(&[0x00, 0x01, 9]);
+        body.extend_from_slice(&123i32.to_be_bytes()); // sprite_id
+        body.push(0x08); // custom RGB
+        body.extend_from_slice(&[10, 20, 30]);
+        body.push(1); // hasDevice = true
+        body.extend_from_slice(&5u16.to_be_bytes());
+        body.extend_from_slice(b"Radio");
+        body.extend_from_slice(&[0u8; 48]); // core fields
+        body.push(0); // hasPresets = false
+        body.extend_from_slice(&[0u8; 3]); // mediaIndex + mediaType
+        body.push(0); // hasMediaItem = false
+        body.push(0); // noTransmit
+
+        // Secondary bitheader: KahluaTable (0x02) with 1 string->bool pair
+        body.push(0x02);
+        body.extend_from_slice(&1i32.to_be_bytes()); // 1 pair
+        body.push(0); // key tag = string
+        body.extend_from_slice(&1u16.to_be_bytes());
+        body.push(b'k');
+        body.push(3); // value tag = bool
+        body.push(1);
+        // Local save visibility = 0x03
+        body.push(0x03);
+
+        // Remaining 63 empty columns
+        for _ in 1..64 {
+            body.extend_from_slice(&0u64.to_be_bytes());
+        }
+
+        // Footer with erosion_init=1, 2 generators (2 * 9 = 18 B), 0 vehicles, lootHour=-1, 1 spawned room (8 B)
+        body.push(0x01);
+        body.extend_from_slice(&[0u8; 17]);
+        body.extend_from_slice(&2i16.to_be_bytes());
+        body.extend_from_slice(&[0u8; 18]);
+        body.extend_from_slice(&0i16.to_be_bytes());
+        body.extend_from_slice(&(-1i32).to_be_bytes());
+        body.extend_from_slice(&1i16.to_be_bytes());
+        body.extend_from_slice(&42i64.to_be_bytes());
+
+        let raw = finalize_synthetic_chunk(body.clone());
+        let stats = verify_iso_chunk_42_23(&raw).unwrap();
+        assert_eq!(stats.populated_squares, 1);
+        assert_eq!(stats.total_objects, 3);
+        assert_eq!(stats.trailer_len, 1 + 17 + 2 + 18 + 2 + 4 + 2 + 8);
+
+        // Reject blood splat count > 1000
+        let mut too_many_splats = body;
+        // Offset of blood splat count inside body: 3 + 4 + 2 + 2 + 12 + 8 = 31
+        too_many_splats[31..35].copy_from_slice(&1001i32.to_be_bytes());
+        let raw_bad = finalize_synthetic_chunk(too_many_splats);
+        assert!(matches!(
+            verify_iso_chunk_42_23(&raw_bad),
+            Err(FormatError::LimitExceeded {
+                kind: "iso chunk floor blood splats",
+                len: 1001,
+                max: 1000
+            })
+        ));
+    }
+
+    #[test]
+    fn synthesizes_have_roof_bit_and_attaches_countertop_and_east_wall_overlay() {
+        let tiles_blob = build_synthetic_tiles(&[
+            ("floors_interior_01", 1, 1, 25, &[&[("solidfloor", "")]]),
+            ("walls_exterior_01", 1, 1, 85, &[&[("WallSE", "")]]),
+            (
+                "overlay_grime_wall_01",
+                1,
+                1,
+                60,
+                &[&[("WallOverlay", ""), ("attachedE", "")]],
+            ),
+            (
+                "fixtures_counters_01",
+                2,
+                1,
+                11,
+                &[&[("CountertopAttach", "")], &[("Countertop", "")]],
+            ),
+            ("roofs_01", 1, 1, 90, &[&[("BlockRain", "")]]),
+        ]);
+        let defs = TileDefinitions::parse_tiles_bytes(&tiles_blob).unwrap();
+
+        let header = LotHeaderFull {
+            magic: LOTHEADER_MAGIC,
+            version: 1,
+            min_level: 0,
+            max_level: 1,
+            width: 8,
+            height: 8,
+            tile_names: vec![
+                "floors_interior_01_0".to_owned(),
+                "walls_exterior_01_0".to_owned(),
+                "overlay_grime_wall_01_0".to_owned(),
+                "fixtures_counters_01_0".to_owned(),
+                "fixtures_counters_01_1".to_owned(),
+                "roofs_01_0".to_owned(),
+            ],
+            rooms: Vec::new(),
+            buildings: Vec::new(),
+            zombie_intensity: Vec::new(),
+        };
+
+        let tiles = LotChunkTiles {
+            local_cx: 0,
+            local_cy: 0,
+            squares: vec![
+                // (0,0,z=0) covered by BlockRain at (0,0,z=1): must get haveRoof (0x20)
+                // and attach both attachedE WallOverlay and Countertop -> 3 objects total.
+                LotSquareTiles {
+                    local_x: 0,
+                    local_y: 0,
+                    z: 0,
+                    room_id: None,
+                    tile_indices: vec![0, 1, 2, 3, 4],
+                },
+                LotSquareTiles {
+                    local_x: 0,
+                    local_y: 0,
+                    z: 1,
+                    room_id: None,
+                    tile_indices: vec![5],
+                },
+                // (0,1,z=0) uncovered outdoor square: must NOT set haveRoof (0x20).
+                LotSquareTiles {
+                    local_x: 0,
+                    local_y: 1,
+                    z: 0,
+                    room_id: None,
+                    tile_indices: vec![0],
+                },
+            ],
+            doors: Vec::new(),
+            containers: Vec::new(),
+        };
+
+        let chunk = synthesize_chunk_42_23_with_tiles(
+            ChunkCoord { x: 0, y: 0 },
+            &header,
+            &tiles,
+            Some(&defs),
+        )
+        .unwrap();
+        let stats = verify_iso_chunk_42_23(&chunk.raw_iso_chunk).unwrap();
+        // (0,0,0) has 3 objects (floor, wall+attachedE, counter+countertop), (0,0,1) has 1, (0,1,0) has 1.
+        assert_eq!(stats.total_objects, 5);
+        assert_eq!(
+            chunk
+                .square_object_counts
+                .get(&SquareCoord { x: 0, y: 0, z: 0 }),
+            Some(&3)
+        );
+        // Column 0 starts at offset 36: 8B z_mask + 1B erosion(0x00) + 1B sq_bh for (0,0,0).
+        let sq0_bh = chunk.raw_iso_chunk[36 + 8 + 1];
+        assert_eq!(sq0_bh, ISO_SQUARE_BIT_3_OBJ | ISO_SQUARE_BIT_HAVE_ROOF);
+
+        // Locate column 1 (0,1,0) z_mask and confirm sq_bh has NO haveRoof bit.
+        let z0_mask = (1u64 << 32).to_be_bytes();
+        let col1_pos = chunk.raw_iso_chunk[46..]
+            .windows(8)
+            .position(|w| w == z0_mask)
+            .unwrap()
+            + 46;
+        let sq1_bh = chunk.raw_iso_chunk[col1_pos + 8 + 1];
+        assert_eq!(sq1_bh, ISO_SQUARE_BIT_1_OBJ);
+    }
+
+    #[test]
+    fn native_map_loader_exports_chunk_zombie_intensity() {
+        let root =
+            std::env::temp_dir().join(format!("barricade_formats_zi_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let mut lh = Vec::new();
+        lh.extend_from_slice(&LOTHEADER_MAGIC);
+        lh.extend_from_slice(&1i32.to_le_bytes());
+        lh.extend_from_slice(&1i32.to_le_bytes());
+        lh.extend_from_slice(b"blends_street_01_0\n");
+        lh.extend_from_slice(&8i32.to_le_bytes());
+        lh.extend_from_slice(&8i32.to_le_bytes());
+        lh.extend_from_slice(&0i32.to_le_bytes());
+        lh.extend_from_slice(&0i32.to_le_bytes());
+        lh.extend_from_slice(&0i32.to_le_bytes()); // 0 rooms
+        lh.extend_from_slice(&0i32.to_le_bytes()); // 0 buildings
+        let mut zi = vec![0u8; LOTPACK_CHUNK_COUNT];
+        zi[24 * 32 + 20] = 77;
+        lh.extend_from_slice(&zi);
+        fs::write(cell_lotheader_path(&root, CellCoord { x: 41, y: 36 }), lh).unwrap();
+
+        let mut lp = Vec::new();
+        lp.extend_from_slice(&LOTPACK_MAGIC);
+        lp.extend_from_slice(&1i32.to_le_bytes());
+        lp.extend_from_slice(&(LOTPACK_CHUNK_COUNT as i32).to_le_bytes());
+        let base = (12 + LOTPACK_CHUNK_COUNT * 8) as u64;
+        for _ in 0..LOTPACK_CHUNK_COUNT {
+            lp.extend_from_slice(&base.to_le_bytes());
+        }
+        fs::write(cell_lotpack_path(&root, CellCoord { x: 41, y: 36 }), lp).unwrap();
+
+        let mut loader = NativeMapLoader::new(root.clone());
+        assert_eq!(
+            loader
+                .chunk_zombie_intensity(ChunkCoord {
+                    x: 41 * 32 + 24,
+                    y: 36 * 32 + 20,
+                })
+                .unwrap(),
+            Some(77)
+        );
+        assert_eq!(
+            loader
+                .chunk_zombie_intensity(ChunkCoord {
+                    x: 41 * 32,
+                    y: 36 * 32,
+                })
+                .unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            loader
+                .chunk_zombie_intensity(ChunkCoord { x: 9999, y: 9999 })
+                .unwrap(),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

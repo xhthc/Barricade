@@ -24,6 +24,7 @@ struct TestClient {
     next_dg_seq: U24,
     next_reliable: U24,
     next_order: [U24; 32],
+    next_seq: [U24; 32],
     next_split_id: u16,
     decoder: PassiveRakNetDecoder,
 }
@@ -40,6 +41,7 @@ impl TestClient {
             next_dg_seq: U24::ZERO,
             next_reliable: U24::ZERO,
             next_order: [U24::ZERO; 32],
+            next_seq: [U24::ZERO; 32],
             next_split_id: 0,
             decoder: PassiveRakNetDecoder::new(1024 * 1024),
         }
@@ -85,6 +87,7 @@ impl TestClient {
         let ch = usize::from(channel.0);
         let order_idx = self.next_order[ch];
         self.next_order[ch] = order_idx.next();
+        self.next_seq[ch] = U24::ZERO;
 
         if payload.len() <= max_chunk {
             let dg = DataDatagram {
@@ -138,6 +141,40 @@ impl TestClient {
             let wire = dg.encode().unwrap();
             self.socket.send(&wire).await.unwrap();
         }
+    }
+
+    async fn send_unreliable_sequenced(&mut self, channel: ChannelId, payload: Bytes) {
+        let ch = usize::from(channel.0);
+        let order_idx = self.next_order[ch];
+        let seq_idx = self.next_seq[ch];
+        self.next_seq[ch] = seq_idx.next();
+        self.send_raw_sequenced(channel, order_idx, seq_idx, payload)
+            .await;
+    }
+
+    async fn send_raw_sequenced(
+        &mut self,
+        channel: ChannelId,
+        ordering_index: U24,
+        sequencing_index: U24,
+        payload: Bytes,
+    ) {
+        let dg = DataDatagram {
+            flags: DATAGRAM_FLAG_DATA_DEFAULT,
+            sequence: self.next_dg_seq,
+            frames: vec![EncapsulatedFrame {
+                reliability: WireReliability::UnreliableSequenced,
+                reliable_index: None,
+                sequencing_index: Some(sequencing_index),
+                ordering_index: Some(ordering_index),
+                ordering_channel: Some(channel),
+                split: None,
+                payload,
+            }],
+        };
+        self.next_dg_seq = self.next_dg_seq.next();
+        let wire = dg.encode().unwrap();
+        self.socket.send(&wire).await.unwrap();
     }
 
     async fn send_unreliable(&mut self, payload: Bytes) {
@@ -907,4 +944,284 @@ async fn two_clients_concurrent_169_chunk_burst_and_shutdown_and_wait() {
         .await
         .expect("UDP port must be released after shutdown_and_wait");
     drop(rebound);
+}
+
+#[tokio::test]
+async fn mixed_unreliable_sequenced_and_reliable_ordered_on_channel_5() {
+    let config = RakNetConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        server_guid: 0x0505_000D_000E,
+        max_connections: 4,
+        max_mtu: 1200,
+        max_packets_per_sec_per_peer: 300,
+        max_split_packet_bytes: 64 * 1024,
+        idle_timeout: Duration::from_secs(5),
+    };
+    let server = RakNetServer::bind(config).await.unwrap();
+    let addr = server.local_addr();
+    let (handle, mut events) = server.spawn();
+
+    let mut client = TestClient::new(addr, 0x5555_0005).await;
+    let _ = client.complete_handshake().await;
+
+    let peer_id = match timeout(Duration::from_secs(3), events.recv())
+        .await
+        .expect("timed out waiting for PeerEvent::Connected")
+        .unwrap()
+    {
+        PeerEvent::Connected { peer, .. } => peer,
+        other => panic!("expected PeerEvent::Connected, got {other:?}"),
+    };
+
+    let ch = ChannelId(5);
+
+    // 1. Server -> Client mixed 0x000D (ReliableOrdered) and 0x000E (UnreliableSequenced) on ChannelId(5).
+    let s2c_ord0 = make_pz_payload(0x000D, 16);
+    let s2c_seq0 = make_pz_payload(0x000E, 18);
+    let s2c_seq1 = make_pz_payload(0x000E, 20);
+    let s2c_ord1 = make_pz_payload(0x000D, 22);
+    let s2c_seq2 = make_pz_payload(0x000E, 24);
+    let s2c_ord2 = make_pz_payload(0x000D, 26);
+
+    for (reliability, payload) in [
+        (Reliability::ReliableOrdered, s2c_ord0.clone()),
+        (Reliability::UnreliableSequenced, s2c_seq0.clone()),
+        (Reliability::UnreliableSequenced, s2c_seq1.clone()),
+        (Reliability::ReliableOrdered, s2c_ord1.clone()),
+        (Reliability::UnreliableSequenced, s2c_seq2.clone()),
+        (Reliability::ReliableOrdered, s2c_ord2.clone()),
+    ] {
+        handle
+            .send(OutboundPacket {
+                peer: peer_id,
+                reliability,
+                channel: ch,
+                payload,
+            })
+            .await
+            .unwrap();
+    }
+
+    let expected_s2c = [
+        (
+            WireReliability::ReliableOrdered,
+            U24::new(0),
+            None,
+            s2c_ord0,
+        ),
+        (
+            WireReliability::UnreliableSequenced,
+            U24::new(1),
+            Some(U24::new(0)),
+            s2c_seq0,
+        ),
+        (
+            WireReliability::UnreliableSequenced,
+            U24::new(1),
+            Some(U24::new(1)),
+            s2c_seq1,
+        ),
+        (
+            WireReliability::ReliableOrdered,
+            U24::new(1),
+            None,
+            s2c_ord1,
+        ),
+        (
+            WireReliability::UnreliableSequenced,
+            U24::new(2),
+            Some(U24::new(0)),
+            s2c_seq2,
+        ),
+        (
+            WireReliability::ReliableOrdered,
+            U24::new(2),
+            None,
+            s2c_ord2,
+        ),
+    ];
+
+    for (want_rel, want_ord, want_seq, want_payload) in expected_s2c {
+        let frame = client.recv_next_frame().await;
+        assert_eq!(frame.reliability, want_rel);
+        assert_eq!(frame.ordering_channel, Some(ch));
+        assert_eq!(frame.ordering_index, Some(want_ord));
+        assert_eq!(frame.sequencing_index, want_seq);
+        assert_eq!(frame.message, DecodedMessage::Application(want_payload));
+    }
+
+    // 2. Client -> Server mixed 0x000D + 0x000E on ChannelId(5), including a dropped/stale 0x000E.
+    let c2s_ord0 = make_pz_payload(0x000D, 15);
+    let c2s_seq_ok = make_pz_payload(0x000E, 17);
+    let c2s_seq_stale = make_pz_payload(0x000E, 19);
+    let c2s_ord1 = make_pz_payload(0x000D, 21);
+    let c2s_seq_epoch2 = make_pz_payload(0x000E, 23);
+
+    client.send_reliable_ordered(ch, c2s_ord0.clone()).await;
+    // Skip seq=0 to simulate UDP loss, send seq=1, then send stale seq=0.
+    client
+        .send_raw_sequenced(ch, U24::new(1), U24::new(1), c2s_seq_ok.clone())
+        .await;
+    client
+        .send_raw_sequenced(ch, U24::new(1), U24::new(0), c2s_seq_stale)
+        .await;
+    client.send_reliable_ordered(ch, c2s_ord1.clone()).await;
+    // Epoch 2 starts fresh at seq=0 and must NOT be dropped despite epoch 1 reaching seq=1.
+    client
+        .send_unreliable_sequenced(ch, c2s_seq_epoch2.clone())
+        .await;
+
+    let expected_c2s = [
+        (Reliability::ReliableOrdered, c2s_ord0),
+        (Reliability::UnreliableSequenced, c2s_seq_ok),
+        (Reliability::ReliableOrdered, c2s_ord1),
+        (Reliability::UnreliableSequenced, c2s_seq_epoch2),
+    ];
+    for (want_rel, want_payload) in expected_c2s {
+        match timeout(Duration::from_secs(3), events.recv())
+            .await
+            .expect("timed out waiting for C->S ChannelId(5) payload")
+            .unwrap()
+        {
+            PeerEvent::Payload {
+                peer,
+                reliability,
+                channel,
+                payload,
+            } => {
+                assert_eq!(peer, peer_id);
+                assert_eq!(channel, ch);
+                assert_eq!(reliability, want_rel);
+                assert_eq!(payload, want_payload);
+            }
+            other => panic!("expected PeerEvent::Payload, got {other:?}"),
+        }
+    }
+
+    assert!(handle.shutdown_and_wait(Duration::from_secs(2)).await);
+}
+
+#[tokio::test]
+async fn retry_exhaustion_evicts_unacked_peer_while_healthy_peer_continues() {
+    let config = RakNetConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        server_guid: 0x0E1C_7000,
+        max_connections: 4,
+        max_mtu: 1200,
+        max_packets_per_sec_per_peer: 300,
+        max_split_packet_bytes: 64 * 1024,
+        // Long idle timeout proves disconnect is triggered by retry exhaustion, not inactivity.
+        idle_timeout: Duration::from_secs(10),
+    };
+    let server = RakNetServer::bind(config).await.unwrap();
+    let addr = server.local_addr();
+    let (handle, mut events) = server.spawn();
+
+    let mut bad_client = TestClient::new(addr, 0xBAD0_0001).await;
+    let mut good_client = TestClient::new(addr, 0x600D_0002).await;
+
+    let _ = bad_client.complete_handshake().await;
+    let _ = good_client.complete_handshake().await;
+
+    let mut peers = std::collections::HashMap::new();
+    for _ in 0..2 {
+        match timeout(Duration::from_secs(3), events.recv())
+            .await
+            .expect("timed out waiting for PeerEvent::Connected")
+            .unwrap()
+        {
+            PeerEvent::Connected {
+                peer, client_guid, ..
+            } => {
+                peers.insert(client_guid, peer);
+            }
+            other => panic!("expected PeerEvent::Connected, got {other:?}"),
+        }
+    }
+    let bad_peer = peers[&0xBAD0_0001];
+    let good_peer = peers[&0x600D_0002];
+
+    // Send a reliable packet to `bad_peer` and capture its datagram sequence WITHOUT ACKing it.
+    let unacked_payload = make_pz_payload(0x0028, 64);
+    handle
+        .send(OutboundPacket {
+            peer: bad_peer,
+            reliability: Reliability::ReliableOrdered,
+            channel: ChannelId(0),
+            payload: unacked_payload,
+        })
+        .await
+        .unwrap();
+
+    let mut raw_buf = vec![0u8; 2048];
+    let target_seq = loop {
+        let len = timeout(Duration::from_secs(3), bad_client.socket.recv(&mut raw_buf))
+            .await
+            .expect("timed out waiting for server data datagram")
+            .unwrap();
+        if let Ok(dg) = DataDatagram::decode(&raw_buf[..len]) {
+            break dg.sequence;
+        }
+    };
+
+    // Repeatedly NACK `target_seq` past MAX_RETRIES while keeping the peer alive with pings.
+    let nack_wire = barricade_raknet::encode_nack(&[AckRange::single(target_seq)]).unwrap();
+    let ping_wire = ConnectedControlPacket::ConnectedPing { ping_time: 1234 }
+        .encode()
+        .unwrap();
+    let disconnected = timeout(Duration::from_secs(3), async {
+        loop {
+            let _ = bad_client.socket.send(&nack_wire).await;
+            bad_client.send_unreliable(ping_wire.clone()).await;
+            match timeout(Duration::from_millis(25), events.recv()).await {
+                Ok(Some(PeerEvent::Disconnected { peer, reason })) => break (peer, reason),
+                Ok(Some(_)) | Err(_) => {}
+                Ok(None) => panic!("event stream closed unexpectedly"),
+            }
+        }
+    })
+    .await
+    .expect("bad peer must disconnect quickly once retry budget is exhausted");
+
+    assert_eq!(disconnected, (bad_peer, DisconnectReason::TimedOut));
+
+    // Verify `good_peer` continues exchanging both ReliableOrdered and UnreliableSequenced cleanly.
+    let ok_s2c = make_pz_payload(0x000D, 32);
+    handle
+        .send(OutboundPacket {
+            peer: good_peer,
+            reliability: Reliability::ReliableOrdered,
+            channel: ChannelId(5),
+            payload: ok_s2c.clone(),
+        })
+        .await
+        .unwrap();
+    let frame = good_client.recv_next_frame().await;
+    assert_eq!(frame.ordering_channel, Some(ChannelId(5)));
+    assert_eq!(frame.message, DecodedMessage::Application(ok_s2c));
+
+    let ok_c2s = make_pz_payload(0x000E, 28);
+    good_client
+        .send_unreliable_sequenced(ChannelId(5), ok_c2s.clone())
+        .await;
+    match timeout(Duration::from_secs(3), events.recv())
+        .await
+        .expect("healthy peer must still deliver C->S traffic")
+        .unwrap()
+    {
+        PeerEvent::Payload {
+            peer,
+            reliability,
+            channel,
+            payload,
+        } => {
+            assert_eq!(peer, good_peer);
+            assert_eq!(reliability, Reliability::UnreliableSequenced);
+            assert_eq!(channel, ChannelId(5));
+            assert_eq!(payload, ok_c2s);
+        }
+        other => panic!("expected PeerEvent::Payload from healthy peer, got {other:?}"),
+    }
+
+    assert!(handle.shutdown_and_wait(Duration::from_secs(2)).await);
 }

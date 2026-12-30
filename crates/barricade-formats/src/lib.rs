@@ -1,7 +1,9 @@
 //! Clean-room Project Zomboid Build 42.23 file format parsers.
 
+mod binary;
 pub mod catalog;
 pub mod chunk;
+mod chunk_verify;
 pub mod error;
 pub mod ini;
 pub mod item_schema;
@@ -13,7 +15,7 @@ pub mod spawnpoints;
 pub mod tiles;
 pub mod zlib;
 
-pub use catalog::{CatalogLoadReport, CatalogLoadWarning, ItemCatalog, ItemDef};
+pub use catalog::{CatalogLoadReport, CatalogLoadWarning, ItemCatalog};
 pub use chunk::{
     ChunkVerifyStats, DEFAULT_CELL_CACHE_CAPACITY, ISO_CHUNK_OUTER_HEADER_LEN, NativeMapLoader,
     SynthesizedChunk, WORLD_VERSION_42_23, build_flat_chunk_42_23, resolve_sprite_id,
@@ -21,7 +23,7 @@ pub use chunk::{
 };
 pub use error::FormatError;
 pub use ini::{MAX_INI_BYTES, PzServerIni};
-pub use item_schema::{DEFAULT_USE_DELTA, ItemClass, ItemTypedStats, RadioScriptStats};
+pub use item_schema::{DEFAULT_USE_DELTA, ItemClass, ItemDef, ItemTypedStats, RadioScriptStats};
 pub use loot::{
     DEFAULT_PROC_WEIGHT_CHANCE, LootEntry, LootTables, MAX_LOOT_ENTRIES_PER_TABLE,
     MAX_LOOT_LUA_BYTES, MAX_LOOT_TABLES, MAX_LUA_NESTING_DEPTH, ProceduralTable, RoomContainerLoot,

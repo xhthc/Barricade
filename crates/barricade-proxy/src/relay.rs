@@ -104,18 +104,20 @@ impl RunningRelay {
     /// Waits for all relay tasks to stop and guarantees the capture file is flushed and synced.
     pub async fn finish(self) -> Result<RelaySummary, ProxyError> {
         for task in self.port_tasks {
-            let _ = task.await;
+            if let Err(err) = task.await {
+                warn!(error = %err, "port relay task exited abnormally");
+            }
         }
         match self.writer_task.await {
             Ok(writer_res) => writer_res?,
             Err(join_err) => {
-                return Err(ProxyError::Io(std::io::Error::other(format!(
-                    "capture writer task failed: {join_err}"
-                ))));
+                return Err(ProxyError::Io(std::io::Error::other(join_err)));
             }
         }
-        if let Some(live_task) = self.live_task {
-            let _ = live_task.await;
+        if let Some(live_task) = self.live_task
+            && let Err(err) = live_task.await
+        {
+            warn!(error = %err, "live monitor task exited abnormally");
         }
 
         let summary = RelaySummary {
@@ -206,13 +208,16 @@ pub async fn start_relay(config: RelayConfig) -> Result<(RunningRelay, RelayShut
         aux_upstream_port: aux_bound.as_ref().map_or(0, |(_, _, up)| up.port()),
     };
 
-    let writer = CaptureWriter::create(&capture_path, &header)?;
+    let create_path = capture_path.clone();
+    let writer = tokio::task::spawn_blocking(move || CaptureWriter::create(&create_path, &header))
+        .await
+        .map_err(|join_err| ProxyError::Io(std::io::Error::other(join_err)))??;
 
     let (record_tx, record_rx) = mpsc::channel::<CaptureRecord>(RECORD_CHANNEL_CAPACITY);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let stats = Arc::new(RelayCounters::default());
 
-    let writer_task = tokio::spawn(run_capture_writer(writer, record_rx));
+    let writer_task = tokio::task::spawn_blocking(move || run_capture_writer(writer, record_rx));
 
     let (live_tx, live_task) = if config.live {
         let (tx, rx) = mpsc::channel::<CaptureRecord>(LIVE_CHANNEL_CAPACITY);
@@ -374,9 +379,11 @@ async fn run_port_relay(mut params: PortRelayParams) {
     }
 
     // Stop and join all per-client reverse tasks before returning so all senders drop cleanly.
-    for (_, binding) in clients {
+    for (client_addr, binding) in clients {
         let _ = binding.stop_tx.send(true);
-        let _ = binding.task.await;
+        if let Err(err) = binding.task.await {
+            warn!(%client_addr, error = %err, "client reverse relay task exited abnormally");
+        }
     }
 }
 
@@ -505,31 +512,29 @@ async fn run_live_monitor(mut rx: mpsc::Receiver<CaptureRecord>) {
     }
 }
 
-async fn run_capture_writer(
+fn run_capture_writer(
     mut writer: CaptureWriter,
     mut rx: mpsc::Receiver<CaptureRecord>,
 ) -> Result<(), ProxyError> {
-    let mut flush_tick = tokio::time::interval(FLUSH_INTERVAL);
-    flush_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut dirty = false;
+    let mut last_flush = Instant::now();
 
-    loop {
-        tokio::select! {
-            maybe_rec = rx.recv() => {
-                match maybe_rec {
-                    Some(record) => {
-                        writer.write_record(&record)?;
-                        dirty = true;
-                    }
-                    None => break,
-                }
+    while let Some(record) = rx.blocking_recv() {
+        writer.write_record(&record)?;
+        let mut dirty = true;
+
+        while let Ok(next_record) = rx.try_recv() {
+            writer.write_record(&next_record)?;
+            dirty = true;
+            if last_flush.elapsed() >= FLUSH_INTERVAL {
+                writer.flush()?;
+                last_flush = Instant::now();
+                dirty = false;
             }
-            _ = flush_tick.tick() => {
-                if dirty {
-                    writer.flush()?;
-                    dirty = false;
-                }
-            }
+        }
+
+        if dirty {
+            writer.flush()?;
+            last_flush = Instant::now();
         }
     }
 

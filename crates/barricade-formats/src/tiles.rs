@@ -10,6 +10,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use crate::binary::{format_magic, read_exact_array, read_i32_le};
 use crate::error::FormatError;
 
 /// Four-byte magic header of Project Zomboid binary tile definition files (`"tdef"`).
@@ -137,6 +138,10 @@ pub struct TileSpriteDef {
     pub is_diamond_floor: bool,
     pub is_transparent_floor: bool,
     pub tree_logs: Option<u8>,
+    pub(crate) is_block_rain: bool,
+    pub(crate) is_countertop: bool,
+    pub(crate) is_countertop_attach: bool,
+    pub(crate) blocks_walk: bool,
 }
 
 impl TileSpriteDef {
@@ -735,20 +740,25 @@ fn build_sprite_def(
     let is_streetlight = has("streetlight");
 
     let is_solid_floor = has("solidfloor");
+    let is_block_rain = has("BlockRain");
     let is_diamond_floor = has("diamondFloor");
     let is_transparent_floor = has("transparentFloor");
+    let is_countertop = has("Countertop");
+    let is_countertop_attach = has("CountertopAttach");
 
     let is_floor_overlay = has("FloorOverlay");
     let is_wall_overlay = !is_floor_overlay && has("WallOverlay");
     let wall_overlay_edge = if is_wall_overlay {
         if has("attachedSE") {
             WALL_EDGE_SE
+        } else if has("attachedNW") {
+            WALL_EDGE_WEST | WALL_EDGE_NORTH
         } else if has("attachedW") {
             WALL_EDGE_WEST
         } else if has("attachedN") {
             WALL_EDGE_NORTH
         } else {
-            WALL_EDGE_WEST | WALL_EDGE_NORTH
+            WALL_EDGE_WEST | WALL_EDGE_NORTH | WALL_EDGE_SE
         }
     } else {
         0
@@ -780,6 +790,18 @@ fn build_sprite_def(
     } else {
         None
     };
+
+    let blocks_walk = has("solid")
+        || has("solidtrans")
+        || has("water")
+        || has("collideN")
+        || has("collideW")
+        || wall_edges != 0
+        || is_door_north
+        || is_door_west
+        || is_window_north
+        || is_window_west
+        || tree_logs.is_some();
 
     Ok(TileSpriteDef {
         sprite_id,
@@ -815,6 +837,10 @@ fn build_sprite_def(
         is_diamond_floor,
         is_transparent_floor,
         tree_logs,
+        is_block_rain,
+        is_countertop,
+        is_countertop_attach,
+        blocks_walk,
     })
 }
 
@@ -843,38 +869,6 @@ fn read_bounded_file(
         });
     }
     Ok(raw)
-}
-
-fn read_exact_array<const N: usize>(
-    bytes: &[u8],
-    cursor: &mut usize,
-    context: &'static str,
-) -> Result<[u8; N], FormatError> {
-    let remaining = bytes.len().saturating_sub(*cursor);
-    let end = cursor.checked_add(N).ok_or(FormatError::UnexpectedEof {
-        context,
-        needed: N,
-        remaining,
-    })?;
-    let slice = bytes.get(*cursor..end).ok_or(FormatError::UnexpectedEof {
-        context,
-        needed: N,
-        remaining,
-    })?;
-    let mut out = [0u8; N];
-    out.copy_from_slice(slice);
-    *cursor = end;
-    Ok(out)
-}
-
-fn read_i32_le(
-    bytes: &[u8],
-    cursor: &mut usize,
-    context: &'static str,
-) -> Result<i32, FormatError> {
-    Ok(i32::from_le_bytes(read_exact_array::<4>(
-        bytes, cursor, context,
-    )?))
 }
 
 fn read_bounded_line(
@@ -920,19 +914,6 @@ fn read_bounded_line(
         .to_owned();
     *cursor = cursor.saturating_add(rel_nl + 1);
     Ok(text)
-}
-
-fn format_magic(bytes: &[u8; 4]) -> String {
-    bytes
-        .iter()
-        .map(|&b| {
-            if b.is_ascii_graphic() {
-                char::from(b).to_string()
-            } else {
-                format!("\\x{b:02x}")
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]
