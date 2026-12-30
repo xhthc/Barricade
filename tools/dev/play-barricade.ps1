@@ -15,6 +15,7 @@ param(
     [switch]$ResetWorld,
     [switch]$Release,
     [switch]$Zombies,
+    [string]$SandboxPreset = '',
     [string]$SandboxDir = '',
     [string]$LogLevel = 'info,barricade_server=info'
 )
@@ -107,6 +108,29 @@ if ([string]::IsNullOrWhiteSpace($resolvedGameDir)) {
     throw "Could not resolve a valid Project Zomboid GameDir from '$envJsonPath'. Re-run setup-clean-pz.ps1."
 }
 
+$trimmedSandboxPreset = $SandboxPreset.Trim()
+if (-not [string]::IsNullOrWhiteSpace($trimmedSandboxPreset)) {
+    if ($trimmedSandboxPreset -match '[\r\n\0]') {
+        throw 'SandboxPreset contains invalid control characters.'
+    }
+    $presetsDir = Join-Path $resolvedGameDir 'media\lua\shared\Sandbox'
+    if (Test-Path -LiteralPath $presetsDir) {
+        $availablePresets = @(
+            Get-ChildItem -LiteralPath $presetsDir -Filter '*.lua' -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.BaseName -ne 'SandboxVars' } |
+            Select-Object -ExpandProperty BaseName |
+            Sort-Object
+        )
+        if ($availablePresets.Count -gt 0) {
+            $matchedPreset = $availablePresets | Where-Object { $_.Equals($trimmedSandboxPreset, [System.StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+            if ([string]::IsNullOrWhiteSpace($matchedPreset)) {
+                throw ("Unknown -SandboxPreset '{0}'. Available presets: {1}" -f $trimmedSandboxPreset, ($availablePresets -join ', '))
+            }
+            $trimmedSandboxPreset = $matchedPreset
+        }
+    }
+}
+
 $worldDir = Join-Path $resolvedSandbox 'barricade-world'
 if (-not (Test-Path -LiteralPath $worldDir)) {
     New-Item -ItemType Directory -Path $worldDir -Force | Out-Null
@@ -170,6 +194,8 @@ if ($PSVersionTable.PSEdition -eq 'Core' -and (Get-Command pwsh -ErrorAction Sil
 
 $zombiesFlag = if ($Zombies) { ' --zombies' } else { '' }
 $zombiesLabel = if ($Zombies) { 'enabled (--zombies)' } else { 'disabled (pass -Zombies to enable)' }
+$presetFlag = if (-not [string]::IsNullOrWhiteSpace($trimmedSandboxPreset)) { " --sandbox-preset '$(Escape-PsSingleQuoted $trimmedSandboxPreset)'" } else { '' }
+$presetLabel = if (-not [string]::IsNullOrWhiteSpace($trimmedSandboxPreset)) { $trimmedSandboxPreset } else { 'Apocalypse (default)' }
 
 $windowTitle = "Barricade barricade-server ($bindAddr) - Ctrl+C to save & stop"
 $serverScript = @"
@@ -183,8 +209,9 @@ Write-Host '  Save Dir  : $(Escape-PsSingleQuoted $worldDir)'
 Write-Host '  Game Dir  : $(Escape-PsSingleQuoted $resolvedGameDir)'
 Write-Host '  Profile   : $(Escape-PsSingleQuoted $buildProfile)'
 Write-Host '  Zombies   : $(Escape-PsSingleQuoted $zombiesLabel)'
+Write-Host '  Preset    : $(Escape-PsSingleQuoted $presetLabel)'
 Write-Host ''
-& '$(Escape-PsSingleQuoted $serverExe)' --config '$(Escape-PsSingleQuoted $configPath)' --game-dir '$(Escape-PsSingleQuoted $resolvedGameDir)' --log-level '$(Escape-PsSingleQuoted $LogLevel)'$zombiesFlag
+& '$(Escape-PsSingleQuoted $serverExe)' --config '$(Escape-PsSingleQuoted $configPath)' --game-dir '$(Escape-PsSingleQuoted $resolvedGameDir)' --log-level '$(Escape-PsSingleQuoted $LogLevel)'$zombiesFlag$presetFlag
 Write-Host ''
 Write-Host ("barricade-server exited with code {0}. Close this window or re-run play-barricade.ps1." -f `$LASTEXITCODE) -ForegroundColor Yellow
 "@
@@ -221,9 +248,12 @@ for ($slot = 1; $slot -le $Players; $slot++) {
 $userHint = if ($Players -eq 2) { 'dev1 (Slot 1) and dev2 (Slot 2)' } else { 'dev1' }
 $rerunRelease = if ($Release) { ' -Release' } else { '' }
 $rerunZombies = if ($Zombies) { ' -Zombies' } else { '' }
+$rerunPreset = if (-not [string]::IsNullOrWhiteSpace($trimmedSandboxPreset)) {
+    if ($trimmedSandboxPreset -match '\s') { " -SandboxPreset '$(Escape-PsSingleQuoted $trimmedSandboxPreset)'" } else { " -SandboxPreset $trimmedSandboxPreset" }
+} else { '' }
 $rerunPlayers = if ($Players -eq 2) { ' -Players 2' } else { '' }
 $rerunPort = if ($Port -ne 16261) { " -Port $Port" } else { '' }
-$rerunCmd = ".\tools\dev\play-barricade.ps1$rerunPlayers$rerunPort$rerunRelease$rerunZombies"
+$rerunCmd = ".\tools\dev\play-barricade.ps1$rerunPlayers$rerunPort$rerunRelease$rerunZombies$rerunPreset"
 
 Write-Host ''
 Write-Host '=====================================================================' -ForegroundColor Green
@@ -232,6 +262,7 @@ Write-Host '====================================================================
 Write-Host "  JOIN -> IP: 127.0.0.1 | Port: $Port | Username: $userHint" -ForegroundColor Yellow
 Write-Host "  Save -> $worldDir\world.barricadedb"
 Write-Host "  Zombies -> $zombiesLabel"
+Write-Host "  Preset -> $presetLabel"
 Write-Host ''
 Write-Host '  Restart Persistence Test / Проверка сохранения после рестарта:' -ForegroundColor Cyan
 Write-Host '    1) Open doors or move items in-game.'
@@ -241,6 +272,6 @@ Write-Host '       Нажмите Ctrl+C в окне barricade-server, чтоб�
 Write-Host "    3) Re-run: $rerunCmd (WITHOUT -ResetWorld) and reconnect!"
 Write-Host "       Запустите снова: $rerunCmd (БЕЗ -ResetWorld) и подключитесь заново!"
 Write-Host ''
-Write-Host "  Fresh world / Новый мир : .\tools\dev\play-barricade.ps1$rerunPlayers$rerunPort$rerunRelease$rerunZombies -ResetWorld"
-Write-Host "  Fast release / Релиз    : .\tools\dev\play-barricade.ps1$rerunPlayers$rerunPort$rerunZombies -Release"
+Write-Host "  Fresh world / Новый мир : .\tools\dev\play-barricade.ps1$rerunPlayers$rerunPort$rerunRelease$rerunZombies$rerunPreset -ResetWorld"
+Write-Host "  Fast release / Релиз    : .\tools\dev\play-barricade.ps1$rerunPlayers$rerunPort$rerunZombies$rerunPreset -Release"
 Write-Host '=====================================================================' -ForegroundColor Green

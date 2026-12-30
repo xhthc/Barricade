@@ -30,7 +30,7 @@
 </div>
 
 > [!IMPORTANT]
-> **Early Pre-Alpha (`42.23.0 bda9fe80f6`, `WorldVersion 253`).** Barricade is under active development and is not ready for public production servers. `91 / 306` top-level Build 42.23.0 opcodes are registered (plus `2` RakVoice frames and nested combat targets `0x0099..=0x009E`). See the [Build 42.23.0 Protocol Reference (306 opcodes)](docs/protocol/README.md) for the complete clean-room wire catalog.
+> **Early Pre-Alpha (`42.23.0 bda9fe80f6`, `WorldVersion 253`).** Barricade is under active development and is not ready for public production servers. `93 / 306` top-level Build 42.23.0 opcodes are registered (plus `2` RakVoice frames and nested combat targets `0x0099..=0x009E`). See the [Build 42.23.0 Protocol Reference (306 opcodes)](docs/protocol/README.md) for the complete clean-room wire catalog.
 
 > [!WARNING]
 > **Local test network only (`127.0.0.1`, `-nosteam`).** Barricade does not implement Steam authentication, password verification, or admin roles and permissions yet. Do not expose this server to the public internet. Steam authentication is a hard blocker before any public release or The Indie Stone forum announcement.
@@ -49,29 +49,41 @@ Measured on Windows 11 Pro (20-core / 28-thread Intel CPU, 32 GiB RAM, `rustc 1.
 | Server build and load | Boot time | Private memory | Working set | Peak working set | Status |
 | --- | ---: | ---: | ---: | ---: | --- |
 | Barricade (`barricade-server --release`, 0 players idle, `--game-dir`) | **194 ms** (median, 3 runs) | **58.16 MiB** (`60.98 MB`) | 61.32 MiB (`64.30 MB`) | 61.32 MiB (`64.30 MB`) | `[MEASURED]` |
-| Barricade (`barricade-server --release`, 2 players) | `[PENDING]` | `[PENDING]` | `[PENDING]` | `[PENDING]` | `[PENDING]` |
+| Barricade (`barricade-server --release`, 2 players, 15 s `--chunk-burst`) | n/a | **59.19 MiB** (`62.06 MB`) | 63.64 MiB (`66.73 MB`) | 63.64 MiB (`66.73 MB`) | `[MEASURED]` |
+| Barricade (`barricade-server --release`, 32 players, 15 s `--chunk-burst`) | n/a | **60.73 MiB** (`63.68 MB`) | 64.68 MiB (`67.82 MB`) | 64.92 MiB (`68.08 MB`) | `[MEASURED]` |
+| Barricade (`barricade-server --release`, 100 players, 15 s `--chunk-burst`) | n/a | **63.96 MiB** (`67.06 MB`) | 68.02 MiB (`71.33 MB`) | 68.02 MiB (`71.33 MB`) | `[MEASURED]` |
 | Barricade (`barricade-server` DEBUG, 2 live stock clients in Muldraugh, TZ-11) | n/a | 38.78 MiB (`40.66 MB`) | 42.80 MiB (`44.88 MB`) | 54.08 MiB | `[HISTORICAL]` |
 | Vanilla Java `barricade_ref` (`-nosteam -Xms2g -Xmx4g`, 0 players idle, TZ-05B) | 25.4 s | **787.7 MB** (`~751.2 MiB`) | 4,827.1 MB* | n/a | `[HISTORICAL]` |
 
-*\*On Windows, ZGC maps the same Java heap across multiple virtual address views, which inflates Working Set (`4,827.1 MB`). Compare **Private memory** (`60.98 MB` vs `787.7 MB` idle) for a fair footprint metric.*
+*\*On Windows, ZGC maps the same Java heap across multiple virtual address views, which inflates Working Set (`4,827.1 MB`). Compare **Private memory** (`60.98 MB` idle / `67.06 MB` at 100 players vs `787.7 MB` idle) for a fair footprint metric.*
 
-Post-TZ-12B Barricade builds load all 1,420 procedural loot tables, 1,715 room loot mappings, 516 tilesets (60,779 sprites), and 5,093 typed item definitions at startup, which adds roughly 20 MiB over the pre-loot TZ-11 DEBUG run. On the same machine in `--release`, `barricade-formats` loads all 516 tilesets in `53.34 ms` and synthesizes and verifies all 169 Muldraugh spawn-grid chunks in `14.08 ms`.
+Headless multi-player `--release` load (`barricade-proxy bench`, 15 s on localhost, full Muldraugh `--game-dir`, zombies disabled):
 
-2-player `--release`, 32-player soak, 100-player load testing, and vanilla Java benchmarks with active players are `[PENDING]`.
+| Clients | Join p50 / p95 | Chunks delivered | S->C pkt/s | Private memory | Server CPU (1 core) | Disconnects / Errors |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **2** | 3.02 / 3.19 ms | 338 / 338 | 134.7 | **59.19 MiB** | 0.81% | 0 / 0 |
+| **32** | 29.62 / 34.44 ms | 5,408 / 5,408 | 9,883.9 | **60.73 MiB** | 14.63% | 0 / 0 |
+| **100** | 110.25 / 155.70 ms | 16,900 / 16,900 | 84,943.0 | **63.96 MiB** (~50 KiB/player) | 110.61% | 0 / 0 |
+
+**Honest CPU caveat:** All 100 bots orbited the same Muldraugh spawn tile on localhost with zombies disabled. Stacking 100 co-located players at 8 Hz triggers `O(N^2)` movement fan-out (~79,200 neighbor updates/s) and pushes server CPU to `110.61%` of one logical core across Tokio tasks. Players spread across towns are culled by chunk interest, but >150 co-located players on one tile will hit the single RakNet UDP loop and `mpsc(4096)` forwarder before RAM becomes a bottleneck.
+
+Post-TZ-12B Barricade builds load all 1,420 procedural loot tables, 1,715 room loot mappings, 516 tilesets (60,779 sprites), and 5,093 typed item definitions once at startup (+20 MiB over pre-loot TZ-11 DEBUG), so 98 extra players add only `4.77 MiB` (`~50 KiB/player`). On the same machine in `--release`, `barricade-formats` loads all 516 tilesets in `53.34 ms` and synthesizes and verifies all 169 Muldraugh spawn-grid chunks in `14.08 ms`.
+
+A 32-player 1-hour soak test, a 100-player run with `--zombies` and simulated WAN loss, and active-player vanilla Java benchmarks remain `[PENDING]`.
 
 ## What works right now
 
-Every claim below carries its verification level: `[LIVE-VERIFIED]` (tested with unmodified retail `42.23.0` clients in `-nosteam` mode), `[E2E-VERIFIED]` (headless localhost UDP integration tests), or `[UNIT-VERIFIED]` (crate unit tests and offline format checks). On `093585d`, live playtesting confirmed seasonal trees and bushes, expanded Muldraugh highway streaming past `x=10640`, outdoor `--zombies` spawns, a first zombie kill, and the `0x0016 PlayerDeath` screen; other TZ-17 through TZ-20 features remain `[E2E-VERIFIED]` awaiting live confirmation. See the checkpoint log in [docs/STATUS.md](docs/STATUS.md).
+Every claim below carries its verification level: `[LIVE-VERIFIED]` (tested with unmodified retail `42.23.0` clients in `-nosteam` mode), `[E2E-VERIFIED]` (headless localhost UDP integration tests), or `[UNIT-VERIFIED]` (crate unit tests and offline format checks). Live playtests on `093585d`, `112d0f7`, and `07bbe0e` confirmed seasonal trees and bushes, expanded Muldraugh highway streaming past `x=10640`, clothed outdoor zombies (`Generic01..05`), stomping kills and visible corpses, non-one-shot bites/scratches/lacerations/bleeding across individual body parts, player and zombie window breaking, and the `0x0016 PlayerDeath` screen. See the checkpoint log in [docs/STATUS.md](docs/STATUS.md).
 
 - **Two-client native Muldraugh multiplayer `[LIVE-VERIFIED]`:** Two unmodified Build `42.23.0 bda9fe80f6` clients connect directly to `barricade-server` over RakNet 4 UDP, stream a 13x13 grid (169 chunks) synthesized from `.lotheader`/`.lotpack`/`.tiles`, spawn clothed inside the Muldraugh spawn house, and see each other move in real time. Zero Java exceptions or protocol errors appeared across both client logs in the 9-minute two-player playtest.
 - **Seasonal trees and expanded highway streaming `[LIVE-VERIFIED]`:** Seasonal `IsoTree` trunk and canopy records render real trees and bushes across Muldraugh (no green placeholder blobs), and moving chunk-grid streaming (`0x0027` recentering + 512-chunk compressed terrain LRU cache) streams the four-lane Muldraugh highway continuously past `x=10640` with no hard black cutoff wall (`093585d`).
-- **Shared doors, appliances, loot tables, and weapon equip `[LIVE-VERIFIED]`:** Single doors sync (`0x00C5`) and persist across restarts. Muldraugh containers roll deterministic vanilla `ItemPickerJava` tables (`194 / 243` spawn-grid containers stocked with `524` items across `300` types; stoves spawn empty; fridges and freezers spawn food only). Stoves toggle from the inventory panel (`0x007A` `ISToggleStoveAction`), timed single-item transfers (`0x0078`) show the vanilla progress bar with anti-dupe reservation locks, and weapons equip into hands and hotbar (`0x0013 Equip`).
+- **Shared doors, windows, appliances, loot tables, and weapon equip `[LIVE-VERIFIED]`:** Single doors sync (`0x00C5`) and persist across restarts; players and zombies smash windows (`0x0059`/`0x009A`/`0x0089`, `07bbe0e`). Muldraugh containers roll deterministic vanilla `ItemPickerJava` tables (`194 / 243` spawn-grid containers stocked with `524` items across `300` types; stoves spawn empty; fridges and freezers spawn food only). Stoves toggle from the inventory panel (`0x007A` `ISToggleStoveAction`), timed single-item transfers (`0x0078`) show the vanilla progress bar with anti-dupe reservation locks, and weapons equip into hands (`0x0013 Equip`).
 - **Live multiplayer chat `[LIVE-VERIFIED]`:** `General` and `Say` messages (`0x0110` / `0x0111`) relay between players with overhead text, range checks, and server-bound author names. `Shout` (`< 60` tiles) and `Whisper` PM rooms (`0x010E` / `0x010F` / `0x0112` / `0x0116`) are `[E2E-VERIFIED]`.
-- **Opt-in M3 zombies, first kill, and player death screen (`--zombies`, default off) `[LIVE-VERIFIED]` / `[E2E-VERIFIED]`:** Live testing on `093585d` confirmed deterministic outdoor zombies from `.lotheader` `zombie_intensity` (`512` cap) on Muldraugh yards and highway, a first zombie kill, and the `0x0016 PlayerDeath` summary screen (`"Survived 14m 48s, killed 1 zombie"`). Single-peer ownership, melee/firearm validation (`0x0098` + nested `0x0099..=0x009E`), ammo consumption, PvP/safety flags, and lootable corpses (`0x0083` / `0x0085`) are `[E2E-VERIFIED]`. Two live visual/hit bugs remain open (`PSTZ`/`outfit_id` naked zombies and zombies vanishing on hit).
+- **Opt-in M3 zombies, multi-part wounds, stomp kills, and corpses (`--zombies`, default off) `[LIVE-VERIFIED]` / `[E2E-VERIFIED]`:** Live playtests confirmed clothed outdoor zombies (`Generic01..05` from `.lotheader` `zombie_intensity`, `512` cap), stomping kills, visible corpses (`112d0f7`), non-one-shot bites/scratches/lacerations/bleeding across individual body parts (`0x00A9` + `0x012A`, `f0dfea1`), and the `0x0016 PlayerDeath` summary screen. Single-peer ownership, melee/firearm validation (`0x0098` + nested `0x0099..=0x009E`), ammo consumption, PvP/safety flags, and corpse looting (`0x0083` / `0x0085`) are `[E2E-VERIFIED]`.
+- **Full Build 42.23.0 `SandboxOptions` and all 5 vanilla presets `[UNIT-VERIFIED]` `[E2E-VERIFIED]`:** Data-driven loader parses `269 / 269` `SandboxOptions` matching the stock `SAND` wire layout and all 5 vanilla Build `42.23.0` presets (`Apocalypse`, `Extinction`, `Outbreak`, `Rising`, `SixMonthsLater`) via `--sandbox-preset`, `SandboxVars.lua`, `sandbox.toml`, and `[sandbox]` config overrides (`f0dfea1`).
 - **Returning-player resume and `world.barricadedb` v5 `[E2E-VERIFIED]`:** `0x0004 LoadPlayerProfile` reloads saved Build `42.23.0` characters (skipping `0x0005 CreatePlayer`) with case-insensitive profile lookup, valid `12..=20` chunk grid widths, `0x0027 ServerMap` + `0x006E MetaData` on `0x0006 PlayerConnect`, channel-0 ordering for initial `0x00A8 PlayerStats` behind `0x0007 ConnectedPlayer`, and no partial `0x0011 SyncClothing` stripping starter clothes. v5 snapshots also persist stove/light/window state, partial food fractions, character stats, equipment, and optional `CMB1` combat state (corpses, health, ammo, door damage).
-- **Multi-channel RakNet delivery (`#5`), windowed `0x002B` (`#6`), and batch `0x0078` (`#7`) `[E2E-VERIFIED]`:** Outgoing packets follow Build `42.23.0` channels `0..14` and reliability modes (verified against 6,775 server packets in the stock M1 capture), `barricade-raknet` separates ordered/sequenced tracking and evicts exhausted retries, `0x002B RequestData` streams 200-part windows with `PartDataACK (type = 4)` up to `50 MiB`, and `0x0078` executes atomic batches up to 64 items across player bags (`0x08`, 8 levels), corpses (`0x01`), and existing vehicle parts (`0x06`/`0x05`) with recursive `extra_data` dictionary remapping.
-- **Oven settings, axe-vs-window, and vanilla eat durations `[UNIT-VERIFIED]` `[E2E-VERIFIED]`:** Oven settings button (`0x00C6` `stove.setOvenParamsAndToggle`), axe-vs-window hits (`0x0098`/`0x009A` + `0x0089`), passive hunger metabolism + `healthFromFoodTimer` ("Well Fed") in `160 B` `0x00A8`, and vanilla `ISEatFoodAction` eat/drink durations (`4,640 / 9,280 / 13,920 ms` food; `3,420 / 6,840 / 10,260 ms` drinks; `3,200 ms` `popcan`; `9,200 ms` 0-hunger; `EatTime > 0` override) pass automated checks and await live confirmation.
-- **Universal item codec, 3D ground items, and session lifecycle `[UNIT-VERIFIED]` `[E2E-VERIFIED]`:** `5,092 / 5,092` non-`Animal` items roundtrip through `0x007D` with `5,093 / 5,093` `WorldDictionary` short-ID parity (`Base.Axe = 4360`, `Base.Bandage = 2689`); multi-part double/garage doors, window smash/glass removal (`0x0059` / `0x0089`), climb/vault relays (`0x0010`..`0x0013`, `0x0057`), 3D ground WorldItems (`0x0081` / `0x0084`, `ContainerId 0x09`), disconnect/shutdown broadcasts (`0x0069`, `0x006C`), FIFO `OnlineId` + `session_generation` fencing, 2 s idle heartbeats, and PowerShell 5.1 ANSI log detection all pass automated checks.
+- **Multi-channel RakNet (`#5`), windowed `0x002B` (`#6`), batch `0x0078` (`#7`), and workspace hygiene `[UNIT-VERIFIED]` `[E2E-VERIFIED]`:** Outgoing packets follow Build `42.23.0` channels `0..14` and reliability modes (verified against 6,775 server packets in the stock M1 capture), `barricade-raknet` passes a 16-channel mixed-reliability loopback stress test (`b99e945`), `0x002B RequestData` streams 200-part windows with `PartDataACK (type = 4)` up to `50 MiB`, and `0x0078` executes atomic batches up to 64 items across player bags (`0x08`, 8 levels), corpses (`0x01`), and existing vehicle parts (`0x06`/`0x05`) with recursive `extra_data` dictionary remapping. All 6 crates now have `0` module cycles (`b99e945`) and `352` offline unit/E2E tests pass in CI (`+ 11` local `#[ignore]` checks).
+- **Oven settings, hunger metabolism, universal item codec, and 3D ground items `[UNIT-VERIFIED]` `[E2E-VERIFIED]`:** Oven settings button (`0x00C6` `stove.setOvenParamsAndToggle`), passive hunger metabolism + `healthFromFoodTimer` ("Well Fed") in `160 B` `0x00A8`, vanilla `ISEatFoodAction` eat/drink durations (`4,640 / 9,280 / 13,920 ms` food; `3,420 / 6,840 / 10,260 ms` drinks; `3,200 ms` `popcan`; `9,200 ms` 0-hunger; `EatTime > 0` override), `5,092 / 5,092` non-`Animal` items through `0x007D` (`5,093 / 5,093` `WorldDictionary` parity: `Base.Axe = 4360`, `Base.Bandage = 2689`), multi-part double/garage doors, climb/vault relays (`0x0010`..`0x0013`, `0x0057`), 3D ground WorldItems (`0x0081` / `0x0084`, `ContainerId 0x09`), disconnect/shutdown broadcasts (`0x0069`, `0x006C`), FIFO `OnlineId` + `session_generation` fencing, 2 s idle heartbeats, and PowerShell 5.1 ANSI log detection all pass automated checks.
 
 ## Known issues and missing features
 
@@ -80,11 +92,11 @@ Summary of current blockers and open work. See [docs/KNOWN_ISSUES.md](docs/KNOWN
 | Priority | Area | Current state |
 | --- | --- | --- |
 | **P0** | Security and admin | No Steamworks auth, password verification, `0x0000` Lua checksum, or admin roles/commands (`0x0130` sends default role only). Loopback `-nosteam` only. |
-| **P1** | `--zombies` outfits & hit sync (`#14`) | Live playtest on `093585d` found two open bugs: zombies spawn naked in underwear (`PSTZ`/`outfit_id` mismatch) and vanish on melee hit instead of staggering or leaving a visible corpse (`0x009C`/`0x0035`/`0x0032`). |
-| **P1** | Remaining live sign-off and `#9` | Invisible trees and the hard black `x=10640` road cutoff wall are fixed live (`093585d`; `#9` stays `[OPEN]` for the dark far chunk edge and minor overlay diffs). Stove Settings dial (`0x00C6`), axe-vs-window (`0x009A`), vanilla eat durations (`4.6–13.9 s`), `#3` returning-player reconnect, `#5`/`#6`/`#7`, and `0x09` ground items remain `[E2E-VERIFIED]` awaiting live check. |
+| **P1** | Live M3 playtest gaps (`#14`) | Clothed living zombies, stomp kills, visible corpses, multi-part bites/bleeding, and window breaking are live-verified. Three fresh live gaps remain open: dead zombie corpses strip naked and teleport slightly on kill; hotbar Back/Belt attach is not wired yet; first-aid bandaging/bleeding treatment and zombie door destruction are still in progress. |
+| **P1** | Remaining live sign-off and `#9` | `#9` stays `[OPEN]` for the dark far chunk edge and minor overlay diffs (the hard black `x=10640` cutoff is fixed live). Stove Settings dial (`0x00C6`), vanilla eat durations (`4.6–13.9 s`), `#3` returning-player reconnect, `#5`/`#6`/`#7`, `269/269` sandbox presets, corpse looting, and `0x09` ground items remain `[E2E-VERIFIED]` awaiting live check. |
 | **P1** | Format and entity gaps | `222 / 1,344` `server-ref` chunks fail strict verifier; `Base.Animal` (`>= 259 B`) and Build 42 `GameEntity` (`0x012D`/`0x012E`), `FluidContainer`, and `Durability` components are unimplemented. |
-| **P2** | 100-player scale (`#13`) | Single shared transport forwarder (`mpsc::channel(4096)` in `transport.rs`) can back-pressure under bursts; 2/32/100-player `--release` benchmarks remain `[PENDING]`. |
-| **P3** | M3 depth and M4-M5 gameplay | Wounds/bleeding/armor/reload, zombie migration and living-population save, vehicles, construction/barricades, crafting (`0x012D`), utilities, farming, animals, factions, and `mlua` plugins are not implemented yet. |
+| **P2** | 100-player scale (`#13`) | 2/32/100-player headless `--release` load is `[MEASURED]` (`63.96 MiB` private at 100p), but co-located `O(N^2)` movement fan-out hits `110.61%` of 1 core and the single shared transport forwarder (`mpsc::channel(4096)` in `transport.rs`) can back-pressure under bursts. |
+| **P3** | M3 depth and M4-M5 gameplay | Disease/infection progression, clothing protection/armor, firearm reload, zombie migration and living-population save, vehicles, construction/barricades, crafting (`0x012D`), utilities, farming, animals, factions, and `mlua` plugins are not implemented yet. |
 
 ## Screenshots
 
@@ -116,7 +128,7 @@ Captured live with unmodified Project Zomboid Build `42.23.0 bda9fe80f6` clients
 
 ## Quick start
 
-Requires Rust `1.101` or newer and a local Steam installation of Project Zomboid **Build 42.23.0** (`bda9fe80f6`). All `335` offline unit and localhost UDP E2E tests run without game files (`9` local `#[ignore]` tests validate against game files and the local M1 capture).
+Requires Rust `1.101` or newer and a local Steam installation of Project Zomboid **Build 42.23.0** (`bda9fe80f6`). All `352` offline unit and localhost UDP E2E tests run without game files (`11` local `#[ignore]` tests validate against game files and the local M1 capture).
 
 ```sh
 git clone https://github.com/xhthc/Barricade.git
@@ -125,7 +137,7 @@ cargo test --workspace --locked
 cargo build --release --locked -p barricade-server
 ```
 
-Run the native Muldraugh server on loopback (add `--zombies` to enable opt-in outdoor zombies and combat in a separate save directory):
+Run the native Muldraugh server on loopback (add `--zombies` to enable opt-in outdoor zombies and combat in a separate save directory, or `--sandbox-preset Outbreak` to select one of the 5 vanilla Build `42.23.0` presets):
 
 ```sh
 ./target/release/barricade-server \
@@ -135,10 +147,10 @@ Run the native Muldraugh server on loopback (add `--zombies` to enable opt-in ou
   --log-level info
 ```
 
-On Windows, the isolated sandbox launcher starts `barricade-server` and two clean `-nosteam` clients without touching `%USERPROFILE%\Zomboid` (pass `-SandboxDir <sandbox-dir>` to override the local default):
+On Windows, the isolated sandbox launcher starts `barricade-server` and two clean `-nosteam` clients without touching `%USERPROFILE%\Zomboid` (pass `-Zombies`, `-SandboxPreset Outbreak`, or `-SandboxDir <sandbox-dir>` as needed):
 
 ```powershell
-.\tools\dev\play-barricade.ps1 -Players 2 -Release -ResetWorld -SandboxDir "<sandbox-dir>"
+.\tools\dev\play-barricade.ps1 -Players 2 -Release -Zombies -SandboxPreset Outbreak -ResetWorld
 ```
 
 Connect from a stock `42.23.0` client started with `-nosteam` and a disposable `-cachedir` to `127.0.0.1:16261`. Press `Ctrl+C` to flush `world.barricadedb` and shut down cleanly.
@@ -151,10 +163,10 @@ Full subsystem matrix: [docs/ROADMAP.md](docs/ROADMAP.md).
 | --- | --- | --- |
 | **M0** | Six-crate workspace, RakNet 4 UDP transport, capture proxy, Build `42.23.0` login handshake | `[LIVE-VERIFIED]` |
 | **M1** | Native Muldraugh v253 chunks, 2-client movement, shared doors, anti-dupe transfers, `world.barricadedb` | `[LIVE-VERIFIED]` |
-| **M2** | Universal 5,092-item codec, vanilla loot, appliances, timed actions, chat, ground items, `0x0004` resume, v5 save, multi-channel `#5`, windowed `#6`, batch `#7` | `[LIVE-VERIFIED]` (core, trees, highway streaming) / `[E2E-VERIFIED]` (`#3` resume, `#5`/`#6`/`#7`, stove dial, axe-window, eat durations) |
-| **M3** | Opt-in zombies/combat/corpses (`--zombies`), wounds/bleeding/armor/reload, Steam auth, passwords, admin/roles | `[LIVE-VERIFIED]` (outdoor `--zombies` spawn, first kill, `0x0016` death screen) / `[IN-PROGRESS]` (outfits, hit/corpse sync) / `[PLANNED]` (wounds, migration, auth, RBAC) |
+| **M2** | Universal 5,092-item codec, vanilla loot, appliances, timed actions, chat, ground items, `0x0004` resume, v5 save, `269/269` `SandboxOptions`, multi-channel `#5`, windowed `#6`, batch `#7` | `[LIVE-VERIFIED]` (core, trees, highway streaming, window breaking) / `[E2E-VERIFIED]` (`#3` resume, `#5`/`#6`/`#7`, `SandboxOptions`, stove dial, eat durations) |
+| **M3** | Opt-in zombies/combat/corpses (`--zombies`), multi-part wounds/bleeding, first aid, Steam auth, passwords, admin/roles | `[LIVE-VERIFIED]` (clothed zombies, stomp kills, corpses, per-part bites/bleeding, `0x0016` death screen) / `[IN-PROGRESS]` (corpse outfit/pos, hotbar attach, bandaging, zombie door breaking) / `[PLANNED]` (infection progression, migration, auth, RBAC) |
 | **M4** | Vehicles, building/barricades, crafting (`0x012D`), utilities, erosion, farming, animals, fluids | `[PLANNED]` |
-| **M5** | Workshop Lua mod loading, `mlua` server plugin API, 32-player and 100-player load verification | `[PLANNED]` |
+| **M5** | Workshop Lua mod loading, `mlua` server plugin API, 32-player and 100-player load verification | `[IN-PROGRESS]` (2/32/100p headless `--release` `[MEASURED]` at `63.96 MiB`) / `[PLANNED]` (32p 1 h soak, WAN/`--zombies`, mods, `mlua`) |
 
 ## Repository layout and protocol coverage
 
@@ -165,11 +177,11 @@ The workspace is organized into six `barricade-*` crates:
 | [barricade-core](crates/barricade-core) | Pure domain types: `BuildVersion`, IDs, ticks, coordinates, delivery modes (zero I/O or async) |
 | [barricade-raknet](crates/barricade-raknet) | RakNet 4 UDP transport, framing, ACK/NACK, split reassembly, per-peer rate and size limits |
 | [barricade-protocol](crates/barricade-protocol) | Bounded Build `42.23.0` wire codecs, 16-class `InventoryItem` encoder, packet registry |
-| [barricade-formats](crates/barricade-formats) | `.lotheader`/`.lotpack`/`.tiles` map readers, v253 chunk synthesizer, script and Lua loot parsers |
-| [barricade-proxy](crates/barricade-proxy) | Local MITM capture, offline inspector, diffing, and structural Milestone 1 auditor (dev only) |
+| [barricade-formats](crates/barricade-formats) | `.lotheader`/`.lotpack`/`.tiles` map readers, v253 chunk synthesizer, `SandboxOptions`, script and Lua loot parsers |
+| [barricade-proxy](crates/barricade-proxy) | Local MITM capture, offline inspector, diffing, structural M1 auditor, and multi-player load benchmark driver (dev only) |
 | [barricade-server](crates/barricade-server) | Fixed-tick authoritative game loop, session lifecycle, timed action queues, combat/zombies, `world.barricadedb` v5 |
 
-**Protocol coverage:** `91 / 306` top-level Build `42.23.0` `0x86` opcodes registered in [crates/barricade-protocol/src/registry.rs](crates/barricade-protocol/src/registry.rs), plus `2` RakVoice (`0x2C` / `0x2D`) negotiation frames and nested `0x0099..=0x009E` combat targets inside `0x0098`.
+**Protocol coverage:** `93 / 306` top-level Build `42.23.0` `0x86` opcodes registered in [crates/barricade-protocol/src/registry.rs](crates/barricade-protocol/src/registry.rs), plus `2` RakVoice (`0x2C` / `0x2D`) negotiation frames and nested `0x0099..=0x009E` combat targets inside `0x0098`.
 
 **Build 42.23.0 Protocol Reference (306 opcodes):** [docs/protocol/README.md](docs/protocol/README.md) documents all 306 game opcodes, packet channels, v253 chunks, player state, inventory codecs, combat, vehicles, and `GameEntity` components.
 
