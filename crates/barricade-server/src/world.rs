@@ -477,6 +477,10 @@ pub(crate) fn valid_pos(pos: WorldPos) -> bool {
     pos.x.is_finite() && pos.y.is_finite() && SquareCoord::is_valid_z(pos.z)
 }
 
+pub(super) fn profile_key(username: &str) -> String {
+    username.to_ascii_lowercase()
+}
+
 fn advance_revision(revision: &mut u64) -> Result<(), WorldError> {
     *revision = revision
         .checked_add(1)
@@ -581,7 +585,7 @@ impl WorldState {
     }
 
     pub fn profile(&self, username: &str) -> Option<&PlayerProfile> {
-        self.profiles.get(username)
+        self.profiles.get(&profile_key(username))
     }
 
     fn add_profile(
@@ -594,7 +598,7 @@ impl WorldState {
         let offline_key = ContainerKey::OfflinePlayer(self.profile_names.len());
         self.profile_names.push(username.clone());
         self.profiles.insert(
-            username.clone(),
+            profile_key(&username),
             PlayerProfile {
                 username,
                 last_pos,
@@ -620,29 +624,31 @@ impl WorldState {
             || self
                 .players
                 .values()
-                .any(|player| player.username == username)
+                .any(|player| player.username.eq_ignore_ascii_case(&username))
         {
             return false;
         }
-        let pos = if let Some(profile) = self.profiles.get_mut(&username) {
+        let key = profile_key(&username);
+        let (canonical_username, pos) = if let Some(profile) = self.profiles.get_mut(&key) {
             if profile.health == 0.0 {
                 profile.health = 100.0;
             }
+            let canonical = profile.username.clone();
             let pos = profile.last_pos;
             let offline_key = profile.offline_key;
             self.rebind_inventory(offline_key, ContainerKey::PlayerInventory(online_id));
-            pos
+            (canonical, pos)
         } else {
             self.add_profile(username.clone(), pos, None, 100.0);
             self.changed();
-            pos
+            (username, pos)
         };
         self.players.insert(
             online_id,
             PlayerEntity {
                 online_id,
                 peer_id,
-                username,
+                username: canonical_username,
                 pos,
                 loaded_chunks: HashSet::new(),
             },
@@ -680,7 +686,8 @@ impl WorldState {
             return false;
         }
         if pos != player.pos {
-            let Some(profile) = self.profiles.get_mut(&player.username) else {
+            let key = profile_key(&player.username);
+            let Some(profile) = self.profiles.get_mut(&key) else {
                 return false;
             };
             profile.last_pos = pos;
@@ -1758,7 +1765,8 @@ impl WorldState {
             ContainerKey::OfflinePlayer(slot) => self.profile_names.get(slot)?,
             _ => return None,
         };
-        self.profiles.get_mut(owner)
+        let key = profile_key(owner);
+        self.profiles.get_mut(&key)
     }
 
     fn index_item(&mut self, id: ItemId, location: ContainerKey) {
@@ -1845,7 +1853,7 @@ impl WorldState {
                 ContainerKey::PlayerInventory(_) | ContainerKey::OfflinePlayer(_)
             ) {
                 let owner = self.inventory_owner(key).unwrap();
-                assert_eq!(&self.profiles[owner].inventory_items, ids);
+                assert_eq!(&self.profile(owner).unwrap().inventory_items, ids);
             }
         }
         assert_eq!(seen.len(), self.items().len());
@@ -1857,12 +1865,12 @@ impl WorldState {
             assert_eq!(items.len(), corpse.container_items.len());
             assert_eq!(items, corpse.container_items.iter().copied().collect());
         }
-        for (name, profile) in &self.profiles {
-            assert_eq!(name, &profile.username);
+        for (key, profile) in &self.profiles {
+            assert_eq!(key, &profile_key(&profile.username));
             for id in &profile.inventory_items {
                 assert_eq!(
                     self.inventory_owner(self.items[id].location),
-                    Some(name.as_str())
+                    Some(profile.username.as_str())
                 );
             }
         }

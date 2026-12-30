@@ -1,27 +1,56 @@
 # Changelog
 
-All notable changes in Barricade are tracked here against actual `main` merges. Target game build: **Project Zomboid Build 42.23.0** (`bda9fe80f6`, `WorldVersion 253`).
+All notable changes in Barricade are tracked here against `main` commits. Target game build: **Project Zomboid Build 42.23.0** (`bda9fe80f6`, `WorldVersion 253`).
 
-## Pre-Alpha v0.1-prealpha (2026-12-30)
+## Unreleased (`main`)
+
+### TZ-20: Issue `#3` returning-player gaps, vanilla `ISEatFoodAction` duration, and documentation sync
+- Emitted `0x0027 ServerMap` and `0x006E MetaData` unconditionally on `0x0006 PlayerConnect` so returning players who skip `0x0005 CreatePlayer` initialize their map grid and metadata (`[E2E-VERIFIED]`).
+- Stopped emitting partial `0x0011 SyncClothing` on `0x0006 PlayerConnect` so returning players do not have starter clothing stripped on Build `42.23.0`.
+- Accepted valid vanilla `chunk_grid_width` values `12..=20` in `PlayerConnectRequest`, `ServerMapPacket`, `RequestZipList`, `CancelZipList`, `ChunkObjectStateRequest`, and `barricade-server` chunk queues.
+- Made `WorldState::profile`, `spawn_player`, and `0x0004 LoadPlayerProfile` account lookup ASCII case-insensitive to match `0x0001 Login`, and sent initial returning-player `0x00A8 PlayerStats` on `ReliableOrdered` channel `0` so it cannot race ahead of `0x0007 ConnectedPlayer`.
+- Matched Build `42.23.0` `ISEatFoodAction:getDuration()` × `20 ms/tick` (`4,640 / 9,280 / 13,920 ms` food; `3,420 / 6,840 / 10,260 ms` drinks; `3,200 ms` `popcan`; `9,200 ms` 0-hunger items; explicit `EatTime > 0` override) (`[UNIT-VERIFIED]` `[E2E-VERIFIED]`).
+- Synced `README.md`, `README_RU.md`, `docs/KNOWN_ISSUES.md`, `docs/ROADMAP.md`, `docs/ARCHITECTURE.md`, `docs/STATUS.md`, `CONTRIBUTING.md`, and `CHANGELOG.md` with `6ee1249` + `83e5355` (`91 / 306` opcodes, `335` offline tests + `9` local checks, `korsai` `404` / `deslop-please` `45`) and linked [docs/protocol/README.md](docs/protocol/README.md).
+
+### TZ-DOCS-PROTO (`83e5355`, `38d194a`): Clean-room Build 42.23.0 protocol reference
+- Published the sanitized 7-document clean-room wire reference under [docs/protocol/README.md](docs/protocol/README.md) covering all `306` Build `42.23.0` game opcodes, non-`0x86` RakNet/RakVoice frames, v253 chunks, player state, inventory codecs, zombies/combat, vehicles, utilities, farming, animals, and `GameEntity` components.
+
+### TZ-19-ASTRA (`6ee1249`): Five live-playtest bug fixes, M3 zombies/combat/corpses, and `#5`/`#6`/`#7`
+- **5 live-playtest bug fixes (`[UNIT-VERIFIED]` / `[E2E-VERIFIED]`):** wrote separate seasonal `IsoTree` trunk + foliage + species/erosion records; wired `0x00C6` `stove.setOvenParamsAndToggle` oven settings command; wired `0x0098`/`0x009A` axe-vs-window shatter + `0x0089` glass; implemented passive hunger metabolism + `healthFromFoodTimer` ("Well Fed") across all four moodle thresholds in `160 B` `0x00A8`; added moving chunk-grid streaming, `0x0027` recentering, per-peer chunk queues, `SameOnServer` CRC checks, and a 512-entry compressed terrain LRU cache.
+- **Multi-channel delivery (`#5`), windowed `0x002B` (`#6`), and batch `0x0078` (`#7`) (`[E2E-VERIFIED]`):** routed outbound packets across Build `42.23.0` channels `0..14` and reliability modes (verified against 6,775 server packets in the stock M1 capture); added 200-part `0x002B` windows gated by `PartDataACK (type = 4)` up to `50 MiB`; expanded `0x0078` to atomic batches of up to 64 items across nested bags (`0x08`, 8 levels), corpses (`0x01`), and existing vehicle parts (`0x06`/`0x05`) with recursive `extra_data` dictionary remapping.
+- **Opt-in M3 zombies, combat, and lootable corpses (`--zombies`, default off) (`[E2E-VERIFIED]`):** added deterministic outdoor placement from `.lotheader` `zombie_intensity` (`512` cap), hit/ammo/PvP/safety validation (`0x0098` + nested `0x0099..=0x009E`, `0x009F..=0x00A2`, `0x00AD`), and lootable corpses (`0x0083` / `0x0085`). Registered opcodes rose to `91 / 306` top-level + `2` RakVoice.
+- **Persistence breaking note (`world.barricadedb` v5 `CMB1`):** extended v5 snapshots with an optional `CMB1` combat block (corpses, player health, weapon ammo, door damage) and new body/bag/vehicle item location tags. Extended saves cannot be read by older pre-TZ-19 builds; back up saves or use a separate `--save-dir` when testing.
+
+### PR `#16` (`2e712f9`, `23af3c5`): Structural `0x007D`/`0x007E` audit parser (`#10`)
+- Thanks to **@SuNeK9** for replacing the raw 4-byte window scan in `barricade-proxy/src/audit.rs` with bounded structural parsers for `0x007D` compressed item groups and `0x007E` removals, completing `ContainerId` wire lengths (`0x02`, `0x03`, `0x05`, `0x06`, `0x08`, `0x09`) and validating packets before mutating pending transfers.
+
+### TZ-17A & TZ-17B (`e871b76`, `e49b537`, `f3e748e`): v5 persistence, `0x0004` resume, RakNet/verifier hardening, and handler split
+- Split `protocol_handler.rs` into subsystem modules under `handler/`, moved server boot and snapshot I/O to the blocking thread pool, added `world.barricadedb` v5 persistence (appliances, windows, food fractions, character snapshots), implemented `0x0004 LoadPlayerProfile` character resume (`#3`), `0x0074`/`0x0066`/`0x0073`/`0x000E` handling, and M3 zombie ownership authority.
+- Fixed `barricade-raknet` mixed-reliability channel ordering and exhausted-retry eviction, expanded `verify_iso_chunk_42_23` for v253 blood splats/generators/erosion, exported `.lotpack` `zombie_intensity`, and linked GitHub Discussions (`#15`).
+
+## Pre-Alpha v0.1.0-prealpha (`c67f154`, 2026-12-30)
+
+### Tooling, OSS launch, and Barricade rebrand (`6b98305`, `b6bc7d8`, `c67f154`)
+- Completed the Barricade rebrand across crates, binaries, formats, scripts, and docs; added `CONTRIBUTING.md`, `SECURITY.md`, PR/issue templates, `deny.toml`, `docs/KNOWN_ISSUES.md`, and initial `korsai` / `deslop-please` baselines.
 
 ### TZ-SHIP-01: Pre-release polish, 5 surgical fixes, path sanitization, and live screenshots
-- Replaced raw `.lotheader` `jumbo_tree_01_0` (`0x001C1800`) placeholders inside `IsoTree` (`class_id = 0x1C`) with deterministic Build `42.23.0` seasonal vanilla jumbo tree sprites (`SEASONAL_JUMBO_TREE_SPRITES`, verified against `1,122` `server-ref` chunks; `0` placeholder sprites remain across `169 / 169` Muldraugh chunks).
+- Replaced raw `.lotheader` `jumbo_tree_01_0` (`0x001C1800`) placeholders inside `IsoTree` (`class_id = 0x1C`) with deterministic Build `42.23.0` seasonal vanilla jumbo tree sprites.
 - Handled inbound `C->S 0x00C5 SyncIsoObject` for `IsoStove` (`16`, clamping `maxTemperature` to `0.0..=500.0` and `secondsTimer >= 0`), `IsoLightSwitch` (`29`), and `IsoWindow` (`26`) with reach validation, `WorldState` updates, and chunk subscriber rebroadcasts.
-- Registered `0x0059 SmashWindow` (`13 B`, `NetObject + action`) and `0x0089 AddBrokenGlass` (`9 B`, `Tile`) in `barricade-protocol` (`66 / 306` opcodes), wired authoritative window `destroyed` / `glass_removed` transitions and broadcasts (`0x00C5` + `0x0089` on smash, `0x00C5` on glass removal) in `barricade-server`.
-- Wired `healthFromFoodTimer` into `PlayerStatsPacket` (`0x00A8`, exact `160 B`) and `ISEatFoodAction` so reducing hunger into the well-fed range (`<= 0.15`) emits positive `healthFromFoodTimer` ("Well Fed" moodle trigger).
+- Registered `0x0059 SmashWindow` (`13 B`, `NetObject + action`) and `0x0089 AddBrokenGlass` (`9 B`, `Tile`) in `barricade-protocol` (`66 / 306` opcodes at the time), wired authoritative window `destroyed` / `glass_removed` transitions and broadcasts in `barricade-server`.
+- Wired `healthFromFoodTimer` into `PlayerStatsPacket` (`0x00A8`, exact `160 B`) and `ISEatFoodAction`.
 - Disabled ANSI color escapes by default on legacy Windows PowerShell 5.1 consoles in `barricade-server/src/main.rs` (`WT_SESSION` / VT env / `NO_COLOR` / TTY detection).
-- Removed all hardcoded local drive paths from local smoke tests and all 7 `tools/dev/*.ps1` scripts (switching defaults to `$env:BARRICADE_SANDBOX_DIR` / `%LOCALAPPDATA%\barricade-pz-clean`), updated public GitHub links to `xhthc/Barricade`, and attached 3 cropped live multiplayer PNG screenshots to `README.md` and `README_RU.md`.
+- Removed all hardcoded local drive paths from local smoke tests and all 7 `tools/dev/*.ps1` scripts, updated public GitHub links to `xhthc/Barricade`, and attached 3 cropped live multiplayer PNG screenshots to `README.md` and `README_RU.md`.
 
 ### TZ-14B (`c884cab`): Appliances, timed actions, chat, multi-part doors, and ground items
-- Blocked generic `other` loot fallback on 15 specialized appliance and storage container types (`stove`, `microwave`, `toaster`, `coffeemaker`, `fridge`, `freezer`, `medicine`, `washer`, `dryer`, `clothingwasher`, `clothingdryer`, `barbecue`, `fireplace`, `oven`, `bin`) and applied authentic `ItemPickerJava` roll modifiers (`VANILLA_LOOT_MODIFIER = 0.6`). Stoves now spawn empty and fridges/freezers spawn food only.
-- Serialized interactive `IsoStove` (`class_id = 16`, 11-byte OFF tail), `IsoLightSwitch` (`class_id = 29`, 23 B room or modifiable RGB/bulb tail), and multi-part `DoubleDoor` / `GarageDoor` segment indices (`+2/+4/+8` open offsets). `verify_iso_chunk_42_23` passes `169 / 169` Muldraugh chunks and `1,122` real `server-ref` chunks at 100% sprite match.
-- Replaced instant `0x0078` transfers with a tick-driven timed queue and mid-timer `reserved_items` lock (competing pickups return `Reject`; cancel and disconnect release locks).
+- Blocked generic `other` loot fallback on 15 specialized appliance and storage container types and applied authentic `ItemPickerJava` roll modifiers (`VANILLA_LOOT_MODIFIER = 0.6`). Stoves spawn empty and fridges/freezers spawn food only.
+- Serialized interactive `IsoStove` (`class_id = 16`), `IsoLightSwitch` (`class_id = 29`), and multi-part `DoubleDoor` / `GarageDoor` segment indices (`+2/+4/+8` open offsets). `verify_iso_chunk_42_23` passed `169 / 169` Muldraugh chunks and `1,122` real `server-ref` chunks at 100% sprite match.
+- Replaced instant `0x0078` transfers with a tick-driven timed queue and mid-timer `reserved_items` lock.
 - Added a `0x007A` / `0x0079` timed action scheduler covering `ISOpenCloseDoor` (single, 4-part double, N-part garage), `ISOpenCloseWindow`, `ISToggleStoveAction`, `ISToggleLightAction`, `ISEquipWeaponAction`, `ISUnequipAction`, `ISWearClothing`, and `ISEatFoodAction`.
 - Fixed `0x00C5 SyncIsoObject` door offsets (`19`, `20`, `25..27`), added `hasParts` garage lists (`65 B` / `77 B`), and added typed `Stove`, `Window`, and `LightSwitch` sync payloads.
 - Added `0x0010`..`0x0013` and `0x0057` climb/vault relays, `0x0080` / `0x0088` / `0x00A8` item and player stats sync, live chat (`0x0110` / `0x0111` / `0x0112` / `0x0116` + `0x010E` / `0x010F` PM lifecycle), and 3D ground WorldItems (`0x0081` / `0x0084` + `ContainerId` `0x01` / `0x02` / `0x09`).
 
 ### TZ-14A (`8077a59`): Item codec audit hotfixes, lifecycle packets, `world.barricadedb` v4, exact room loot
-- Resolved all TZ-SPEC-02 P0/P1 `InventoryItem` wire codec defects across Build `42.23.0` (`ItemVisual` omit/RGB-tint fix removing the 114-item `AllowRandomTint` NPE, `Map` header order, `KeyRing` 0 B tail, `Base.Animal` exclusion and typed `Err` guard, `i8::MAX` condition clamp, `Weapon` / `Food` / `Radio` / `Literature` / `Drainable` / `WeaponPart` / `Key` / `Moveable` fields).
+- Resolved all TZ-SPEC-02 P0/P1 `InventoryItem` wire codec defects across Build `42.23.0` (`ItemVisual` omit/RGB-tint fix removing the 114-item `AllowRandomTint` NPE, `Map` header order, `KeyRing` 0 B tail, `Base.Animal` exclusion and typed `Err` guard, `i8::MAX` condition clamp, and subclass fields).
 - Matched stock Java `HashMap` bucket order in `ItemCatalog::stock_42_23_order` (`Base.Axe = 4360`, `Base.Bandage = 2689`) and persisted `WorldDictionary` with tombstones in `world.barricadedb` v4 (backward-compatible with v1/v2/v3).
 - Added `0x0069 PlayerTimeout`, `0x006C ServerQuit`, `0x010F PlayerLeaveChat`, FIFO `OnlineId` recycling with `session_generation` fencing, and a 2-second idle `0x000D` heartbeat.
 - Fixed `spawn.rs::player_trailer` 3-byte shift, emitted `MuscleStrainFactor = "1.0"`, and switched loot lookup to exact per-square `room_name_for_square`.

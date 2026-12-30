@@ -1,8 +1,10 @@
 # Known Issues and Open Engineering Debt
 
-Baseline: `v0.1.0-prealpha` (`main`, Project Zomboid Build `42.23.0 bda9fe80f6`, `WorldVersion 253`, `66 / 306` opcodes registered).
+Baseline: `v0.1.0-prealpha` (`main`, Project Zomboid Build `42.23.0 bda9fe80f6`, `WorldVersion 253`, `91 / 306` top-level opcodes + `2` RakVoice frames + nested `0x0099..=0x009E`, `335` offline tests + `9` local `#[ignore]` checks).
 
-Status tags match [docs/STATUS.md](STATUS.md) and [docs/ROADMAP.md](ROADMAP.md): `[LIVE-VERIFIED]`, `[E2E-VERIFIED]`, `[UNIT-VERIFIED]`, `[OPEN]`, and `[PENDING]`.
+See also: [Build 42.23.0 Protocol Reference (306 opcodes)](protocol/README.md) · [Status log](STATUS.md) · [Roadmap](ROADMAP.md).
+
+Status tags: `[LIVE-VERIFIED]`, `[E2E-VERIFIED]`, `[UNIT-VERIFIED]`, `[OPEN]`, and `[PENDING]`.
 
 ## P0 — Security and public-release blockers
 
@@ -14,47 +16,41 @@ Do not expose `barricade-server` to the public internet until every item below i
 | Account passwords | `LoginRequest` (`0x0001`) checks build version and active case-insensitive username collision only; passwords are ignored and no account store exists. | Disconnected profiles have no authenticated owner; another player can reclaim a saved username. |
 | Lua checksum (`0x0000`) | `ConnectionDetails` sends `DoLuaChecksum = "false"`; `0x0000 Checksum` is unimplemented. | Modified client Lua scripts pass unchecked. |
 | RBAC and admin packets | `PlayerRolePacket` (`0x0130`) sends a hardcoded non-admin role; admin and moderation opcodes (`0x00E3`..`0x00F1`, kicks, bans, whitelists) are absent. | No server administration, role capabilities, or moderation enforcement. |
-| Persistence and `0x0004` reload | `world.barricadedb` v4 saves doors, containers, items, profiles, `WorldDictionary`, and `seeded_loot_chunks`; stove/light/window toggles, partial food fractions, health, stats, and XP stay in memory. `0x0004 LoadPlayerProfile` always reports slot `0` missing. | Appliance states and partial food reset on restart; returning players recreate character appearance. |
-| Movement and action authority | `0x000D` accepts any finite `(x, y)` and valid `z` without collision or speed bounds and broadcasts to all peers; relays (`0x0010`..`0x0013`, `0x0057`) lack full visibility, obstruction, and server-side timing checks. | Clients can teleport, clip through walls, or emit out-of-range state changes. |
+| Movement and action authority | `0x000D` / `0x000E` accept finite coordinates without collision or speed bounds; visual/climb relays (`0x0010`..`0x0013`, `0x0057`) lack full line-of-sight and obstruction checks. | Clients can teleport or clip through walls. |
 
-## P1 — Verified protocol, transport, and format bugs
+## P1 — Open protocol, format, and live-verification items
 
-| Component / Opcode | Verified defect on `main` | Reference |
+Closed since `v0.1.0-prealpha` (all `[E2E-VERIFIED]` / `[UNIT-VERIFIED]`, awaiting live GUI sign-off): `#3` `0x0004` returning-player resume + v5 persistence + TZ-20 join fixes (`0x0027`/`0x006E` on `0x0006`, no partial `0x0011`, `12..=20` grid widths, case-insensitive profile lookup, ch-0 initial `0x00A8`), `#5` multi-channel delivery (`0..14`) + RakNet mixed-reliability/retry-eviction fixes, `#6` windowed `0x002B` with `PartDataACK`, `#7` batch `0x0078` + nested containers/remapping, `#10` (PR `#16` by `@SuNeK9`) structural `barricade-proxy` audit parser, and vanilla `ISEatFoodAction` durations.
+
+| Component / Item | Open state on `main` | Reference |
 | --- | --- | --- |
-| `barricade-raknet` mixed reliability | `deliver_ordered_frame` delivers sequenced frames without advancing `next_order_index`, while outbound sequenced sends share ordered indexing; mixing `UnreliableSequenced` and `ReliableOrdered` on one channel can strand ordered frames. | `crates/barricade-raknet/src/server.rs` |
-| `barricade-raknet` retry retention | `collect_nack_retransmits` and `collect_rto_retransmits` stop at `MAX_RETRIES` without evicting the entry, so active peers can retain exhausted `in_flight` slots until ACK or disconnect. | `crates/barricade-raknet/src/server.rs` |
-| Single RakNet channel | Game sends hardcode `ChannelId(0)` with `ReliableOrdered` instead of vanilla channels `0..14` and per-packet reliability modes. | `crates/barricade-server/src/protocol_handler.rs` |
-| `0x002B RequestData` cap | Hard `TRANSFER_LIMIT = 204,800 B` (`200 * 1024 B`) limit with no `PartDataACK (type = 4)` continuation window; rejects large modded `ConnectionDetails` payloads. | `crates/barricade-protocol/src/packets/transfer.rs` |
-| `0x0078` batches and `ContainerId` | Decodes single-entry transactions only (`count == 1`). Server `container_key` rejects `DeadBody` (`0x01`), `IsoObject` (`0x03`), `InventoryContainer` (`0x08`, bags-in-bags), and unimplemented tags (`0x05`, `0x06`). `extra_data` rewrites outer `registry_id` and `item_id` without remapping nested `registry_id` shorts. | `crates/barricade-protocol/src/packets/items.rs`, `item_codec.rs`, `crates/barricade-server/src/protocol_handler.rs` |
-| v253 `server-ref` chunk verifier | `222 / 1,344` real `server-ref` chunks fail strict `verify_iso_chunk_42_23` (nonzero `IsoFloorBloodSplat` counts, non-empty generators, rare object prefixes and trailers). | `crates/barricade-formats/src/chunk.rs`, `tests/muldraugh_smoke.rs` |
+| Live GUI confirmation | TZ-19/TZ-20 fixes (seasonal `IsoTree` trunk+foliage records, `0x00C6` oven button, axe-vs-window `0x0098`/`0x009A`, passive hunger + Well Fed, moving chunk-grid streaming, `#3` returning-player join, vanilla eat durations), `#5`/`#6`/`#7`, opt-in `--zombies` combat/corpses, `0x09` 3D ground items, and PowerShell 5.1 ANSI log output are `[E2E-VERIFIED]` / `[UNIT-VERIFIED]` and need live stock-client confirmation. | [docs/STATUS.md](STATUS.md) |
+| Road shadow seam (`#9`) | `[OPEN]` All 1,280 squares in 20 cone-road chunks match reference floor IDs and roof flags (72 overlay/gravel diffs), and moving past `x = 10640` passes headless native/UDP checks, but the reported visual seam and stopping distance still need live stock-client confirmation. | `crates/barricade-formats/src/chunk.rs`, [docs/STATUS.md](STATUS.md) |
+| `world.barricadedb` v5 `CMB1` compatibility | `[OPEN]` Snapshots written with the TZ-19 `CMB1` combat block (corpse slots, player health, weapon ammo, door damage, body/bag/vehicle item tags) cannot be read by older pre-TZ-19 builds. Use a separate `--save-dir` or back up saves before testing `--zombies`. | `crates/barricade-server/src/world/snapshot.rs` |
+| Starter clothing tracking | Returning `0x0006 PlayerConnect` skips emitting `0x0011 SyncClothing` because `character.worn_items` tracks looted clothing only, while starter clothes live in `character_blob`. Full authoritative starter + looted worn tracking is still open. | `crates/barricade-server/src/handler/auth.rs` |
+| v253 `server-ref` chunk verifier | `222 / 1,344` real `server-ref` chunks fail strict `verify_iso_chunk_42_23` (rare object prefixes/trailers beyond blood splats, generators, and erosion). | `crates/barricade-formats/src/chunk.rs`, `tests/muldraugh_smoke.rs` |
 | Build 42 entities and `Base.Animal` | `Base.Animal` (`>= 259 B` payload) is excluded from loot and rejected on wire; Build 42 `0x012D GameEntity`, `0x012E SyncEntityResource`, `FluidContainer`, and `Durability` components are unimplemented. | `crates/barricade-formats/src/item_schema.rs`, `crates/barricade-protocol/src/packets/item_codec.rs` |
-| Playtest visual and survival items | `[OPEN]` Muldraugh road dark square / chunk-boundary shadow seam (zero client errors; needs byte-level diff vs `server-ref`). `[PLANNED]` Passive hunger decay. Five TZ-SHIP-01 fixes (`IsoTree` seasonal sprites `[UNIT-VERIFIED]`, stove dial `C->S 0x00C5` `[E2E-VERIFIED]`, `0x0059`/`0x0089` window smash `[E2E-VERIFIED]`, `healthFromFoodTimer` `[E2E-VERIFIED]`, PowerShell 5.1 ANSI log guard `[UNIT-VERIFIED]`) plus `0x09` 3D ground drop/pickup await fresh live GUI sign-off. | [docs/STATUS.md](STATUS.md) |
-| `barricade-proxy` M1 auditor | `container_id_wire_len` handles only tags `0x00`, `0x01`, `0x04`, and `0x07` (missing `0x02 WorldObject` and `0x09 Floor`), and `slice_contains_i32_be` matches item IDs via a raw 4-byte window scan that can produce false positives. | `crates/barricade-proxy/src/audit.rs` |
 
-## P2 — Architecture and 100-player scale hotspots
+## P2 — Architecture and 100-player scale hotspots (`#13`)
 
-Static baseline captured with `korsai 0.24.0` (`.korsai-baseline.json`, `482` findings) and `deslop-please 0.3.0` (`.deslop-please.allow`, `70` findings).
+Static baseline captured with `korsai 0.24.0` (`.korsai-baseline.json`, `404` findings, down from `482`) and `deslop-please` (`.deslop-please.allow`, `45` allow entries, down from `70`). `blocking-in-async`, server/formats/protocol module cycles, `log-and-swallow`, `inert-config-field`, and the monolithic `protocol_handler.rs` are closed.
 
 | Area / Rule | Location | Why it matters |
 | --- | --- | --- |
-| `blocking-in-async` (`korsai`: 5) | `crates/barricade-server/src/engine.rs` (`run`, `drain`), `transport.rs` (`bind`), `crates/barricade-proxy/src/relay.rs` (`start_relay`, `run_capture_writer`) | Synchronous `std::fs` writes, opens, and renames run on Tokio tasks and can stall tick or relay loops. |
-| `module-cycle` (`korsai`: 5 / `deslop-please`: 4) | `barricade-server` (8-module cycle across `chunks`, `storage`, `world`, `engine`, `protocol_handler`, `transport`, `item_factory`, `session`), `barricade-formats` (`item_schema` <-> `catalog`), `barricade-protocol` (`frame` <-> `packets`), `barricade-proxy` (`inspect` <-> `audit`) | Tightly coupled internals make isolated testing and refactors harder across crates. |
-| `panic-reachable-from-pub` (`korsai`: 22) | `barricade-formats` (`chunk.rs`, `loot.rs`, `catalog.rs`, `item_schema.rs`), `barricade-protocol` (`codec.rs`, `item_codec.rs`, `items.rs`, `player_sync.rs`, `spawn.rs`), `barricade-server` (`chunks.rs`, `protocol_handler.rs`) | Indexing, `copy_from_slice`, and `swap` calls remain reachable from public entrypoints without type-level bounds. |
-| `silent-error` (7), `log-and-swallow` (1), `inert-config-field` (1), `duplicate-body` (4) | `barricade-raknet/src/server.rs` (`disconnect_peer` ignored), `barricade-proxy/src/relay.rs` (`task.await` ignored), `barricade-server/src/chunks.rs` (loot load error swallowed), `config.rs` (`server_name` unused), `barricade-formats` (duplicated binary helpers) | Hides disconnect/shutdown errors, leaves dead config fields, and duplicates low-level readers. |
-| `field-leak` & `long-file` (`deslop-please`: 25 / 3) | `WorldState` and `PeerSession` internals accessed cross-module; `udp_e2e.rs` (`3,483` lines), `chunk.rs` (`2,675` lines), `protocol_handler.rs` (`2,599` lines) | Large monolithic handlers and exposed struct fields increase regression risk as M3-M5 systems land. |
-| Serialized outbound forwarder | `crates/barricade-server/src/transport.rs` (`mpsc::channel(4096)`), `engine.rs` | One forwarder task serializes all outbound peer writes and retries; one slow peer or burst can back-pressure the loop. |
-| `O(N^2)` movement and state fan-out | `crates/barricade-server/src/protocol_handler.rs` (`PLAYER_UPDATE_RELIABLE`, `STATE`, `EQUIP`) | Every movement and relay packet broadcasts to all `sessions.in_world()` peers without spatial interest filtering or coalescing. |
-| Uncached synchronous chunk synthesis | `crates/barricade-server/src/chunks.rs`, `protocol_handler.rs` | Chunks synthesize synchronously on request with no shared compressed wire cache across overlapping subscribers. |
-| Multi-player `--release` benchmarks `[PENDING]` | [docs/BENCHMARKS.md](BENCHMARKS.md) | Only 0-player idle `--release` is `[MEASURED]`; 2-player `--release`, 32-player soak, and 100-player load targets remain `[PENDING]`. |
+| Serialized outbound forwarder (`#13`) | `crates/barricade-server/src/transport.rs` (`mpsc::channel(4096)`) | One forwarder task serializes all outbound peer writes and retry backoffs; one slow peer or burst can still stall other connections. |
+| Multi-player `--release` benchmarks (`#13`) `[PENDING]` | [docs/BENCHMARKS.md](BENCHMARKS.md) | Only 0-player idle `--release` is `[MEASURED]`; 2-player `--release`, 32-player soak, and 100-player load targets remain `[PENDING]`. |
+| `panic-reachable-from-pub` (`korsai`: 12) | `barricade-formats` (`catalog.rs`, `chunk.rs`, `item_schema.rs`, `loot.rs`), `barricade-protocol` (`codec.rs`, `items.rs`, `player_sync.rs`) | Indexing and slice helpers reachable from public entrypoints without type-level bounds (down from 22). |
+| `module-cycle` (1) & `silent-error` (1) | `barricade-proxy` (`audit` <-> `inspect`), `barricade-formats/src/item_schema.rs` (`parse_i32_prop`) | Only remaining crate-internal cycle (down from 5) and silent parse fallback (down from 7). |
+| `field-leak` (11), `long-file` (2), `wide-directory` (1) | `barricade-raknet/src/server.rs`, `barricade-formats/src/chunk.rs` (`2,764` lines), `barricade-server/tests/udp_e2e.rs` (`2,977` lines), `crates/barricade-server/src/` | Remaining structural debt tracked by `deslop-please` (down from 25 `field-leak` and 3 `long-file`). |
 
-## P3 — Unimplemented subsystems (M3-M5)
+## P3 — Remaining M3 depth and M4-M5 subsystems
 
 | Milestone | Subsystem | Current state |
 | --- | --- | --- |
-| **M3** | Zombies and population AI | `0x0033 ZombieRequest` accepted as no-op; no spawning, pathing, ownership handoff, or horde sync. |
-| **M3** | Combat, wounds, and corpses | No melee or firearm hit validation, bleeding/infection, death, respawn, or lootable corpses. |
-| **M4** | Vehicles | No vehicle spawning, physics authority, seats, fuel, parts, trunks, towing, or keys. |
-| **M4** | Construction, barricades, and utilities | No carpentry/metalworking builds, barricades, generators, electricity/water shutoff, or cooking heat. |
+| **M3** | Wounds, bleeding, armor, and reloading | Combat (`--zombies`, default off) validates hits, ammo consumption, bites (`25 HP`), thumps (`8` damage), and corpses (`[E2E-VERIFIED]`), but repeats overall HP across 17 body parts; wounds, bleeding, infection, armor, firearm reloading, and endurance remain open. |
+| **M3** | Zombie migration and living-population persistence | Deterministic outdoor spawning, ownership handoff, and corpse persistence work `[E2E-VERIFIED]`; cell migration, horde meta-simulation, and saving living zombies across restarts remain open. |
+| **M4** | Vehicles | Existing stationary vehicle part storage (`0x06`/`0x05`) is wired in inventory tests; vehicle spawning, physics authority, seats, fuel, driving, towing, keys, and collision damage are unimplemented. |
+| **M4** | Construction, barricades, and utilities | No carpentry/metalworking builds, barricades, generators, electricity/water shutoff, or cooking heat simulation. |
 | **M4** | Crafting, farming, animals, and fluids | No `0x012D`/`0x012E` recipes/workstations, farming/foraging/trapping, livestock, or `FluidContainer` mixing. |
-| **M5** | Factions, safehouses, trading, and admin | No factions, safehouse claims, player-to-player trading, RCON, or moderation tools. |
-| **M5** | Modding and `mlua` plugins | No Workshop Lua mod loading, checksum verification, or sandboxed `mlua` server plugin API. |
+| **M5** | Factions, safehouses, trading, and admin | No Steam auth, password store, factions, safehouse claims, player-to-player trading, RCON, or moderation tools. |
+| **M5** | Modding and `mlua` plugins | No Workshop Lua mod loading, `0x0000` checksum verification, or sandboxed `mlua` server plugin API. |

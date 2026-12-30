@@ -572,6 +572,7 @@ pub struct CreatePlayerResponse {
     body_parts: Bytes,
     xp: Bytes,
     pub worn: Vec<(String, u16)>,
+    // korsai-ignore[field-leak]: decoded wire packet DTO field with no invariant tying it to private body_parts/xp blobs
     pub display_name: String,
 }
 
@@ -1211,7 +1212,7 @@ pub struct PlayerConnectRequest {
 impl PlayerConnectRequest {
     pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
         match *payload {
-            [slot @ 0..=3, chunk_grid_width @ 1..=13] => Ok(Self {
+            [slot @ 0..=3, chunk_grid_width @ 12..=20] => Ok(Self {
                 slot,
                 chunk_grid_width,
             }),
@@ -1511,6 +1512,7 @@ pub struct ServerMapPacket {
     pub slot: u8,
     pub x: i32,
     pub y: i32,
+    pub chunk_grid_width: u8,
     pub loaded: [bool; 9],
 }
 
@@ -1520,6 +1522,7 @@ impl ServerMapPacket {
             slot,
             x: pos.x.floor() as i32,
             y: pos.y.floor() as i32,
+            chunk_grid_width: 13,
             loaded: [true; 9],
         }
     }
@@ -1529,23 +1532,36 @@ impl ServerMapPacket {
         let slot = r.read_u8()?;
         let x = r.read_i32_be()?;
         let y = r.read_i32_be()?;
-        require(slot < 4 && r.read_u8()? == 13, "ServerMap header")?;
+        let chunk_grid_width = r.read_u8()?;
+        require(
+            slot < 4 && (12..=20).contains(&chunk_grid_width),
+            "ServerMap header",
+        )?;
         let mut loaded = [false; 9];
         for b in &mut loaded {
             *b = r.read_bool()?;
         }
         require(r.read_u32_be()? == 0, "corrupt chunk count")?;
         r.ensure_eof()?;
-        Ok(Self { slot, x, y, loaded })
+        Ok(Self {
+            slot,
+            x,
+            y,
+            chunk_grid_width,
+            loaded,
+        })
     }
 
     pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
-        require(self.slot < 4, "ServerMap slot")?;
+        require(
+            self.slot < 4 && (12..=20).contains(&self.chunk_grid_width),
+            "ServerMap slot",
+        )?;
         let mut w = PacketWriter::new();
         w.write_u8(self.slot);
         w.write_i32_be(self.x);
         w.write_i32_be(self.y);
-        w.write_u8(13);
+        w.write_u8(self.chunk_grid_width);
         for b in self.loaded {
             w.write_bool(b);
         }

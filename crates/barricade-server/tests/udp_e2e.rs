@@ -1132,7 +1132,9 @@ async fn multi_class_loot_transfer_race_and_restart_no_reseed_over_udp() {
     let local_a = alice.game_reply(packet_id::CONNECTED_PLAYER).await;
     let a = i16::from_be_bytes(local_a.payload[3..5].try_into().unwrap());
     alice.game_reply(packet_id::PLAYER_ROLE).await;
+    alice.game_reply(packet_id::SERVER_MAP).await;
     alice.game_reply(packet_id::CLIMATE_MANAGER).await;
+    alice.game_reply(packet_id::META_DATA).await;
 
     let chest_cid = ContainerId::ObjectContainer {
         square: SPAWN,
@@ -1268,7 +1270,9 @@ async fn multi_class_loot_transfer_race_and_restart_no_reseed_over_udp() {
     let local_a2 = alice2.game_reply(packet_id::CONNECTED_PLAYER).await;
     let a2 = i16::from_be_bytes(local_a2.payload[3..5].try_into().unwrap());
     alice2.game_reply(packet_id::PLAYER_ROLE).await;
+    alice2.game_reply(packet_id::SERVER_MAP).await;
     alice2.game_reply(packet_id::CLIMATE_MANAGER).await;
+    alice2.game_reply(packet_id::META_DATA).await;
     alice2.game_reply(packet_id::PLAYER_STATS).await;
 
     // Restored inventory arrives first, then the remaining 4 items in chest (fridge is NOT sent because empty!).
@@ -2201,10 +2205,12 @@ async fn interactive_appliances_equip_wear_eat_and_visual_climb_relays_over_udp(
     let eat_acc = alice
         .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
         .await;
-    assert!(matches!(
-        NetTimedActionPacket::decode(&eat_acc.payload).unwrap().action,
-        TimedAction::Accept { duration_ms } if (1000..=4000).contains(&duration_ms)
-    ));
+    assert_eq!(
+        NetTimedActionPacket::decode(&eat_acc.payload)
+            .unwrap()
+            .action,
+        TimedAction::Accept { duration_ms: 4_640 }
+    );
     let item_stats_frame = alice.game_reply_skip_heartbeat(packet_id::ITEM_STATS).await;
     let item_stats = ItemStatsPacket::decode(&item_stats_frame.payload).unwrap();
     assert_eq!(item_stats.item_id, apple_id);
@@ -2226,6 +2232,11 @@ async fn interactive_appliances_equip_wear_eat_and_visual_climb_relays_over_udp(
         .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
         .await;
 
+    // Keep bob's RakNet session active while alice finishes a second 4.64 s meal.
+    bob.send(&[134, 0, 187]).await;
+    bob.game_reply_skip_heartbeat(packet_id::SCOREBOARD_UPDATE)
+        .await;
+
     // 6b. Eat remaining 50% -> 0x0080 SyncItemDelete + 0x00A8 PlayerStats + Done
     let eat_rest = NetTimedActionPacket {
         transaction_id: 7,
@@ -2238,9 +2249,15 @@ async fn interactive_appliances_equip_wear_eat_and_visual_climb_relays_over_udp(
         },
     };
     alice.send(&eat_rest.encode().unwrap().encode()).await;
-    alice
+    let eat_rest_acc = alice
         .game_reply_skip_heartbeat(packet_id::NET_TIMED_ACTION)
         .await;
+    assert_eq!(
+        NetTimedActionPacket::decode(&eat_rest_acc.payload)
+            .unwrap()
+            .action,
+        TimedAction::Accept { duration_ms: 4_640 }
+    );
     let del_frame = alice
         .game_reply_skip_heartbeat(packet_id::SYNC_ITEM_DELETE)
         .await;
@@ -2337,11 +2354,8 @@ async fn interactive_appliances_equip_wear_eat_and_visual_climb_relays_over_udp(
     let equip = EquipSync::decode(&frame.payload).unwrap();
     assert_eq!(equip.online_id, OnlineId(id));
     assert_eq!(equip.secondary, HandStatus::SameAsPrimary);
-    let clothing = returning.game_reply(packet_id::SYNC_CLOTHING).await;
-    assert_eq!(
-        SyncClothingPacket::decode(&clothing.payload).unwrap().items[0].item_id,
-        hat_id
-    );
+    // Returning PLAYER_CONNECT intentionally omits partial 0x0011 SyncClothing so starter clothing
+    // restored from character_blob is not stripped; chunk object syncs follow directly.
     let stove = returning.game_reply(packet_id::SYNC_ISO_OBJECT).await;
     assert!(
         matches!(SyncIsoObject::decode(&stove.payload).unwrap(), SyncIsoObject::Stove { square, activated: true, .. } if square == stove_sq)
@@ -2942,4 +2956,22 @@ async fn sync_iso_object_stove_dial_and_window_smash_broken_glass_over_udp() {
     }
 
     let (_summary, _dir) = server.shutdown_and_save().await;
+}
+
+#[tokio::test]
+async fn returning_player_case_insensitive_grid_width_and_join_sync_over_udp() {
+    let server = TestServer::start(ServerConfig::default()).await;
+    let mut initial = server.connect().await;
+    initial.enter_world_with_grid("Alice", 10695.5, 1, 12).await;
+    let (_, dir) = server.shutdown_and_save().await;
+
+    // Returning under different ASCII casing with vanilla max grid width 20 skips CreatePlayer,
+    // still receives ServerMap(width=20) + MetaData on PlayerConnect, and gets initial PlayerStats
+    // ordered on channel 0 behind ConnectedPlayer.
+    let restarted = TestServer::start_in(ServerConfig::default(), dir).await;
+    let mut returning = restarted.connect().await;
+    returning
+        .enter_world_with_grid("alice", 10695.5, 1, 20)
+        .await;
+    restarted.stop().await;
 }

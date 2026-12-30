@@ -5,14 +5,17 @@ use barricade_protocol::packets::*;
 use barricade_protocol::{GamePacketFrame, PacketWriter, ProtocolError, packet_id};
 use tracing::{debug, warn};
 
-use super::{CHUNK_GRID_WIDTH, DispatchError, ProtocolHandler, ServerCommand, door_sync, game};
+use super::{
+    CHUNK_GRID_WIDTH, DispatchError, MAX_CHUNK_GRID_WIDTH, ProtocolHandler, ServerCommand,
+    door_sync, game,
+};
 use crate::session::{LoadingStage, SessionManager, SessionState};
 use crate::world::{
     ChunkInterest, ChunkRoomInfo, ContainerKey, DEFAULT_MAX_LOOT_PER_CONTAINER, LootSeedContext,
     WorldState,
 };
 
-const GRID_CHUNKS: usize = (CHUNK_GRID_WIDTH as usize).pow(2);
+const MAX_GRID_CHUNKS: usize = (MAX_CHUNK_GRID_WIDTH as usize).pow(2);
 const CHUNKS_PER_TICK: usize = 64;
 const CHUNKS_PER_PEER: usize = 16;
 
@@ -164,7 +167,7 @@ impl ProtocolHandler {
                 }
                 let requests = RequestZipList::decode(body)?.entries;
                 let queue = self.pending_chunks.entry(peer).or_default();
-                if queue.len() + requests.len() > 2 * GRID_CHUNKS {
+                if queue.len() + requests.len() > 2 * MAX_GRID_CHUNKS {
                     return Err(DispatchError::Denied("too many pending terrain requests"));
                 }
                 queue.extend(requests);
@@ -173,7 +176,7 @@ impl ProtocolHandler {
             CANCEL_ZIP_LIST => {
                 let mut reader = frame.reader();
                 let count = reader.read_u32_be()? as usize;
-                if !(1..=GRID_CHUNKS).contains(&count) || reader.remaining() != count * 4 {
+                if !(1..=MAX_GRID_CHUNKS).contains(&count) || reader.remaining() != count * 4 {
                     return Err(ProtocolError::InvalidField("cancel zip request count").into());
                 }
                 let cancelled = (0..count)

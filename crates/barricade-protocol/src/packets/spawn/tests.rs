@@ -276,16 +276,18 @@ fn create_player_response_zeros_all_17_body_part_stiffness_floats() {
 
 #[test]
 fn join_distinguishes_local_clock_from_remote_appearance() {
-    assert_eq!(
-        PlayerConnectRequest::decode(&[2, 13])
-            .unwrap()
-            .encode()
-            .unwrap()
-            .payload
-            .as_ref(),
-        [2, 13]
-    );
-    for bad in [&[0, 13, 0][..], &[4, 13], &[0, 0], &[0]] {
+    for width in [12u8, 13, 20] {
+        assert_eq!(
+            PlayerConnectRequest::decode(&[2, width])
+                .unwrap()
+                .encode()
+                .unwrap()
+                .payload
+                .as_ref(),
+            [2, width]
+        );
+    }
+    for bad in [&[0, 13, 0][..], &[4, 13], &[0, 0], &[0, 11], &[0, 21], &[0]] {
         assert!(PlayerConnectRequest::decode(bad).is_err());
     }
     let player =
@@ -335,6 +337,21 @@ fn join_world_packets_enforce_layouts() {
     let body = map.encode().unwrap().payload;
     assert_eq!(body.len(), 23);
     assert_eq!(ServerMapPacket::decode(&body).unwrap(), map);
+    for width in [12u8, 20] {
+        let wide = ServerMapPacket {
+            chunk_grid_width: width,
+            ..map
+        };
+        assert_eq!(
+            ServerMapPacket::decode(&wide.encode().unwrap().payload).unwrap(),
+            wide
+        );
+    }
+    for bad_width in [11u8, 21] {
+        let mut bad = body.to_vec();
+        bad[9] = bad_width;
+        assert!(ServerMapPacket::decode(&bad).is_err());
+    }
     assert!(ServerMapPacket::decode(&body[..22]).is_err());
     let mut corrupt = body.to_vec();
     corrupt[22] = 1;

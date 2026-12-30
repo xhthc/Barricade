@@ -32,6 +32,8 @@ use crate::world::{ContainerKey, ItemId, WorldState};
 
 const INTERACTION_REACH_SQUARES: f64 = 12.0;
 const CHUNK_GRID_WIDTH: u8 = 13;
+const MIN_CHUNK_GRID_WIDTH: u8 = 12;
+const MAX_CHUNK_GRID_WIDTH: u8 = 20;
 const FIRST_PM_CHAT_ID: i32 = 100;
 
 #[derive(Debug)]
@@ -527,6 +529,17 @@ fn can_access(world: &WorldState, id: OnlineId, key: ContainerKey) -> bool {
 
 pub(crate) fn game(peer: PeerId, frame: GamePacketFrame) -> ServerCommand {
     send(peer, WireEnvelope::Game(frame))
+}
+
+/// Sends a game frame on `ReliableOrdered` channel 0 so it stays strictly ordered behind
+/// `0x0007 ConnectedPlayer` during world entry.
+pub(super) fn game_ordered_ch0(peer: PeerId, frame: GamePacketFrame) -> ServerCommand {
+    ServerCommand::Send(OutboundPacket {
+        peer,
+        channel: ChannelId(0),
+        reliability: Reliability::ReliableOrdered,
+        payload: WireEnvelope::Game(frame).encode(),
+    })
 }
 
 fn send(peer: PeerId, envelope: WireEnvelope) -> ServerCommand {

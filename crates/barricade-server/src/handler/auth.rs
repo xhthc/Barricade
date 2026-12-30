@@ -4,7 +4,7 @@ use barricade_protocol::{GamePacketFrame, ProtocolError, TARGET_BUILD, WireEnvel
 use std::time::Instant;
 use tracing::{debug, info, warn};
 
-use super::{DispatchError, ProtocolHandler, ServerCommand, actions, game, send};
+use super::{DispatchError, ProtocolHandler, ServerCommand, game, game_ordered_ch0, send};
 use crate::session::{LoadingStage, PeerSession, SessionManager, SessionState};
 use crate::world::WorldState;
 
@@ -139,7 +139,7 @@ impl ProtocolHandler {
                     let mut player =
                         CreatePlayerResponse::decode_saved(slot, &saved.character_blob, &stats)
                             .map_err(|_| DispatchError::Denied("invalid saved character"))?;
-                    if player.display_name != name {
+                    if !player.display_name.eq_ignore_ascii_case(name) {
                         return Err(DispatchError::Denied("saved character account mismatch"));
                     }
                     let pos = profile.last_pos;
@@ -234,7 +234,8 @@ impl ProtocolHandler {
                 if session.state != SessionState::LoadingWorld
                     || session.loading != LoadingStage::PreSpawn
                     || connect.slot != player.slot
-                    || connect.chunk_grid_width != super::CHUNK_GRID_WIDTH
+                    || !(super::MIN_CHUNK_GRID_WIDTH..=super::MAX_CHUNK_GRID_WIDTH)
+                        .contains(&connect.chunk_grid_width)
                 {
                     return Err(invalid().into());
                 }
@@ -247,13 +248,26 @@ impl ProtocolHandler {
                         .encode()?,
                 ));
                 out.push(game(peer, PlayerRolePacket { online_id }.encode()?));
+                out.push(game(
+                    peer,
+                    ServerMapPacket {
+                        chunk_grid_width: connect.chunk_grid_width,
+                        ..ServerMapPacket::initial(connect.slot, pos)
+                    }
+                    .encode()?,
+                ));
                 out.push(game(peer, ClimateManagerPacket::default().encode()?));
+                out.push(game(peer, MetaDataPacket.encode()?));
                 let newcomer =
                     ConnectedPlayerPacket::remote(online_id, pos, &username, player)?.encode()?;
                 if let Some(profile) = world.profile(&username) {
                     let resumed = !session.character.character_blob.is_empty();
                     if resumed {
-                        out.push(game(peer, session.player_stats_packet().encode()?));
+                        // Send initial PlayerStats on ch 0 so it cannot race ahead of 0x0007 ConnectedPlayer.
+                        out.push(game_ordered_ch0(
+                            peer,
+                            session.player_stats_packet().encode()?,
+                        ));
                     }
                     self.send_items(
                         &mut out,
@@ -272,12 +286,9 @@ impl ProtocolHandler {
                         )?;
                         out.push(game(peer, equip.encode()?));
                     }
-                    if !character.worn_items.is_empty() {
-                        out.push(game(
-                            peer,
-                            actions::build_sync_clothing_packet(session).encode()?,
-                        ));
-                    }
+                    // Skip partial 0x0011 SyncClothing on join: Build 42.23 removes any currently
+                    // worn non-bandage item absent from the list, and starter clothing lives only
+                    // inside character_blob until full authoritative worn tracking is implemented.
                 }
                 if !world.spawn_player(online_id, peer, username, pos) {
                     return Err(invalid().into());
@@ -302,6 +313,7 @@ impl ProtocolHandler {
                     out.push(game(other.peer_id, newcomer.clone()));
                 }
                 let session = sessions.get_mut(peer).ok_or_else(invalid)?;
+                session.chunk_grid_width = connect.chunk_grid_width;
                 session.state = SessionState::InWorld;
                 session.was_in_world = true;
                 session.last_stats_tick = world.tick();

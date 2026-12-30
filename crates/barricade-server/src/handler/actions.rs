@@ -1,4 +1,5 @@
 use barricade_core::{OnlineId, PeerId};
+use barricade_formats::ItemTypedStats;
 use barricade_protocol::ProtocolError;
 use barricade_protocol::packets::*;
 use std::time::{Duration, Instant};
@@ -631,12 +632,10 @@ impl ProtocolHandler {
                 {
                     return reject();
                 }
-                let hunger_abs = self
-                    .items
-                    .typed_stats(&record.full_type)
-                    .map_or(20.0, |s| s.hunger_change.abs());
-                let dur =
-                    ((f64::from(hunger_abs) * percentage * 25.0).trunc() as i64).clamp(1000, 2200);
+                let Some(stats) = self.items.typed_stats(&record.full_type) else {
+                    return reject();
+                };
+                let dur = eat_duration_ms(&stats, percentage);
                 self.reserved_items.insert(id);
                 (
                     dur,
@@ -663,7 +662,49 @@ impl ProtocolHandler {
         Ok(vec![accept])
     }
 }
-pub(super) fn build_sync_clothing_packet(sess: &PeerSession) -> SyncClothingPacket {
+/// Matches Build 42.23 `ISEatFoodAction:getDuration()` ticks × `20 ms/tick`.
+fn eat_duration_ms(stats: &ItemTypedStats, percentage: f64) -> i64 {
+    let pct = percentage.clamp(0.0, 1.0);
+    let mut consumed = (f64::from(stats.hunger_change) * pct).abs();
+    let mut eating_loop: i64 = if consumed >= 80.0 {
+        3
+    } else if consumed >= 30.0 {
+        2
+    } else {
+        1
+    };
+    let mut timer_for_one: i64 = 232;
+    if stats
+        .custom_context_menu
+        .as_deref()
+        .is_some_and(|menu| menu.eq_ignore_ascii_case("Drink"))
+    {
+        consumed = (f64::from(stats.thirst_change) * pct).abs();
+        timer_for_one = 171;
+        if consumed >= 6.0 {
+            eating_loop = 3;
+        } else if consumed >= 3.0 {
+            eating_loop = 2;
+        }
+    }
+    let mut max_time = timer_for_one * eating_loop;
+    if consumed == 0.0 {
+        max_time = 460;
+    }
+    if stats.eat_time > 0 {
+        max_time = i64::from(stats.eat_time);
+    }
+    if stats
+        .eat_type
+        .as_deref()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("popcan"))
+    {
+        max_time = 160;
+    }
+    max_time.saturating_mul(20)
+}
+
+fn build_sync_clothing_packet(sess: &PeerSession) -> SyncClothingPacket {
     let items = sess
         .character
         .worn_items
@@ -681,5 +722,104 @@ pub(super) fn build_sync_clothing_packet(sess: &PeerSession) -> SyncClothingPack
     SyncClothingPacket {
         player_id: sess.online_id.0,
         items,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use barricade_formats::ItemCatalog;
+
+    fn stats_for(script_body: &str) -> ItemTypedStats {
+        let mut catalog = ItemCatalog::new();
+        catalog
+            .ingest_script_str(&format!(
+                "module Base {{ item Probe {{ ItemType = base:food, {script_body} }} }}"
+            ))
+            .unwrap();
+        catalog.get("Base.Probe").unwrap().typed_stats()
+    }
+
+    #[test]
+    fn eat_duration_matches_vanilla_is_eat_food_action() {
+        // Regular food loops: < 30 -> 4,640 ms; >= 30 -> 9,280 ms; >= 80 -> 13,920 ms.
+        assert_eq!(
+            eat_duration_ms(&stats_for("HungerChange = -16,"), 1.0),
+            4_640
+        );
+        assert_eq!(
+            eat_duration_ms(&stats_for("HungerChange = -16,"), 0.5),
+            4_640
+        );
+        assert_eq!(
+            eat_duration_ms(&stats_for("HungerChange = -30,"), 1.0),
+            9_280
+        );
+        assert_eq!(
+            eat_duration_ms(&stats_for("HungerChange = -60,"), 0.5),
+            9_280
+        );
+        assert_eq!(
+            eat_duration_ms(&stats_for("HungerChange = -60,"), 0.25),
+            4_640
+        );
+        assert_eq!(
+            eat_duration_ms(&stats_for("HungerChange = -80,"), 1.0),
+            13_920
+        );
+
+        // Drinks: 171 * loop * 20 ms -> 3,420 / 6,840 / 10,260 ms.
+        assert_eq!(
+            eat_duration_ms(
+                &stats_for("CustomContextMenu = Drink, ThirstChange = -2,"),
+                1.0
+            ),
+            3_420
+        );
+        assert_eq!(
+            eat_duration_ms(
+                &stats_for("CustomContextMenu = Drink, ThirstChange = -3,"),
+                1.0
+            ),
+            6_840
+        );
+        assert_eq!(
+            eat_duration_ms(
+                &stats_for("CustomContextMenu = Drink, ThirstChange = -6,"),
+                1.0
+            ),
+            10_260
+        );
+
+        // Zero-hunger items (e.g. cigarettes): 460 * 20 = 9,200 ms.
+        assert_eq!(eat_duration_ms(&stats_for("HungerChange = 0,"), 1.0), 9_200);
+
+        // Explicit script EatTime > 0 overrides maxTime.
+        assert_eq!(
+            eat_duration_ms(&stats_for("HungerChange = -16, EatTime = 460,"), 1.0),
+            9_200
+        );
+        assert_eq!(
+            eat_duration_ms(&stats_for("HungerChange = -80, Eattime = 920,"), 1.0),
+            18_400
+        );
+
+        // Popcan overrides EatTime and loop duration to 160 * 20 = 3,200 ms.
+        assert_eq!(
+            eat_duration_ms(
+                &stats_for(
+                    "CustomContextMenu = Drink, ThirstChange = -15, EatType = popcan, EatTime = 460,"
+                ),
+                1.0
+            ),
+            3_200
+        );
+        assert_eq!(
+            eat_duration_ms(
+                &stats_for("CustomContextMenu = Drink, ThirstChange = -15, EatType = Popcan,"),
+                1.0
+            ),
+            3_200
+        );
     }
 }

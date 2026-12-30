@@ -180,6 +180,9 @@ pub struct ItemTypedStats {
     pub poison_power: i32,
     pub days_fresh: i32,
     pub days_totally_rotten: i32,
+    pub eat_time: i32,
+    pub eat_type: Option<String>,
+    pub custom_context_menu: Option<String>,
     pub min_damage: f32,
     pub max_damage: f32,
     pub max_range: f32,
@@ -273,6 +276,9 @@ impl ItemTypedStats {
             poison_power: parse_i32_prop(props, "PoisonPower", 0),
             days_fresh: parse_i32_prop(props, "DaysFresh", 0),
             days_totally_rotten: parse_i32_prop(props, "DaysTotallyRotten", 0),
+            eat_time: parse_i32_prop(props, "EatTime", 0),
+            eat_type: get_non_empty_prop_ci(props, "EatType"),
+            custom_context_menu: get_non_empty_prop_ci(props, "CustomContextMenu"),
             min_damage: parse_f32_prop(props, "MinDamage", 0.4),
             max_damage: parse_f32_prop(props, "MaxDamage", 1.5),
             max_range: parse_f32_prop(props, "MaxRange", 1.0),
@@ -562,6 +568,13 @@ module Base {
         FoodSicknessChange = 28,
         PoisonPower = 4,
     }
+    item PopCan {
+        ItemType = base:food,
+        ThirstChange = -15,
+        CustomContextMenu = Drink,
+        EatType = Popcan,
+        Eattime = 160,
+    }
     item Notebook {
         ItemType = base:literature,
         NumberOfPages = 100,
@@ -624,6 +637,15 @@ module Base {
         assert_eq!(steak.flu_reduction, 5);
         assert_eq!(steak.food_sickness_change, 28);
         assert_eq!(steak.poison_power, 4);
+        assert_eq!(steak.eat_time, 0);
+        assert_eq!(steak.eat_type, None);
+        assert_eq!(steak.custom_context_menu, None);
+
+        let pop = catalog.get("Base.PopCan").unwrap().typed_stats();
+        assert_eq!(pop.thirst_change, -15.0);
+        assert_eq!(pop.eat_time, 160);
+        assert_eq!(pop.eat_type.as_deref(), Some("Popcan"));
+        assert_eq!(pop.custom_context_menu.as_deref(), Some("Drink"));
 
         let book = catalog.get("Base.Notebook").unwrap().typed_stats();
         assert!(book.can_be_write);

@@ -341,11 +341,11 @@ fn build_registry_applies_pre_auth_and_client_size_limits() {
         Rejected(ProtocolError::PayloadTooLarge { .. })
     ));
     assert!(matches!(
-        reg.validate_incoming(PacketId(41), 3384, true, false),
+        reg.validate_incoming(PacketId(41), 8004, true, false),
         Allowed(_)
     ));
     assert!(matches!(
-        reg.validate_incoming(PacketId(41), 3385, true, false),
+        reg.validate_incoming(PacketId(41), 8005, true, false),
         Rejected(ProtocolError::PayloadTooLarge { .. })
     ));
     assert_eq!(

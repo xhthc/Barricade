@@ -25,7 +25,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 pub const LOCAL: &str = "127.0.0.1:0";
-pub const DEADLINE: Duration = Duration::from_secs(3);
+pub const DEADLINE: Duration = Duration::from_secs(8);
 pub const MTU: u16 = 1200;
 pub const SPAWN: SquareCoord = SquareCoord {
     x: 10695,
@@ -93,6 +93,7 @@ pub struct Client {
     delayed_acks: Vec<AckRange>,
     received: std::collections::HashSet<U24>,
     hold_until: usize,
+    in_world: bool,
 }
 
 impl Client {
@@ -108,6 +109,7 @@ impl Client {
             delayed_acks: Vec::new(),
             received: Default::default(),
             hold_until: 0,
+            in_world: false,
         };
         let request = OfflinePacket::OpenConnectionRequest1(OpenConnectionRequest1 {
             protocol_version: DEFAULT_PROTOCOL_VERSION,
@@ -373,7 +375,13 @@ impl Client {
                                     13 => 5,
                                     39 => 4,
                                     120..=130 | 132 => 1,
-                                    168 => 12,
+                                    168 => {
+                                        if self.in_world {
+                                            12
+                                        } else {
+                                            0
+                                        }
+                                    }
                                     169 => 14,
                                     _ => 0,
                                 },
@@ -407,8 +415,9 @@ impl Client {
             let WireEnvelope::Game(frame) = self.receive_app().await else {
                 panic!("expected game packet")
             };
-            if frame.id == packet_id::PLAYER_UPDATE_RELIABLE
-                && id != packet_id::PLAYER_UPDATE_RELIABLE
+            if (frame.id == packet_id::PLAYER_UPDATE_RELIABLE
+                || frame.id == packet_id::PLAYER_STATS)
+                && id != frame.id
             {
                 continue;
             }
@@ -493,7 +502,11 @@ impl Client {
                 ];
                 assert_eq!(r.read_i32_be().unwrap(), 253);
                 assert!(!r.read_bool().unwrap());
-                assert_eq!(r.read_pz_string_i16().unwrap(), username);
+                assert!(
+                    r.read_pz_string_i16()
+                        .unwrap()
+                        .eq_ignore_ascii_case(username)
+                );
                 let blob = r.read_bytes_u32_be().unwrap();
                 r.ensure_eof().unwrap();
                 assert_eq!(&blob[..2], &[1, 1]);
@@ -634,6 +647,16 @@ impl Client {
     }
 
     pub async fn enter_world(&mut self, name: &str, x: f32, chunks: i32) -> i16 {
+        self.enter_world_with_grid(name, x, chunks, 13).await
+    }
+
+    pub async fn enter_world_with_grid(
+        &mut self,
+        name: &str,
+        x: f32,
+        chunks: i32,
+        grid_width: u8,
+    ) -> i16 {
         let saved = self.phase_one(name, true).await;
         self.stream_chunks(chunks).await;
         if saved.is_none() {
@@ -703,7 +726,7 @@ impl Client {
         self.send(&[134, 0, 209, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
             .await;
         self.game_reply(packet_id::SCOREBOARD_UPDATE).await;
-        self.send(&[134, 0, 6, 0, 13]).await;
+        self.send(&[134, 0, 6, 0, grid_width]).await;
         self.game_reply(PacketId(269)).await;
         for kind in [0i32, 2, 6, 3, 8] {
             let join = self.game_reply(PacketId(270)).await;
@@ -717,14 +740,32 @@ impl Client {
         let role = self.game_reply(packet_id::PLAYER_ROLE).await;
         assert_eq!(role.payload.len(), 54);
         assert_eq!(&role.payload[..2], &id.to_be_bytes());
-        self.game_reply(packet_id::CLIMATE_MANAGER).await;
+        let server_map = self.game_reply(packet_id::SERVER_MAP).await;
+        assert_eq!(server_map.payload.len() + 3, 26);
+        let decoded_map = ServerMapPacket::decode(&server_map.payload).unwrap();
+        assert_eq!(decoded_map.slot, 0);
+        assert_eq!(decoded_map.chunk_grid_width, grid_width);
+        assert_eq!(
+            self.game_reply(packet_id::CLIMATE_MANAGER)
+                .await
+                .payload
+                .len()
+                + 3,
+            152
+        );
+        let meta = self.game_reply(packet_id::META_DATA).await;
+        assert_eq!(meta.payload.len() + 3, 19);
+        assert_eq!(
+            MetaDataPacket::decode(&meta.payload).unwrap(),
+            MetaDataPacket
+        );
         if let Some(blob) = saved {
             let stats = self.game_reply(packet_id::PLAYER_STATS).await;
             let stats = PlayerStatsPacket::decode(&stats.payload).unwrap();
             assert_eq!(stats.online_id, OnlineId(id));
             let player = CreatePlayerResponse::decode_saved(0, &blob, &stats).unwrap();
             assert_eq!(player.pos.x, x);
-            assert_eq!(player.display_name, name);
+            assert!(player.display_name.eq_ignore_ascii_case(name));
             assert_eq!(player.descriptor.id, i32::from(id) + 1);
             for (index, item) in player.inventory.iter().enumerate() {
                 assert_eq!(
@@ -732,9 +773,10 @@ impl Client {
                     STARTER_ITEM_BASE + i32::from(id) * 128 + index as i32 + 1
                 );
             }
-            assert_eq!(player.descriptor.forename, name);
+            assert!(player.descriptor.forename.eq_ignore_ascii_case(name));
             assert_eq!(player.worn.len(), 2);
         }
+        self.in_world = true;
         id
     }
 

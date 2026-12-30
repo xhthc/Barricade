@@ -1,6 +1,6 @@
 # Contributing to Barricade
 
-You do not need Project Zomboid installed to contribute. `cargo test --workspace --locked` runs all 231 offline unit and localhost UDP integration tests without any game files.
+You do not need Project Zomboid installed to contribute. `cargo test --workspace --locked` runs all 335 offline unit and localhost UDP integration tests without any game files.
 
 ```sh
 git clone https://github.com/xhthc/Barricade.git
@@ -14,10 +14,10 @@ Requires Rust `1.101` or newer (edition `2024`). Target game protocol: Project Z
 
 Barricade is an independent clean-room implementation. Every PR and issue must obey these rules:
 
-- **Zero Project Zomboid code or assets:** never paste, upload, or copy decompiled Java source, bytecode, `.tiles`, `.lotheader`, `.lotpack`, Lua scripts, textures, or other copyrighted game files.
+- **Zero Project Zomboid code or assets:** never paste, upload, or copy game source code, compiled `.class`/`.jar` files, `.tiles`, `.lotheader`, `.lotpack`, Lua scripts, textures, or other copyrighted game files.
 - **Zero captures or secrets:** never commit `.barricadecap` files, world saves, `players.db`, auth tokens, or credentials.
 - **Zero personal paths:** redact local drive or home-directory paths (use `<path-to-ProjectZomboid>` / `<sandbox-dir>`), usernames, and IP addresses in code, tests, logs, and docs.
-- **Independent wire specs:** describe packet layouts, field widths, and invariants from black-box tests or clean-room documentation in [docs/PROTOCOL.md](docs/PROTOCOL.md).
+- **Independent wire specs:** describe packet layouts, field widths, and invariants from black-box tests or clean-room documentation in [docs/protocol/README.md](docs/protocol/README.md) and [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 PRs that include copyrighted code, game assets, or unredacted captures will be closed without review.
 
@@ -32,7 +32,7 @@ The workspace has six `barricade-*` crates with strict dependency boundaries:
 | `barricade-protocol` | Bounded Build `42.23.0` wire codecs, 16-class `InventoryItem` encoder, `PacketRegistry` |
 | `barricade-formats` | `.lotheader`/`.lotpack`/`.tiles` parsers, `WorldVersion 253` chunk synthesizer, item script and Lua loot parsers |
 | `barricade-proxy` | Dev-only local MITM relay, `.barricadecap` recorder, offline inspector, diffing, and Milestone 1 auditor |
-| `barricade-server` | Fixed-tick authoritative game loop, session lifecycle, timed action queues, `world.barricadedb` v4 storage |
+| `barricade-server` | Fixed-tick authoritative game loop, session lifecycle, timed action queues, combat/zombies, `world.barricadedb` v5 storage |
 
 Keep crate boundaries intact: `barricade-protocol` does not depend on `barricade-formats` or I/O, and `barricade-server` does not depend on `barricade-proxy`. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the data flow.
 

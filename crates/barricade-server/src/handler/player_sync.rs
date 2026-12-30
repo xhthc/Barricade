@@ -160,7 +160,14 @@ impl ProtocolHandler {
                 }
                 if before != world.player(online_id).ok_or_else(invalid)?.chunk() {
                     world.refresh_chunk_interest(online_id);
-                    out.push(game(peer, ServerMapPacket::initial(0, pos).encode()?));
+                    out.push(game(
+                        peer,
+                        ServerMapPacket {
+                            chunk_grid_width: session.chunk_grid_width,
+                            ..ServerMapPacket::initial(0, pos)
+                        }
+                        .encode()?,
+                    ));
                 }
                 session.last_movement_tx = Some(Instant::now());
                 session.last_movement_packet = Some(GamePacketFrame {

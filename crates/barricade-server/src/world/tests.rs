@@ -861,3 +861,48 @@ fn stove_light_and_window_sync_clamp_inputs_and_smash_window_tracks_glass() {
     assert!(resynced.glass_removed);
     assert!(!resynced.is_open);
 }
+
+#[test]
+fn profile_lookup_and_spawn_are_ascii_case_insensitive() {
+    let mut world = WorldState::default();
+    let pos = WorldPos {
+        x: 100.5,
+        y: 200.5,
+        z: 0,
+    };
+    assert!(world.spawn_player(ALICE, PeerId(1), "Alice".into(), pos));
+    // Active duplicate in different ASCII case is rejected.
+    assert!(!world.spawn_player(BOB, PeerId(2), "alice".into(), pos));
+
+    let item = world
+        .mint_item("Base.Apple", 100, ContainerKey::PlayerInventory(ALICE))
+        .unwrap();
+    assert_eq!(world.profile("alice").unwrap().username, "Alice");
+    assert_eq!(world.profile("ALICE").unwrap().username, "Alice");
+
+    let moved = WorldPos {
+        x: 112.5,
+        y: 204.5,
+        z: 0,
+    };
+    assert!(world.update_player_pos(ALICE, moved));
+    world.despawn_player(ALICE).unwrap();
+
+    // Returning under different ASCII casing reuses the canonical profile and inventory.
+    assert!(world.spawn_player(BOB, PeerId(2), "aLiCe".into(), pos));
+    assert_eq!(world.profiles().len(), 1);
+    assert_eq!(world.player(BOB).unwrap().username, "Alice");
+    assert_eq!(world.player(BOB).unwrap().pos, moved);
+    assert_eq!(
+        world.get_item(item).unwrap().location,
+        ContainerKey::PlayerInventory(BOB)
+    );
+    world.assert_invariants();
+
+    let encoded = snapshot::encode(&world, "case-world").unwrap();
+    let loaded = snapshot::decode(encoded.as_slice(), 5).unwrap().world;
+    assert_eq!(loaded.profiles().len(), 1);
+    assert_eq!(loaded.profile("alice").unwrap().username, "Alice");
+    assert_eq!(loaded.profile("ALICE").unwrap().last_pos, moved);
+    loaded.assert_invariants();
+}

@@ -482,7 +482,13 @@ async fn hunger_crosses_all_four_moodles_and_food_restores_well_fed() {
             },
         };
         player.send(&eat.encode().unwrap().encode()).await;
-        player.game_reply(NET_TIMED_ACTION).await;
+        let accept = player.game_reply(NET_TIMED_ACTION).await;
+        assert_eq!(
+            NetTimedActionPacket::decode(&accept.payload)
+                .unwrap()
+                .action,
+            TimedAction::Accept { duration_ms: 4_640 }
+        );
         player.game_reply(SYNC_ITEM_DELETE).await;
         let frame = player.game_reply(PLAYER_STATS).await;
         let hunger = f32::from_be_bytes(frame.payload[30..34].try_into().unwrap());

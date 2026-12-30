@@ -5,7 +5,7 @@ use super::{frame, packet_id, require};
 use crate::codec::check_limit;
 use crate::{GamePacketFrame, PacketReader, PacketWriter, ProtocolError};
 
-const MAX_CHUNKS: usize = 13 * 13;
+const MAX_CHUNKS: usize = 20 * 20;
 const PART: usize = 1000;
 const MAX_COMPRESSED: usize = 1024 * 1024;
 
@@ -460,8 +460,8 @@ mod tests {
 
     #[test]
     fn both_batch_formats_bound_the_grid_before_reading_entries() {
-        let chunks: Vec<_> = (-6..=6)
-            .flat_map(|x| (-6..=6).map(move |y| ChunkCoord { x, y }))
+        let chunks: Vec<_> = (-10..10)
+            .flat_map(|x| (-10..10).map(move |y| ChunkCoord { x, y }))
             .collect();
         let states = ChunkObjectStateRequest {
             chunks: chunks.clone(),
@@ -479,13 +479,13 @@ mod tests {
         };
         let s = states.encode().unwrap().payload;
         let z = zip.encode().unwrap().payload;
-        assert_eq!(&s[..4], &338i32.to_be_bytes());
-        assert_eq!(s.len(), 680);
-        assert_eq!(z.len(), 3384);
+        assert_eq!(&s[..4], &800i32.to_be_bytes());
+        assert_eq!(s.len(), 1604);
+        assert_eq!(z.len(), 8004);
         assert_eq!(ChunkObjectStateRequest::decode(&s).unwrap(), states);
         assert!(ChunkObjectStateRequest::decode(&s[..s.len() - 1]).is_err());
         assert_eq!(RequestZipList::decode(&z).unwrap(), zip);
-        for count in [-1i32, 0, 1, 339, 340, i32::MAX] {
+        for count in [-1i32, 0, 1, 801, 802, i32::MAX] {
             let mut bad = s.to_vec();
             bad[..4].copy_from_slice(&count.to_be_bytes());
             assert!(ChunkObjectStateRequest::decode(&bad).is_err());
@@ -493,7 +493,7 @@ mod tests {
         assert!(RequestZipList::decode(&z[..z.len() - 1]).is_err());
         let mut bad = z.to_vec();
         bad.extend([0; 20]);
-        bad[..4].copy_from_slice(&170i32.to_be_bytes());
+        bad[..4].copy_from_slice(&401i32.to_be_bytes());
         assert!(RequestZipList::decode(&bad).is_err());
     }
 

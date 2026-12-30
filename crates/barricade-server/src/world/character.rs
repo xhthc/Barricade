@@ -151,9 +151,10 @@ impl WorldState {
         character: CharacterSnapshot,
     ) -> Result<(), WorldError> {
         let player = self.players.get(&id).ok_or(WorldError::UnknownPlayer(id))?;
+        let key = super::profile_key(&player.username);
         let profile = self
             .profiles
-            .get_mut(&player.username)
+            .get_mut(&key)
             .ok_or(WorldError::InventoryUnavailable)?;
         character.validate(&self.items, &profile.inventory_items)?;
         if profile.character.as_ref() != Some(&character) {

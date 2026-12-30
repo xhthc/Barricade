@@ -184,9 +184,10 @@ impl WorldState {
         }
         if damage < health {
             let player = self.players.get(&id).ok_or(WorldError::UnknownPlayer(id))?;
+            let key = super::profile_key(&player.username);
             let profile = self
                 .profiles
-                .get_mut(&player.username)
+                .get_mut(&key)
                 .ok_or(WorldError::InventoryUnavailable)?;
             profile.health -= damage;
             self.changed();
