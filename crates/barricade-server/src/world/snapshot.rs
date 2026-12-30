@@ -24,6 +24,7 @@ pub(crate) const LIGHT_SWITCH_BYTES: usize = 18 + 2 + 8;
 pub(crate) const WINDOW_BYTES: usize = 18 + 6 + 4;
 // Outside the valid v5 door-count range. Unmodified worlds retain the original layout.
 const COMBAT_TAG: &[u8; 4] = b"CMB1";
+const CORPSE_POSE_TAG: &[u8; 4] = b"CMB2";
 pub(crate) const LIMITS: PacketLimits = PacketLimits {
     max_bytes_len: 64 * 1024 * 1024,
     max_string_bytes: u16::MAX as usize,
@@ -87,13 +88,24 @@ fn write_character(
     for hand in [character.primary_hand, character.secondary_hand] {
         w.write_u64_be(hand.map_or(0, |id| id.0));
     }
-    w.write_u8(character.worn_items.len() as u8);
+    // Vanilla v5 limits worn_count to 127. Its unused high bit marks a hotbar record.
+    let hotbar_flag = if character.hotbar.is_empty() { 0 } else { 0x80 };
+    w.write_u8(character.worn_items.len() as u8 | hotbar_flag);
     for (slot, (id, full_type)) in &character.worn_items {
         w.write_pz_string_i16(slot)?;
         w.write_u64_be(id.0);
         w.write_pz_string_i16(full_type)?;
         if w.len() > LIMITS.max_bytes_len {
             return Err(StorageError::InvalidLength);
+        }
+    }
+    if !character.hotbar.is_empty() {
+        w.write_u8(character.hotbar.len() as u8);
+        for (&slot, attached) in &character.hotbar {
+            w.write_u8(slot);
+            w.write_u64_be(attached.item.0);
+            w.write_pz_string_i16(&attached.slot_type)?;
+            w.write_pz_string_i16(&attached.model)?;
         }
     }
     w.write_i32_be(character.world_version);
@@ -137,7 +149,11 @@ pub(crate) fn encode(world: &WorldState, world_name: &str) -> Result<PacketWrite
     }
     let combat = world.has_combat_state();
     if combat {
-        w.write_bytes(COMBAT_TAG);
+        let poses = world
+            .corpse_slots()
+            .flatten()
+            .any(|b| b.pose != super::CorpsePose::default());
+        w.write_bytes(if poses { CORPSE_POSE_TAG } else { COMBAT_TAG });
         w.write_u32_be(world.corpse_slots().len() as u32);
         // Preserve tombstones: creation order determines both body ID and square index.
         for body in world.corpse_slots() {
@@ -148,6 +164,11 @@ pub(crate) fn encode(world: &WorldState, world_name: &str) -> Result<PacketWrite
             w.write_i8(body.pos.z);
             w.write_i16_be(body.former_online_id);
             w.write_bool(body.was_zombie);
+            if poses && body.was_zombie {
+                w.write_f32_be(body.pose.angle);
+                w.write_bool(body.pose.fall_on_front);
+                w.write_i32_be(body.pose.outfit_id);
+            }
         }
     }
     w.write_u32_be(world.doors().len() as u32);
@@ -333,8 +354,9 @@ fn read_character(r: &mut PacketReader<'_>) -> Result<CharacterSnapshot, Storage
     let hand = |id| (id != 0).then_some(ItemId(id));
     let primary_hand = hand(r.read_u64_be()?);
     let secondary_hand = hand(r.read_u64_be()?);
-    let worn_count = r.read_u8()?;
-    if worn_count > i8::MAX as u8 || usize::from(worn_count) > r.remaining() / 14 {
+    let flags_and_count = r.read_u8()?;
+    let worn_count = flags_and_count & 0x7f;
+    if usize::from(worn_count) > r.remaining() / 14 {
         return Err(StorageError::InvalidLength);
     }
     let mut worn_items = BTreeMap::new();
@@ -343,6 +365,24 @@ fn read_character(r: &mut PacketReader<'_>) -> Result<CharacterSnapshot, Storage
         let item = (ItemId(r.read_u64_be()?), r.read_pz_string_i16()?);
         if worn_items.insert(slot, item).is_some() {
             return Err(StorageError::InvalidData("duplicate clothing slot"));
+        }
+    }
+    let mut hotbar = BTreeMap::new();
+    if flags_and_count & 0x80 != 0 {
+        let n = r.read_u8()?;
+        if n == 0 || usize::from(n) > r.remaining() / 15 {
+            return Err(StorageError::InvalidLength);
+        }
+        for _ in 0..n {
+            let slot = r.read_u8()?;
+            let attached = super::HotbarAttachment {
+                item: ItemId(r.read_u64_be()?),
+                slot_type: r.read_pz_string_i16()?,
+                model: r.read_pz_string_i16()?,
+            };
+            if hotbar.insert(slot, attached).is_some() {
+                return Err(StorageError::InvalidData("duplicate hotbar slot"));
+            }
         }
     }
     let world_version = r.read_i32_be()?;
@@ -365,6 +405,7 @@ fn read_character(r: &mut PacketReader<'_>) -> Result<CharacterSnapshot, Storage
         primary_hand,
         secondary_hand,
         worn_items,
+        hotbar,
         world_version,
         dead,
         split_username,
@@ -451,10 +492,11 @@ pub(crate) fn decode(payload: &[u8], version: u16) -> Result<LoadedWorld, Storag
     if next_item_id == 0 {
         return Err(StorageError::InvalidData("zero next item ID"));
     }
-    let combat = version >= 5
-        && payload
-            .get(r.position()..)
-            .is_some_and(|tail| tail.starts_with(COMBAT_TAG));
+    let remaining = payload
+        .get(r.position()..)
+        .ok_or(StorageError::InvalidLength)?;
+    let poses = version >= 5 && remaining.starts_with(CORPSE_POSE_TAG);
+    let combat = poses || version >= 5 && remaining.starts_with(COMBAT_TAG);
     if combat {
         r.read_bytes_exact(COMBAT_TAG.len())?;
         let slots = count(&mut r, 1)?;
@@ -471,7 +513,18 @@ pub(crate) fn decode(payload: &[u8], version: u16) -> Result<LoadedWorld, Storag
                 y: r.read_f32_be()?,
                 z: r.read_i8()?,
             };
-            world.restore_corpse(Some((pos, r.read_i16_be()?, r.read_bool()?)))?;
+            let former_id = r.read_i16_be()?;
+            let zombie = r.read_bool()?;
+            let pose = if poses && zombie {
+                super::CorpsePose {
+                    angle: r.read_f32_be()?,
+                    fall_on_front: r.read_bool()?,
+                    outfit_id: r.read_i32_be()?,
+                }
+            } else {
+                super::CorpsePose::default()
+            };
+            world.restore_corpse(Some((pos, former_id, zombie, pose)))?;
         }
     }
     for _ in 0..count(&mut r, 20)? {

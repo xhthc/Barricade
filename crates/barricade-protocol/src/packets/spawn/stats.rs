@@ -4,7 +4,7 @@ use crate::{GamePacketFrame, PacketReader, PacketWriter, ProtocolError};
 use barricade_core::OnlineId;
 
 /// Mutable wound fields shared by the v253 character blob and BodyPartSync.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BodyPartState {
     pub health: f32,
     pub cut: bool,
@@ -12,6 +12,20 @@ pub struct BodyPartState {
     pub scratched: bool,
     pub bleeding: bool,
     pub infected: bool,
+    pub bandaged: bool,
+    pub bandage_life: f32,
+    pub bandage_type: Option<std::sync::Arc<str>>,
+    pub alcoholic_bandage: bool,
+    pub deep_wounded: bool,
+    pub deep_wound_time: f32,
+    pub infected_wound: bool,
+    pub wound_infection_level: f32,
+    pub have_glass: bool,
+    pub stitched: bool,
+    pub stitch_time: f32,
+    pub alcohol_level: f32,
+    pub additional_pain: f32,
+    pub bandage_xp: bool,
     pub cut_time: f32,
     pub bite_time: f32,
     pub scratch_time: f32,
@@ -27,6 +41,20 @@ impl Default for BodyPartState {
             scratched: false,
             bleeding: false,
             infected: false,
+            bandaged: false,
+            bandage_life: 0.0,
+            bandage_type: None,
+            alcoholic_bandage: false,
+            deep_wounded: false,
+            deep_wound_time: 0.0,
+            infected_wound: false,
+            wound_infection_level: 0.0,
+            have_glass: false,
+            stitched: false,
+            stitch_time: 0.0,
+            alcohol_level: 0.0,
+            additional_pain: 0.0,
+            bandage_xp: true,
             cut_time: 0.0,
             bite_time: 0.0,
             scratch_time: 0.0,
@@ -36,6 +64,18 @@ impl Default for BodyPartState {
 }
 
 impl BodyPartState {
+    pub fn needs_wound_tick(&self) -> bool {
+        (self.stitch_time > 0.0 && self.stitch_time < 50.0)
+            || (self.bleeding && self.bleeding_time > 0.0)
+            || (self.infected_wound && self.alcohol_level > 0.0)
+            || (self.bandaged
+                && (self.bleeding_time > 0.0
+                    || self.bite_time > 0.0
+                    || self.scratch_time > 0.0
+                    || self.cut_time > 0.0
+                    || self.health < 100.0))
+    }
+
     pub(super) fn validate(&self) -> Result<(), ProtocolError> {
         require(
             (0.0..=100.0).contains(&self.health)
@@ -44,11 +84,67 @@ impl BodyPartState {
                     self.bite_time,
                     self.scratch_time,
                     self.bleeding_time,
+                    self.stitch_time,
+                    self.bandage_life,
+                    self.wound_infection_level,
+                    self.deep_wound_time,
+                    self.alcohol_level,
+                    self.additional_pain,
                 ]
                 .iter()
                 .all(|n| n.is_finite()),
             "body part",
         )
+    }
+
+    /// BodyPartSyncPacket.write iterates the one-based BodyPart.syncWrite fields.
+    pub fn sync_treatment(
+        &self,
+        player: OnlineId,
+        part: u8,
+        mask: i64,
+    ) -> Result<GamePacketFrame, ProtocolError> {
+        self.validate()?;
+        require(
+            (0..1024).contains(&player.0) && part < 17 && mask != 0,
+            "body part reference",
+        )?;
+        let mut w = PacketWriter::new();
+        w.write_i16_be(player.0);
+        w.write_u8(part);
+        w.write_i64_be(mask);
+        for id in 1..=64 {
+            if mask & (1i64 << (id - 1)) == 0 {
+                continue;
+            }
+            match id {
+                2 => w.write_bool(self.bandaged),
+                3 => w.write_bool(self.bitten),
+                4 => w.write_bool(self.bleeding),
+                7 => w.write_bool(self.scratched),
+                8 => w.write_bool(self.stitched),
+                9 => w.write_bool(self.deep_wounded),
+                10 => w.write_bool(self.infected),
+                12 => w.write_f32_be(self.bandage_life),
+                13 => w.write_f32_be(self.scratch_time),
+                14 => w.write_f32_be(self.bite_time),
+                15 => w.write_bool(self.alcoholic_bandage),
+                16 => w.write_f32_be(self.wound_infection_level),
+                17 => w.write_bool(self.infected_wound),
+                18 => w.write_f32_be(self.bleeding_time),
+                19 => w.write_f32_be(self.deep_wound_time),
+                20 => w.write_bool(self.have_glass),
+                21 => w.write_f32_be(self.stitch_time),
+                22 => w.write_f32_be(self.alcohol_level),
+                23 => w.write_f32_be(self.additional_pain),
+                24 => super::write_text(&mut w, self.bandage_type.as_deref().unwrap_or(""))?,
+                25 => w.write_bool(self.bandage_xp),
+                39 => w.write_bool(self.cut),
+                40 => w.write_f32_be(self.cut_time),
+                _ => return Err(ProtocolError::InvalidField("unsupported medical field")),
+            }
+        }
+        Ok(frame(packet_id::BODY_PART_SYNC, w))
     }
 
     /// Send only wound fields; ordered PlayerHealth owns the 17 health values.

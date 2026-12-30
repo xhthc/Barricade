@@ -118,6 +118,7 @@ module Base {
         MaxRange = 1.2,
         MaxDamage = 2.0,
         DoorDamage = 35,
+        AttachmentType = BigWeapon,
     }
     item Pistol {
         ItemType = base:weapon,
@@ -140,6 +141,9 @@ module Base {
     }
     item Bandage {
         ItemType = base:normal,
+        CanBandage = true,
+        BandagePower = 4.0,
+        ReplaceOnUse = Base.BandageDirty,
         Weight = 0.1,
         ConditionMax = 100,
     }
@@ -412,6 +416,7 @@ module Base {
         };
 
         Some(ItemWireSpec {
+            remaining_uses: None,
             item_id,
             registry_id,
             class,
@@ -532,6 +537,10 @@ module Base {
                 }
                 spec.contents.push(blob.to_vec());
             }
+        }
+        // The v5 remaining-fraction slot also stores drainable charges. Preserve them on reconnect.
+        if spec.class == WireItemClass::Drainable && record.food_fraction < 1.0 {
+            spec.remaining_uses = Some((record.food_fraction / spec.use_delta).round() as i32);
         }
         if spec.class == WireItemClass::Food && record.food_fraction != 1.0 {
             let remaining = record.food_fraction;

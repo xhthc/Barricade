@@ -728,6 +728,54 @@ impl InventoryItem {
         Ok(w.finish())
     }
 
+    /// Serialize the v253 InventoryItem hotbar fields on a generated item.
+    /// InventoryItem.save writes these immediately after currentAmmoCount.
+    pub fn with_hotbar_slot(
+        mut self,
+        slot: u8,
+        slot_type: &str,
+        model: &str,
+    ) -> Result<Self, ProtocolError> {
+        require(
+            slot != 0 && !slot_type.is_empty() && !model.is_empty(),
+            "hotbar fields",
+        )?;
+        check_limit("hotbar slot type", slot_type.len(), MAX_EXTRA_STR)?;
+        check_limit("hotbar model", model.len(), MAX_EXTRA_STR)?;
+        require(
+            matches!(self.flags, 0x40 | 0x41 | 0x48 | 0x49) && self.stack_ids.is_empty(),
+            "hotbar item flags",
+        )?;
+        let mut r = PacketReader::new(&self.fields);
+        if self.flags & 8 != 0 {
+            super::ItemVisual::read(&mut r)?;
+        }
+        let offset = r.position();
+        let mask = r.read_u32_be()?;
+        use super::{ITEM_BH2_CURRENT_AMMO, MANDATORY_ITEM_BH2};
+        require(
+            mask & !ITEM_BH2_CURRENT_AMMO == MANDATORY_ITEM_BH2,
+            "hotbar item layout",
+        )?;
+        let mut w = PacketWriter::new();
+        w.write_bytes(
+            self.fields
+                .get(..offset)
+                .ok_or(ProtocolError::InvalidField("hotbar item prefix"))?,
+        );
+        w.write_u32_be(mask | 0x001c_0000);
+        if mask & ITEM_BH2_CURRENT_AMMO != 0 {
+            w.write_i32_be(r.read_i32_be()?);
+        }
+        w.write_i32_be(i32::from(slot));
+        w.write_pz_string_i16(slot_type)?;
+        w.write_pz_string_i16(model)?;
+        w.write_bytes(r.read_remaining());
+        self.fields = w.finish();
+        check_limit("item blob", self.to_raw_blob()?.len(), MAX_ITEM_BLOB_BYTES)?;
+        Ok(self)
+    }
+
     fn minimal(item_id: i32, registry_id: i16, condition: Option<u8>, weapon: bool) -> Self {
         let mut fields = PacketWriter::with_capacity(12);
         fields.write_u32_be(0x0200_2000); // minimal secondary flags, world version 253

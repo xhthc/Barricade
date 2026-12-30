@@ -104,13 +104,14 @@ impl ProtocolHandler {
                 if id == online_id || !player_relevant(world, online_id, id) {
                     return Ok(Vec::new());
                 }
-                let appearance = sessions
+                let remote = sessions
                     .get(other.peer_id)
                     .filter(|s| s.state == SessionState::InWorld)
-                    .and_then(|s| s.appearance.as_ref())
                     .ok_or_else(invalid)?;
-                let player =
+                let appearance = remote.appearance.as_ref().ok_or_else(invalid)?;
+                let mut player =
                     ConnectedPlayerPacket::remote(id, other.pos, &other.username, appearance)?;
+                player.attachments = remote.connected_attachments(world)?;
                 return Ok(vec![game(peer, player.encode()?)]);
             }
             HUMAN_VISUAL => {

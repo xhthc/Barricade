@@ -3,13 +3,15 @@ use std::net::SocketAddr;
 use std::time::Instant;
 
 use barricade_core::{OnlineId, PeerId, ServerTick, WorldPos};
-use barricade_protocol::GamePacketFrame;
-use barricade_protocol::packets::{BodyPartState, CreatePlayerResponse, PlayerStatsPacket};
+use barricade_protocol::packets::{
+    BodyPartState, ConnectedAttachment, CreatePlayerResponse, PlayerStatsPacket,
+};
+use barricade_protocol::{GamePacketFrame, ProtocolError};
 
 use crate::config::{ConfigError, validate_max_players};
 use crate::rate_limit::PeerRateLimiter;
 use crate::storage::StorageError;
-use crate::world::{CharacterSnapshot, WorldError, WorldState};
+use crate::world::{CharacterSnapshot, HealthChange, WorldError, WorldState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -88,7 +90,7 @@ impl PeerSession {
         {
             return Err(WorldError::InvalidDamage);
         }
-        let body = world.damage_player(self.online_id, damage)?;
+        let body = world.change_player_health(self.online_id, HealthChange::Damage(damage))?;
         if body.is_some() {
             self.character.die();
         }
@@ -113,6 +115,32 @@ impl PeerSession {
         self.character.character_blob = player.encode_saved(&stats)?;
         world.set_character(self.online_id, self.character.clone())?;
         Ok(())
+    }
+
+    pub(crate) fn connected_attachments(
+        &self,
+        world: &WorldState,
+    ) -> Result<Vec<ConnectedAttachment>, ProtocolError> {
+        self.character
+            .hotbar
+            .values()
+            .filter(|attached| {
+                self.character.primary_hand != Some(attached.item)
+                    && self.character.secondary_hand != Some(attached.item)
+            })
+            .map(|attached| {
+                let record = world
+                    .get_item(attached.item)
+                    .ok_or(ProtocolError::InvalidField("missing hotbar item"))?;
+                let item_id = i32::try_from(attached.item.0)
+                    .map_err(|_| ProtocolError::InvalidField("hotbar item ID"))?;
+                Ok(ConnectedAttachment {
+                    location: attached.model.clone(),
+                    full_type: record.full_type.clone(),
+                    item_id,
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn spawn_pos(&self, world: &WorldState, spawn: WorldPos) -> WorldPos {
@@ -189,7 +217,7 @@ impl SessionManager {
             last_movement_tx: None,
             last_movement_packet: None,
             character: CharacterSnapshot::default(),
-            parts: [BodyPartState::default(); 17],
+            parts: std::array::from_fn(|_| BodyPartState::default()),
             next_bleed_ms: None,
             last_attack_ms: None,
             safety_enabled: true,

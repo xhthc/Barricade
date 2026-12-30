@@ -12,6 +12,7 @@ impl Default for CharacterSnapshot {
             primary_hand: None,
             secondary_hand: None,
             worn_items: BTreeMap::new(),
+            hotbar: BTreeMap::new(),
             hunger: 0.0,
             thirst: 0.1,
             calories: 1600.0,
@@ -35,6 +36,7 @@ impl CharacterSnapshot {
         self.primary_hand = None;
         self.secondary_hand = None;
         self.worn_items.clear();
+        self.hotbar.clear();
     }
 
     pub(crate) fn detach_item(&mut self, item: ItemId) {
@@ -44,6 +46,7 @@ impl CharacterSnapshot {
             }
         }
         self.worn_items.retain(|_, (id, _)| *id != item);
+        self.hotbar.retain(|_, attached| attached.item != item);
     }
 
     /// Awake, resting character with default appetite.
@@ -123,6 +126,19 @@ impl CharacterSnapshot {
             .flatten()
         {
             if !inventory.contains(&id) {
+                return Err(WorldError::InvalidCharacter);
+            }
+        }
+        let mut hotbar_items = BTreeSet::new();
+        for (&slot, attached) in &self.hotbar {
+            if slot == 0
+                || !inventory.contains(&attached.item)
+                || !hotbar_items.insert(attached.item)
+                || attached.model.is_empty()
+                || attached.model.len() > 128
+                || attached.slot_type.is_empty()
+                || attached.slot_type.len() > 128
+            {
                 return Err(WorldError::InvalidCharacter);
             }
         }

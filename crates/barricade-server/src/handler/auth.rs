@@ -152,6 +152,23 @@ impl ProtocolHandler {
                             player.set_body_state(&session.parts)?;
                         }
                     }
+                    let mut joined_profile = player.clone();
+                    if !saved.dead {
+                        for (&slot, attached) in &saved.hotbar {
+                            let record = world.get_item(attached.item).ok_or_else(invalid)?;
+                            if !profile.inventory_items.contains(&attached.item)
+                                || record.location != profile.offline_key
+                            {
+                                return Err(DispatchError::Denied("invalid saved hotbar item"));
+                            }
+                            let item = self
+                                .items
+                                .encode_wire_item(record, world)?
+                                .ok_or(DispatchError::Denied("unsupported saved hotbar item"))?
+                                .with_hotbar_slot(slot, &attached.slot_type, &attached.model)?;
+                            joined_profile.add_saved_inventory_item(item.to_raw_blob()?)?;
+                        }
+                    }
                     let response = LoadPlayerProfileResponse::Present {
                         slot,
                         x: pos.x,
@@ -160,15 +177,11 @@ impl ProtocolHandler {
                         saved_world_version: saved.world_version,
                         dead: saved.dead,
                         split_username: saved.split_username.clone(),
-                        character_blob: player.encode_saved(&stats)?.into(),
+                        character_blob: joined_profile.encode_saved(&stats)?.into(),
                     }
                     .encode()?;
                     if !saved.dead {
-                        if session
-                            .parts
-                            .iter()
-                            .any(|p| p.bleeding && p.bleeding_time > 0.0)
-                        {
+                        if session.parts.iter().any(|p| p.needs_wound_tick()) {
                             session.next_bleed_ms =
                                 Some(self.started.elapsed().as_millis() as u64 + 1000);
                         }
@@ -274,8 +287,10 @@ impl ProtocolHandler {
                 ));
                 out.push(game(peer, ClimateManagerPacket::default().encode()?));
                 out.push(game(peer, MetaDataPacket.encode()?));
-                let newcomer =
-                    ConnectedPlayerPacket::remote(online_id, pos, &username, player)?.encode()?;
+                let mut newcomer =
+                    ConnectedPlayerPacket::remote(online_id, pos, &username, player)?;
+                newcomer.attachments = session.connected_attachments(world)?;
+                let newcomer = newcomer.encode()?;
                 if let Some(profile) = world.profile(&username) {
                     let resumed = !session.character.character_blob.is_empty();
                     if resumed {
@@ -285,12 +300,19 @@ impl ProtocolHandler {
                             session.player_stats_packet().encode()?,
                         ));
                     }
-                    self.send_items(
+                    let loaded_hotbar: Vec<_> = session
+                        .character
+                        .hotbar
+                        .values()
+                        .map(|attached| attached.item)
+                        .collect();
+                    self.send_items_except(
                         &mut out,
                         peer,
                         ContainerId::PlayerInventory(online_id.0),
                         world,
                         profile.offline_key,
+                        &loaded_hotbar,
                     )?;
                     let character = &session.character;
                     if character.primary_hand.is_some() || character.secondary_hand.is_some() {
@@ -319,12 +341,13 @@ impl ProtocolHandler {
                 }
                 for other in sessions.in_world() {
                     let entity = world.player(other.online_id).ok_or_else(invalid)?;
-                    let existing = ConnectedPlayerPacket::remote(
+                    let mut existing = ConnectedPlayerPacket::remote(
                         other.online_id,
                         entity.pos,
                         &entity.username,
                         other.appearance.as_ref().ok_or_else(invalid)?,
                     )?;
+                    existing.attachments = other.connected_attachments(world)?;
                     out.push(game(peer, existing.encode()?));
                     out.push(game(other.peer_id, newcomer.clone()));
                 }

@@ -121,7 +121,16 @@ impl ProtocolHandler {
             if matches!(from, ContainerKey::PlayerInventory(_))
                 && let Some(actor) = sessions.get_mut(pending.peer)
             {
+                let detached = actor
+                    .character
+                    .hotbar
+                    .values()
+                    .find(|slot| slot.item == id)
+                    .map(|slot| slot.model.clone());
                 actor.character.detach_item(id);
+                if let Some(model) = detached {
+                    Self::relay_hotbar_clear(pending.online_id, &model, sessions, world, out)?;
+                }
             }
             let add = match add {
                 Addition::Container(frame) => frame,
@@ -165,8 +174,24 @@ impl ProtocolHandler {
         world: &WorldState,
         key: ContainerKey,
     ) -> Result<(), DispatchError> {
+        self.send_items_except(out, peer, container, world, key, &[])
+    }
+
+    /// The local profile already contains restored hotbar items before world entry.
+    pub(super) fn send_items_except(
+        &self,
+        out: &mut Vec<ServerCommand>,
+        peer: PeerId,
+        container: ContainerId,
+        world: &WorldState,
+        key: ContainerKey,
+        excluded: &[ItemId],
+    ) -> Result<(), DispatchError> {
         let mut items = Vec::new();
-        for item in world.container_items(key) {
+        for item in world
+            .container_items(key)
+            .filter(|item| !excluded.contains(&item.id))
+        {
             if items.len() == 1024 {
                 return Err(DispatchError::Denied("inventory too large"));
             }
@@ -449,7 +474,7 @@ impl ProtocolHandler {
                 container_index,
             } => Some(ContainerKey::object(
                 *square,
-                u8::try_from(*object_index).ok()?,
+                world.base_object_index(*square, u8::try_from(*object_index).ok()?)?,
                 u8::try_from(*container_index).ok()?,
             )),
             ContainerId::DeadBody { square, index } => Some(ContainerKey::DeadBody {

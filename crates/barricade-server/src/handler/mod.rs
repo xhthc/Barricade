@@ -4,7 +4,9 @@ mod chat;
 mod chunks;
 mod combat;
 mod delivery;
+mod hotbar;
 mod inventory;
+mod medical;
 mod player_sync;
 mod world_objects;
 mod zombies;
@@ -433,6 +435,9 @@ impl ProtocolHandler {
             | PLAYER_UPDATE_RELIABLE
             | PLAYER_UPDATE_UNRELIABLE => {
                 return self.handle_player_sync(sessions, world, peer, frame);
+            }
+            GAME_CHARACTER_ATTACHED_ITEM => {
+                return self.handle_hotbar_sync(peer, body, sessions, world);
             }
             GENERAL_ACTION => {
                 let cancel = GeneralActionPacket::decode(body)?;

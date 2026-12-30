@@ -14,8 +14,9 @@ use crate::config::DEFAULT_WORLD_SEED;
 
 mod character;
 mod damage;
+mod doors;
 mod transfers;
-pub(crate) use damage::CorpseRecord;
+pub(crate) use damage::{CorpsePose, CorpseRecord, HealthChange};
 pub(crate) mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -130,6 +131,13 @@ pub struct DoorState {
     pub last_actor: Option<OnlineId>,
     pub double_door_index: Option<u8>,
     pub garage_door_index: Option<u8>,
+}
+
+impl DoorState {
+    /// A zero-health door is a persisted removal, not a door left open.
+    pub(crate) fn destroyed(&self) -> bool {
+        self.health == 0
+    }
 }
 
 impl Default for DoorState {
@@ -347,6 +355,14 @@ pub struct ItemTransferResult {
     pub world_revision: u64,
 }
 
+/// The three values written by ISAttachItemHotbar.perform, plus the owned item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotbarAttachment {
+    pub item: ItemId,
+    pub slot_type: String,
+    pub model: String,
+}
+
 /// Server-owned character state plus the versioned `IsoPlayer.save` stream for 0x0004.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CharacterSnapshot {
@@ -362,6 +378,7 @@ pub struct CharacterSnapshot {
     pub primary_hand: Option<ItemId>,
     pub secondary_hand: Option<ItemId>,
     pub worn_items: BTreeMap<String, (ItemId, String)>,
+    pub hotbar: BTreeMap<u8, HotbarAttachment>,
     pub world_version: i32,
     pub dead: bool,
     pub split_username: String,
@@ -539,10 +556,6 @@ impl WorldState {
 
     pub(crate) fn profiles(&self) -> impl ExactSizeIterator<Item = &PlayerProfile> {
         self.profiles.values()
-    }
-
-    pub(crate) fn doors(&self) -> impl ExactSizeIterator<Item = (&DoorKey, &DoorState)> {
-        self.doors.iter()
     }
 
     pub(crate) fn stoves(&self) -> impl ExactSizeIterator<Item = (&ObjectKey, &StoveState)> {
@@ -1630,7 +1643,9 @@ impl WorldState {
     }
 
     pub fn ground_object(&self, item_id: ItemId) -> Option<GroundObjectMeta> {
-        self.ground_objects.get(&item_id).copied()
+        let mut meta = *self.ground_objects.get(&item_id)?;
+        meta.object_index -= self.removed_before(meta.square, meta.object_index);
+        Some(meta)
     }
 
     fn attach_ground_object(&mut self, item_id: ItemId, square: SquareCoord) -> GroundObjectMeta {
@@ -1702,70 +1717,6 @@ impl WorldState {
         self.ammo.remove(&item_id);
         self.changed();
         Ok(removed)
-    }
-
-    pub(crate) fn door_for_object(&self, square: SquareCoord, index: u8) -> Option<DoorKey> {
-        [false, true]
-            .into_iter()
-            .map(|north| DoorKey { square, north })
-            .find(|key| {
-                self.door_state(*key)
-                    .is_some_and(|door| door.object_index == index)
-            })
-    }
-
-    pub fn door_state(&self, key: DoorKey) -> Option<&DoorState> {
-        self.doors.get(&key)
-    }
-
-    pub fn toggle_door(
-        &mut self,
-        key: DoorKey,
-        actor: OnlineId,
-    ) -> Result<DoorToggleResult, WorldError> {
-        self.player(actor).ok_or(WorldError::UnknownPlayer(actor))?;
-        if !SquareCoord::is_valid_z(key.square.z) {
-            return Err(WorldError::InvalidSquare(key.square));
-        }
-        let mut door = match self.door_state(key) {
-            Some(door) if door.health <= 0 => return Err(WorldError::InvalidSquare(key.square)),
-            Some(door) => *door,
-            None if !self.object_slot_available(ObjectKey {
-                square: key.square,
-                object_index: key.default_index(),
-            }) =>
-            {
-                return Err(WorldError::InvalidSquare(key.square));
-            }
-            None => DoorState {
-                object_index: key.default_index(),
-                ..DoorState::default()
-            },
-        };
-        if door.is_locked {
-            return Err(WorldError::DoorLocked(key));
-        }
-        door.revision = door
-            .revision
-            .checked_add(1)
-            .ok_or(WorldError::CounterExhausted)?;
-        door.is_open = !door.is_open;
-        door.last_actor = Some(actor);
-        self.doors.insert(key, door);
-        self.changed();
-        let mut notify_players: Vec<_> = self
-            .subscribers_for_chunk(key.square.chunk_coord())
-            .into_iter()
-            .flatten()
-            .copied()
-            .collect();
-        notify_players.sort_unstable();
-        Ok(DoorToggleResult {
-            key,
-            is_open: door.is_open,
-            revision: door.revision,
-            notify_players,
-        })
     }
 
     pub fn get_item(&self, item_id: ItemId) -> Option<&ItemRecord> {

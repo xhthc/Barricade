@@ -380,3 +380,62 @@ fn join_world_packets_enforce_layouts() {
     assert!(MetaDataPacket::decode(&[0; 15]).is_err());
     assert!(MetaDataPacket::decode(&[0xff; 16]).is_err());
 }
+
+#[test]
+fn reconnect_profile_preserves_hotbar_item_and_connected_model() {
+    // InventoryItem.save @866..943: ammo, attachedSlot, attachedSlotType, attachedToModel.
+    let item = crate::packets::InventoryItem::from_wire_spec(&crate::packets::ItemWireSpec {
+        item_id: 42,
+        registry_id: 17,
+        current_ammo: 3,
+        ..Default::default()
+    })
+    .unwrap()
+    .with_hotbar_slot(1, "Back", "Big Weapon On Back")
+    .unwrap();
+    let raw = item.to_raw_blob().unwrap();
+    let mut r = PacketReader::new(&raw);
+    assert_eq!(r.read_i16_be().unwrap(), 17);
+    assert_eq!(r.read_u8().unwrap(), 255);
+    assert_eq!(r.read_i32_be().unwrap(), 42);
+    let flags = r.read_u8().unwrap();
+    if flags & 4 != 0 {
+        r.read_u8().unwrap();
+    }
+    assert_eq!(r.read_u32_be().unwrap(), 0x021e_0000);
+    assert_eq!(r.read_i32_be().unwrap(), 3);
+    assert_eq!(r.read_i32_be().unwrap(), 1);
+    assert_eq!(r.read_string_limited(128).unwrap(), "Back");
+    assert_eq!(r.read_string_limited(128).unwrap(), "Big Weapon On Back");
+    r.ensure_eof().unwrap();
+
+    let mut profile =
+        CreatePlayerResponse::from_request(&request(), 31, POS, "test", |_| Some(1)).unwrap();
+    let stats = fresh_stats();
+    profile.add_saved_inventory_item(raw.clone()).unwrap();
+    assert!(profile.add_saved_inventory_item(raw.clone()).is_err());
+    let saved = profile.encode_saved(&stats).unwrap();
+    let restored = CreatePlayerResponse::decode_saved(profile.slot, &saved, &stats).unwrap();
+    assert_eq!(restored, profile);
+    assert_eq!(
+        restored.inventory.last().unwrap().kind,
+        SpawnItemKind::WorldItem(raw)
+    );
+
+    // ConnectedPacket.write @473..543: attachment count, two UTF records, i32 ID.
+    let mut remote = ConnectedPlayerPacket::remote(OnlineId(30), POS, "test", &profile).unwrap();
+    remote.attachments.push(ConnectedAttachment {
+        location: "Big Weapon On Back".into(),
+        full_type: "Base.Axe".into(),
+        item_id: 42,
+    });
+    let packet = remote.encode().unwrap();
+    let expected = b"\0\0\0\x01\0\x12Big Weapon On Back\0\x08Base.Axe\0\0\0\x2a";
+    let tail =
+        &packet.payload[packet.payload.len() - 12 - expected.len()..packet.payload.len() - 12];
+    assert_eq!(tail, expected);
+    assert_eq!(
+        ConnectedPlayerPacket::decode(&packet.payload).unwrap(),
+        remote
+    );
+}

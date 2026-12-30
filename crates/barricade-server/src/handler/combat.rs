@@ -8,7 +8,7 @@ use barricade_protocol::{GamePacketFrame, ProtocolError};
 use super::{DispatchError, ProtocolHandler, ServerCommand, door_sync, game, player_relevant};
 use crate::combat::{self, Attack};
 use crate::session::SessionManager;
-use crate::world::{ContainerKey, ItemId, ObjectKey, WorldState};
+use crate::world::{ContainerKey, CorpsePose, ItemId, ObjectKey, WorldState};
 use crate::zombies::ZombieId;
 
 fn object_key(object: Thumpable) -> Option<ObjectKey> {
@@ -24,6 +24,12 @@ fn object_key(object: Thumpable) -> Option<ObjectKey> {
             object_index: u8::try_from(object.object_index).ok()?,
         },
     )
+}
+
+fn base_key(world: &WorldState, object: Thumpable) -> Option<ObjectKey> {
+    let mut key = object_key(object)?;
+    key.object_index = world.base_object_index(key.square, key.object_index)?;
+    Some(key)
 }
 
 fn broadcast(
@@ -43,17 +49,59 @@ fn broadcast(
     }
 }
 
+fn object_updates(
+    sessions: &SessionManager,
+    world: &WorldState,
+    mut changed: Vec<ObjectKey>,
+    out: &mut Vec<ServerCommand>,
+) -> Result<(), ProtocolError> {
+    changed.sort_unstable();
+    changed.dedup();
+    let (mut removed, changed): (Vec<_>, Vec<_>) = changed.into_iter().partition(|key| {
+        world
+            .door_for_object(key.square, key.object_index)
+            .and_then(|k| world.door_state(k))
+            .is_some_and(|door| door.destroyed())
+    });
+    let mut previous = None;
+    let mut lower = 0;
+    let mut indices = Vec::with_capacity(removed.len());
+    for key in &removed {
+        if previous != Some(key.square) {
+            lower = 0;
+            previous = Some(key.square);
+        }
+        // Project into the square BEFORE this batch, not after its other removals.
+        indices.push(world.wire_object_index(key.square, key.object_index) + lower);
+        lower += 1;
+    }
+    for (key, index) in removed.drain(..).zip(indices).rev() {
+        object_update(sessions, world, key, index, out)?;
+    }
+    for key in changed {
+        object_update(
+            sessions,
+            world,
+            key,
+            world.wire_object_index(key.square, key.object_index),
+            out,
+        )?;
+    }
+    Ok(())
+}
+
 fn object_update(
     sessions: &SessionManager,
     world: &WorldState,
     key: ObjectKey,
+    removal_index: i16,
     out: &mut Vec<ServerCommand>,
 ) -> Result<(), ProtocolError> {
     let square = key.square;
     if let Some(win) = world.window_state(key) {
         let frame = SyncIsoObject::Window {
             square,
-            object_index: key.object_index.into(),
+            object_index: world.wire_object_index(square, key.object_index),
             open: win.is_open,
             destroyed: win.destroyed,
             locked: win.is_locked,
@@ -75,13 +123,16 @@ fn object_update(
     } else if let Some(k) = world.door_for_object(square, key.object_index)
         && let Some(door) = world.door_state(k)
     {
-        broadcast(
-            sessions,
-            world,
-            square,
-            door_sync(k, door, Vec::new()).encode()?,
-            out,
-        );
+        let frame = if door.destroyed() {
+            RemoveItemFromSquarePacket {
+                square,
+                object_index: removal_index,
+            }
+            .encode()?
+        } else {
+            door_sync(world, k, door, Vec::new()).encode()?
+        };
+        broadcast(sessions, world, square, frame, out);
     }
     Ok(())
 }
@@ -95,19 +146,48 @@ impl ProtocolHandler {
         out: &mut Vec<ServerCommand>,
     ) -> Result<(), ProtocolError> {
         let mut updates = Vec::new();
+        let mut wounds = Vec::new();
         for s in sessions.iter_mut().filter(|s| {
             s.state == crate::session::SessionState::InWorld
                 && !s.character.dead
                 && s.next_bleed_ms.is_some_and(|due| now >= due)
         }) {
-            let before = s.parts;
+            let before = s.parts.clone();
             if let Ok(death) = combat::bleed(world, s, now) {
                 for (i, (prior, p)) in before.iter().zip(&s.parts).enumerate() {
                     if prior.bleeding && !p.bleeding {
-                        out.push(game(s.peer_id, p.sync(s.online_id, i as u8)?));
+                        wounds.push((s.online_id, p.sync(s.online_id, i as u8)?));
+                    } else {
+                        let mut mask = 0;
+                        if p.stitch_time != prior.stitch_time {
+                            mask |= 1 << 20;
+                        }
+                        if p.bandage_life != prior.bandage_life {
+                            mask |= 1 << 11;
+                        }
+                        if p.bleeding_time != prior.bleeding_time && p.bandaged {
+                            mask |= 1 << 17;
+                        }
+                        if p.wound_infection_level != prior.wound_infection_level
+                            || p.alcohol_level != prior.alcohol_level
+                        {
+                            mask |= (1 << 15) | (1 << 16) | (1 << 21);
+                        }
+                        if mask != 0 {
+                            wounds
+                                .push((s.online_id, p.sync_treatment(s.online_id, i as u8, mask)?));
+                        }
                     }
                 }
                 updates.push((s.online_id, death));
+            }
+        }
+        for (victim, wound) in wounds {
+            for viewer in sessions
+                .in_world()
+                .filter(|s| s.online_id == victim || player_relevant(world, s.online_id, victim))
+            {
+                out.push(game(viewer.peer_id, wound.clone()));
             }
         }
         for (victim, death) in updates {
@@ -141,6 +221,15 @@ impl ProtocolHandler {
             let (death, inventory, _) =
                 self.death(world, body.body_id, victim, CharacterId::Unknown)?;
             let mut packet = AddCorpseToMapPacket::from_death(&death, square)?;
+            if body.was_zombie {
+                packet.outfit_id = body.pose.outfit_id;
+                packet.female = body.pose.outfit_id < 0;
+                // IsoDirections.safeFromAngle maps radians to N,NW,W,SW,S,SE,E,NE.
+                let angle = (body.pose.angle + std::f32::consts::PI)
+                    .rem_euclid(std::f32::consts::TAU)
+                    - std::f32::consts::PI;
+                packet.direction = (6 - (8.5 + angle / std::f32::consts::FRAC_PI_4) as i32) & 7;
+            }
             packet.container = Some((i32::from(body.body_id), inventory));
             out.push(game(peer, packet.encode()?));
         }
@@ -181,6 +270,7 @@ impl ProtocolHandler {
                     return Ok(out);
                 };
                 let defended = hit.bite.flags & 4 != 0;
+                let dressings = target.parts.each_ref().map(|part| part.bandaged);
                 let Ok(injury) = combat::bite(world, target, peer, &z, defended, now) else {
                     return Ok(out);
                 };
@@ -200,7 +290,19 @@ impl ProtocolHandler {
                         } else {
                             8
                         };
-                    let wound = part.sync(actor, index as u8)?;
+                    let wound = if dressings
+                        .get(index)
+                        .copied()
+                        .ok_or(ProtocolError::InvalidField("wound index"))?
+                    {
+                        part.sync_treatment(
+                            actor,
+                            index as u8,
+                            Treatment::Bandage { apply: false }.sync_mask() | (1 << 6) | (1 << 12),
+                        )?
+                    } else {
+                        part.sync(actor, index as u8)?
+                    };
                     for viewer in sessions
                         .in_world()
                         .filter(|s| s.peer_id == peer || player_relevant(world, s.online_id, actor))
@@ -229,20 +331,27 @@ impl ProtocolHandler {
                 let Some(zombies) = &mut self.zombies else {
                     return Ok(out);
                 };
+                // The whole batch references the square before the first removal.
+                let original: Vec<_> = packet
+                    .hits
+                    .iter()
+                    .map(|h| base_key(world, h.target))
+                    .collect();
+                let mut targets = original.into_iter();
                 let mut changed = Vec::new();
                 packet.hits.retain(|hit| {
                     let id = ZombieId(hit.zombie_id);
-                    let (Some(z), Some(key)) = (zombies.attacker(id, now), object_key(hit.target))
+                    let (Some(z), Some(key)) =
+                        (zombies.attacker(id, now), targets.next().flatten())
                     else {
                         return false;
                     };
-                    if combat::thump(world, peer, &z, key, 8).is_err() {
+                    let surrounding = zombies.surrounding_thumpers(peer, z.pos);
+                    let Ok(updates) = combat::thump(world, peer, &z, key, surrounding) else {
                         return false;
-                    }
+                    };
                     zombies.record_hit(id, now);
-                    if !changed.contains(&key) {
-                        changed.push(key);
-                    }
+                    changed.extend(updates);
                     true
                 });
                 if !packet.hits.is_empty() {
@@ -266,9 +375,7 @@ impl ProtocolHandler {
                             ));
                         }
                     }
-                    for key in changed {
-                        object_update(sessions, world, key, &mut out)?;
-                    }
+                    object_updates(sessions, world, changed, &mut out)?;
                 }
             }
             ATTACK_COLLISION_CHECK => {
@@ -378,7 +485,7 @@ impl ProtocolHandler {
             }
             match &mut entry.target {
                 HitTarget::Object(object) => {
-                    let Some(key) = object_key(*object) else {
+                    let Some(key) = base_key(world, *object) else {
                         return Ok(out);
                     };
                     let Some(damage) = attack.object_damage(world, key) else {
@@ -389,7 +496,7 @@ impl ProtocolHandler {
                     }
                     objects.push((key, damage));
                 }
-                HitTarget::Zombie { zombie, .. } => {
+                HitTarget::Zombie { zombie, fall } => {
                     let id = ZombieId(zombie.character.id);
                     let Some(z) = self.zombies.as_ref().and_then(|zs| zs.target(peer, id)) else {
                         return Ok(out);
@@ -399,7 +506,26 @@ impl ProtocolHandler {
                     }
                     if damage > 0.0 {
                         lethal += usize::from((damage * 1000.0).round() >= f32::from(z.health));
-                        undead.push((id, damage));
+                        // Fall.process ignores either zero axis. Never relocate a body to a
+                        // different floor or far from the last authoritative simulation.
+                        let [x, y, level] = fall.position;
+                        let end = WorldPos { x, y, z: z.pos.z };
+                        let (pos, angle) = if x != 0.0
+                            && y != 0.0
+                            && level == f32::from(z.pos.z)
+                            && (x - z.pos.x).hypot(y - z.pos.y) <= 5.0
+                            && attack.in_range(end)
+                        {
+                            (end, fall.direction)
+                        } else {
+                            (z.pos, z.facing)
+                        };
+                        let pose = CorpsePose {
+                            angle,
+                            fall_on_front: zombie.character.flags & 8 != 0,
+                            outfit_id: z.outfit_id,
+                        };
+                        undead.push((id, damage, pos, pose));
                     }
                 }
                 HitTarget::Player { player, .. } => {
@@ -448,11 +574,13 @@ impl ProtocolHandler {
         {
             out.push(game(session.peer_id, relay.clone()));
         }
+        let mut changed = Vec::new();
         for (key, damage) in objects {
-            if world.damage_object(key, Some(actor), damage).is_ok() {
-                object_update(sessions, world, key, &mut out)?;
+            if let Ok(updates) = world.damage_object(key, Some(actor), damage) {
+                changed.extend(updates);
             }
         }
+        object_updates(sessions, world, changed, &mut out)?;
         let killer = CharacterId::Player(actor.0);
         if !players.is_empty()
             && self.pvp.safety
@@ -460,7 +588,7 @@ impl ProtocolHandler {
         {
             s.safety_cooldown = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
         }
-        for (id, damage) in undead {
+        for (id, damage, pos, pose) in undead {
             let Some(z) = self.zombies.as_mut().and_then(|zs| zs.damage(id, damage)) else {
                 continue;
             };
@@ -468,7 +596,7 @@ impl ProtocolHandler {
                 continue;
             }
             let body_id = world
-                .create_corpse(z.pos, id.0)
+                .create_corpse(pos, id.0, pose)
                 .map_err(|_| ProtocolError::InvalidField("corpse capacity"))?;
             if !self.remove_zombie_loot
                 && self.items.is_mintable("Base.Bandage")
@@ -521,12 +649,15 @@ impl ProtocolHandler {
             body_id,
             victim,
             killer,
-            angle: 0.0,
-            fall_on_front: false,
+            angle: body.pose.angle,
+            fall_on_front: body.pose.fall_on_front,
             reanimate_time: -1.0,
             index,
         };
         let mut inventory = CorpseInventory::default();
+        if body.was_zombie && body.pose.outfit_id < 0 {
+            inventory.container_type = "inventoryfemale".into();
+        }
         for item in world.container_items(body.key()) {
             if let Some(wire) = self.items.encode_wire_item(item, world)? {
                 inventory.items.push(wire);
@@ -552,7 +683,7 @@ impl ProtocolHandler {
             .ok_or(ProtocolError::InvalidField("victim health"))?;
         let frame = PlayerHealthPacket {
             player_ref: victim.0,
-            health: target.parts.map(|p| p.health),
+            health: target.parts.each_ref().map(|part| part.health),
         }
         .encode()?;
         for viewer in sessions

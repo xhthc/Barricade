@@ -2,12 +2,21 @@ use barricade_core::{OnlineId, SquareCoord, WorldPos};
 
 use super::{ContainerKey, ItemId, ObjectKey, WorldError, WorldState, advance_revision, valid_pos};
 
+/// Appearance fields shared by the death record and a saved remote body.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct CorpsePose {
+    pub angle: f32,
+    pub fall_on_front: bool,
+    pub outfit_id: i32,
+}
+
 /// A body's network ID and its square-local inventory index have separate namespaces.
 #[derive(Debug, PartialEq)]
 pub(crate) struct CorpseRecord {
     pub body_id: i16,
     pub pos: WorldPos,
     pub former_online_id: i16,
+    pub pose: CorpsePose,
     pub was_zombie: bool,
     pub static_moving_index: i16,
     pub container_items: Vec<ItemId>,
@@ -26,6 +35,28 @@ impl CorpseRecord {
         ContainerKey::DeadBody {
             square: square(self.pos),
             index: self.static_moving_index,
+        }
+    }
+}
+
+/// Changing health by a loss or restoring an absolute health value require distinct validation.
+#[derive(Clone, Copy)]
+pub(crate) enum HealthChange {
+    Damage(f32),
+    HealTo(f32),
+}
+
+impl HealthChange {
+    fn next_health(self, current: f32) -> Result<f32, WorldError> {
+        if current <= 0.0 {
+            return Err(WorldError::InvalidDamage);
+        }
+        match self {
+            Self::Damage(damage) if damage > 0.0 && damage <= 200.0 => {
+                Ok((current - damage).max(0.0))
+            }
+            Self::HealTo(health) if (current..=100.0).contains(&health) => Ok(health),
+            _ => Err(WorldError::InvalidDamage),
         }
     }
 }
@@ -119,8 +150,13 @@ impl WorldState {
         &mut self,
         pos: WorldPos,
         former_online_id: i16,
+        pose: CorpsePose,
     ) -> Result<i16, WorldError> {
-        let body = self.new_body(pos, former_online_id)?;
+        if !pose.angle.is_finite() {
+            return Err(WorldError::InvalidCharacter);
+        }
+        let mut body = self.new_body(pos, former_online_id)?;
+        body.pose = pose;
         let id = body.body_id;
         self.append_body(body);
         Ok(id)
@@ -137,6 +173,7 @@ impl WorldState {
             body_id: id,
             pos,
             former_online_id,
+            pose: CorpsePose::default(),
             was_zombie: true,
             static_moving_index: index,
             container_items: Vec::new(),
@@ -154,10 +191,14 @@ impl WorldState {
 
     pub(super) fn restore_corpse(
         &mut self,
-        saved: Option<(WorldPos, i16, bool)>,
+        saved: Option<(WorldPos, i16, bool, CorpsePose)>,
     ) -> Result<(), WorldError> {
-        if let Some((pos, former_id, was_zombie)) = saved {
+        if let Some((pos, former_id, was_zombie, pose)) = saved {
+            if !pose.angle.is_finite() {
+                return Err(WorldError::InvalidCharacter);
+            }
             let mut body = self.new_body(pos, former_id)?;
+            body.pose = pose;
             body.was_zombie = was_zombie;
             self.append_body(body);
         } else {
@@ -170,30 +211,25 @@ impl WorldState {
         Some(self.profile(&self.player(id)?.username)?.health)
     }
 
-    /// Returns a body ID only for the transition from living to dead.
-    pub(crate) fn damage_player(
+    /// One authoritative health transition; returns a body ID only on living-to-dead.
+    pub(crate) fn change_player_health(
         &mut self,
         id: OnlineId,
-        damage: f32,
+        change: HealthChange,
     ) -> Result<Option<i16>, WorldError> {
-        let health = self
-            .player_health(id)
-            .ok_or(WorldError::UnknownPlayer(id))?;
-        if health <= 0.0 || !(0.0..=200.0).contains(&damage) || damage == 0.0 {
-            return Err(WorldError::InvalidDamage);
+        let player = self.players.get(&id).ok_or(WorldError::UnknownPlayer(id))?;
+        let key = super::profile_key(&player.username);
+        let profile = self.profiles.get_mut(&key).ok_or(match change {
+            HealthChange::Damage(_) => WorldError::UnknownPlayer(id),
+            HealthChange::HealTo(_) => WorldError::InventoryUnavailable,
+        })?;
+        let next = change.next_health(profile.health)?;
+        if next == 0.0 {
+            return self.kill_player(id).map(Some);
         }
-        if damage < health {
-            let player = self.players.get(&id).ok_or(WorldError::UnknownPlayer(id))?;
-            let key = super::profile_key(&player.username);
-            let profile = self
-                .profiles
-                .get_mut(&key)
-                .ok_or(WorldError::InventoryUnavailable)?;
-            profile.health -= damage;
-            self.changed();
-            return Ok(None);
-        }
-        self.kill_player(id).map(Some)
+        profile.health = next;
+        self.changed();
+        Ok(None)
     }
 
     fn kill_player(&mut self, id: OnlineId) -> Result<i16, WorldError> {
@@ -239,7 +275,7 @@ impl WorldState {
         key: ObjectKey,
         actor: Option<OnlineId>,
         damage: i32,
-    ) -> Result<(), WorldError> {
+    ) -> Result<Vec<ObjectKey>, WorldError> {
         if let Some(id) = actor
             && self.player_health(id).is_none_or(|health| health <= 0.0)
         {
@@ -248,7 +284,7 @@ impl WorldState {
         if damage <= 0 {
             return Err(WorldError::InvalidDamage);
         }
-        if let Some(window) = self.windows.get_mut(&key) {
+        let changed = if let Some(window) = self.windows.get_mut(&key) {
             if window.destroyed {
                 return Err(WorldError::InvalidSquare(key.square));
             }
@@ -257,21 +293,11 @@ impl WorldState {
             if window.health == 0 {
                 window.destroy();
             }
+            vec![key]
         } else {
-            let door = self
-                .door_for_object(key.square, key.object_index)
-                .and_then(|k| self.doors.get_mut(&k))
-                .filter(|door| door.health > 0)
-                .ok_or(WorldError::InvalidSquare(key.square))?;
-            advance_revision(&mut door.revision)?;
-            door.health = (door.health - damage).max(0);
-            door.last_actor = actor;
-            if door.health == 0 {
-                door.is_locked = false;
-                door.is_open = true;
-            }
-        }
+            self.damage_door(key, actor, damage)?
+        };
         self.changed();
-        Ok(())
+        Ok(changed)
     }
 }

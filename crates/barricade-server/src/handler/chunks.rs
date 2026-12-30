@@ -239,12 +239,20 @@ impl ProtocolHandler {
                 max_items_per_container: DEFAULT_MAX_LOOT_PER_CONTAINER,
             });
         let (mut doors, mut containers, mut minted) = (0, 0, 0);
+        let requested: ChunkInterest = requests.iter().map(|entry| entry.coord).collect();
+        let destroyed: ChunkInterest = world
+            .doors()
+            .filter(|(_, door)| door.destroyed())
+            .map(|(key, _)| key.square.chunk_coord())
+            .filter(|coord| requested.contains(coord))
+            .collect();
         for entry in requests {
             let Some(loaded) = self.chunks.load_chunk(entry.coord) else {
                 return Err(DispatchError::Denied("missing terrain"));
             };
             // The client checksums the complete inflated record, including its v253 header.
             if entry.client_crc != 0
+                && !destroyed.contains(&entry.coord)
                 && barricade_formats::decode_zlib_stored(&loaded.wire_bytes).is_ok_and(|raw| {
                     i64::from(barricade_formats::crc32_ieee(&raw)) == entry.client_crc
                 })
@@ -304,12 +312,14 @@ impl ProtocolHandler {
             "SentChunk"
         );
         if let Some(player) = world.player(online_id) {
-            let requested: ChunkInterest = requests.iter().map(|entry| entry.coord).collect();
             self.send_regions(
                 &mut out,
                 peer,
                 requested.intersection(&player.loaded_chunks).copied(),
             )?;
+            replay_door_removals(&mut out, peer, world, |coord| {
+                destroyed.contains(&coord) && player.loaded_chunks.contains(&coord)
+            })?;
             self.sync_chunks(
                 &mut out,
                 peer,
@@ -332,8 +342,13 @@ impl ProtocolHandler {
         let visible = |coord: ChunkCoord| {
             subscribed.contains(&coord) && requested.is_none_or(|chunks| chunks.contains(&coord))
         };
+        // A state poll doesn't reload terrain. Repeating 0x84 would remove the next object.
+        if requested.is_none() {
+            replay_door_removals(out, peer, world, visible)?;
+        }
         for (&key, door) in world.doors() {
-            if (door.is_open || door.revision > 0 || (requested.is_some() && door.is_locked))
+            if !door.destroyed()
+                && (door.is_open || door.revision > 0 || (requested.is_some() && door.is_locked))
                 && visible(key.square.chunk_coord())
             {
                 if out.len() >= 4096 {
@@ -345,7 +360,10 @@ impl ProtocolHandler {
                     open = door.is_open,
                     "resync SyncIsoObject"
                 );
-                out.push(game(peer, door_sync(key, door, Vec::new()).encode()?));
+                out.push(game(
+                    peer,
+                    door_sync(world, key, door, Vec::new()).encode()?,
+                ));
             }
         }
         for (&key, stove) in world.stoves() {
@@ -357,7 +375,7 @@ impl ProtocolHandler {
                     peer,
                     SyncIsoObject::Stove {
                         square: key.square,
-                        object_index: i16::from(key.object_index),
+                        object_index: world.wire_object_index(key.square, key.object_index),
                         activated: stove.activated,
                         seconds_timer: stove.seconds_timer,
                         max_temperature: stove.max_temperature,
@@ -375,7 +393,7 @@ impl ProtocolHandler {
                     peer,
                     SyncIsoObject::LightSwitch {
                         square: key.square,
-                        object_index: i16::from(key.object_index),
+                        object_index: world.wire_object_index(key.square, key.object_index),
                         activated: ls.activated,
                     }
                     .encode()?,
@@ -393,7 +411,7 @@ impl ProtocolHandler {
                     peer,
                     SyncIsoObject::Window {
                         square: key.square,
-                        object_index: i16::from(key.object_index),
+                        object_index: world.wire_object_index(key.square, key.object_index),
                         open: win.is_open,
                         destroyed: win.destroyed,
                         locked: win.is_locked,
@@ -415,7 +433,7 @@ impl ProtocolHandler {
                     let [object, slot] = index.to_le_bytes();
                     let target = ContainerId::ObjectContainer {
                         square,
-                        object_index: object.into(),
+                        object_index: world.wire_object_index(square, object),
                         container_index: slot.into(),
                     };
                     self.send_items(out, peer, target, world, key)?;
@@ -431,6 +449,34 @@ impl ProtocolHandler {
         }
         Ok(())
     }
+}
+
+fn replay_door_removals(
+    out: &mut Vec<ServerCommand>,
+    peer: PeerId,
+    world: &WorldState,
+    visible: impl Fn(ChunkCoord) -> bool,
+) -> Result<(), DispatchError> {
+    let mut removed = Vec::new();
+    for (key, door) in world.doors() {
+        if door.destroyed() && visible(key.square.chunk_coord()) {
+            if out.len() + removed.len() >= 4096 {
+                return Err(DispatchError::Denied("world update too large"));
+            }
+            removed.push((key.square, door.object_index));
+        }
+    }
+    // Remove higher indices first: vanilla's RemoveTileObject compacts square.objects.
+    removed.sort_unstable_by_key(|(_, index)| std::cmp::Reverse(*index));
+    for (square, index) in removed {
+        let frame = RemoveItemFromSquarePacket {
+            square,
+            object_index: index.into(),
+        }
+        .encode()?;
+        out.push(game(peer, frame));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -362,6 +362,10 @@ async fn ownership_simulation_spoof_rejection_kill_and_single_owner_corpse_loot(
             ]
         );
     }
+    // Distinct from both spawn (10694.5) and authoritative sim (10694.75).
+    swing[86] = 8; // Character.isFallOnFront
+    swing[99..103].copy_from_slice(&10695.25_f32.to_be_bytes());
+    swing[111..115].copy_from_slice(&0.75_f32.to_be_bytes());
     owner.send(&swing).await;
     for client in [&mut owner, &mut observer] {
         let echo = client.game_reply(PLAYER_HIT).await;
@@ -371,8 +375,8 @@ async fn ownership_simulation_spoof_rejection_kill_and_single_owner_corpse_loot(
         assert_eq!(
             &frame.payload[..32],
             &[
-                0x46, 0x27, 0x1b, 0, 0x46, 0x12, 0x9e, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 2, 0, 0, 1, 0,
-                0, 0, 0, 0, 0xbf, 0x80, 0, 0, 0, 0,
+                0x46, 0x27, 0x1d, 0, 0x46, 0x12, 0x9e, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 2, 0, 0, 1,
+                0x3f, 0x40, 0, 0, 1, 0xbf, 0x80, 0, 0, 0, 0,
             ]
         );
         assert_eq!(&frame.payload[32..50], b"\0\rinventorymale\0\0\x01");
@@ -385,7 +389,7 @@ async fn ownership_simulation_spoof_rejection_kill_and_single_owner_corpse_loot(
     assert_eq!(&owner.game_reply(ZOMBIE_LIST).await.payload[..], &[0, 0]);
     barrier(&mut observer).await;
     let body = ContainerId::DeadBody {
-        square: SquareCoord { x: 10694, ..SPAWN },
+        square: SquareCoord { x: 10695, ..SPAWN },
         index: 0,
     };
     owner.request_items(body.clone()).await;
@@ -426,6 +430,17 @@ async fn ownership_simulation_spoof_rejection_kill_and_single_owner_corpse_loot(
             .contains(&ItemId(item_id as u64))
     );
     assert!(saved.profile("watch").unwrap().inventory_items.is_empty());
+    let server = TestServer::start_in(ServerConfig::default(), dir).await;
+    let mut viewer = server.connect().await;
+    viewer.enter_world("late", 10695.5, 1).await;
+    let replay =
+        AddCorpseToMapPacket::decode(&viewer.game_reply(ADD_CORPSE_TO_MAP).await.payload).unwrap();
+    assert_eq!(replay.position, [10695.25, 9383.5, 0.0]);
+    assert_eq!(replay.angle, 0.75);
+    assert_eq!(replay.flags & 1, 1);
+    assert_eq!(replay.outfit_id, 0x0040_0011);
+    assert!(replay.container.unwrap().1.items.is_empty());
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -1075,3 +1090,6 @@ async fn vehicle_inventory_requires_an_existing_part_and_a_direct_bag() {
     client.game_reply(ITEM_TRANSACTION).await;
     server.stop().await;
 }
+
+#[path = "udp_e2e/medical.rs"]
+mod medical;

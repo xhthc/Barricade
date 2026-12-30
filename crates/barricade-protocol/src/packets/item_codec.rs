@@ -4,7 +4,7 @@
 //! script definitions into [`ItemWireSpec`] and encode blobs for `0x007D`
 //! (`AddInventoryItemToContainer`).
 
-use super::{ItemVisual, chunks::read_table, require};
+use super::{ItemVisual, MAX_ITEM_BLOB_BYTES, chunks::read_table, require};
 use crate::codec::check_limit;
 use crate::{PacketReader, PacketWriter, ProtocolError};
 
@@ -28,8 +28,6 @@ pub const MIN_EXTRA_DATA_BYTES: usize = 8;
 /// Minimum `AnimalInventoryItem` raw byte length (`IsoAnimal.load` reads >= 259 bytes).
 pub const MIN_ANIMAL_EXTRA_DATA_BYTES: usize = 259;
 
-/// Conservative cap for one serialized item blob (well within `0x007D`'s 64 KiB frame limit).
-pub const MAX_ITEM_BLOB_BYTES: usize = 60_000;
 pub(super) const MAX_ITEMS: usize = 1024;
 
 const MAX_MAP_SYMBOLS: usize = 4_096;
@@ -147,6 +145,8 @@ pub struct ItemWireSpec {
     pub weight: f32,
     pub max_ammo: i32,
     pub current_ammo: i32,
+    /// Remaining uses from a saved item; None initializes a new item from its script.
+    pub remaining_uses: Option<i32>,
     /// Drainable / `WeaponPart` per-use delta (default `0.03125` -> 32 uses).
     pub use_delta: f32,
     // Food fields
@@ -234,6 +234,7 @@ impl Default for ItemWireSpec {
             weight: 1.0,
             max_ammo: 0,
             current_ammo: 0,
+            remaining_uses: None,
             use_delta: DEFAULT_USE_DELTA,
             food_age: 0.0,
             food_last_aged: -1.0,
@@ -635,6 +636,10 @@ fn drainable_uses(spec: &ItemWireSpec) -> Result<Option<i32>, ProtocolError> {
         WireItemClass::Drainable | WireItemClass::WeaponPart
     ) {
         return Ok(None);
+    }
+    if let Some(uses) = spec.remaining_uses {
+        require((1..=10_000).contains(&uses), "drainable remaining uses")?;
+        return Ok((uses != 1).then_some(uses));
     }
     require(spec.use_delta.is_finite(), "drainable use_delta")?;
     if spec.use_delta > 0.0 {

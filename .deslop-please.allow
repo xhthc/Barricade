@@ -1,6 +1,5 @@
 # Existing architectural debt suppressed by `deslop-please --allow`.
 # Fixing an entry here never fails CI; new issues not listed here fail.
-module-cycle barricade_proxy::audit,barricade_proxy::inspect
 field-leak barricade_formats::chunk::NativeMapLoader::tile_defs
 field-leak barricade_raknet::server::PeerSession::client_guid
 field-leak barricade_raknet::server::PeerSession::in_flight

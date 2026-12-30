@@ -5,7 +5,9 @@ use barricade_protocol::packets::BodyPartState;
 
 use crate::item_factory::ItemFactory;
 use crate::session::{PeerSession, SessionState};
-use crate::world::{ContainerKey, ItemId, ObjectKey, WorldError, WorldState, valid_pos};
+use crate::world::{
+    ContainerKey, HealthChange, ItemId, ObjectKey, WorldError, WorldState, valid_pos,
+};
 use crate::zombies::ZombieEntity;
 
 const MELEE_MS: u64 = 400;
@@ -91,18 +93,14 @@ impl Attack {
             }
             attack.max_range = stats.max_range;
             attack.damage = stats.max_damage;
-            let prop = |name: &str| {
-                def.properties
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                    .map(|(_, v)| v.as_str())
-            };
-            if let Some(raw) = prop("DoorDamage") {
+            if let Some(raw) = def.property("DoorDamage") {
                 attack.door_damage = raw.parse::<i32>().ok()?.saturating_mul(2);
             }
             if stats.max_ammo > 0
                 || stats.clip_size > 0
-                || prop("IsAimedFirearm").is_some_and(|s| s.eq_ignore_ascii_case("true"))
+                || def
+                    .property("IsAimedFirearm")
+                    .is_some_and(|s| s.eq_ignore_ascii_case("true"))
             {
                 attack.interval_ms = if stats
                     .fire_mode
@@ -234,6 +232,18 @@ pub(crate) fn general_damage(parts: &mut [BodyPartState; 17], mut damage: f32) {
 }
 
 fn wound(part: &mut BodyPartState, strength: i32, transmission: i32, roll: u64) {
+    if part.bandaged {
+        // SetBitten/setCut/setScratched remove any existing dressing before a new wound.
+        part.bandaged = false;
+        part.bandage_life = 0.0;
+        part.bandage_type = None;
+        part.alcoholic_bandage = false;
+        part.bitten |= part.bite_time > 0.0;
+        part.cut |= part.cut_time > 0.0;
+        part.scratched |= part.scratch_time > 0.0;
+        part.stitched |= part.stitch_time > 0.0;
+        part.deep_wounded |= part.deep_wound_time > 0.0;
+    }
     let power = match strength {
         1 => 1.4,
         3 => 0.65,
@@ -288,6 +298,9 @@ fn injure(
     let death = if damage > 0.0 {
         target.take_damage(world, damage)?
     } else {
+        if damage < 0.0 {
+            world.change_player_health(target.online_id, HealthChange::HealTo(overall(&parts)))?;
+        }
         None
     };
     target.parts = parts;
@@ -299,18 +312,73 @@ pub(crate) fn bleed(
     target: &mut PeerSession,
     now: u64,
 ) -> Result<Option<i16>, WorldError> {
-    let mut parts = target.parts;
-    for p in &mut parts {
-        if p.bleeding && p.bleeding_time > 0.0 {
-            p.bleeding_time = (p.bleeding_time - 1.0).max(0.0);
+    let mut parts = target.parts.clone();
+    // Batch the default 30 Hz world clock into one second. DamageUpdate's multipliers
+    // are not wall-clock seconds: GameTime.getMultiplier includes the stock 0.8 bias.
+    let updates = 30.0 * 0.8;
+    let mut loss = 0.0;
+    let healing_parts = parts
+        .iter()
+        .filter(|p| p.bandaged && p.health < 100.0)
+        .count()
+        .max(1) as f32;
+    for (index, p) in parts.iter_mut().enumerate() {
+        if p.bleeding_time > 0.0 && !p.bandaged && p.bleeding {
+            // BodyPart.DamageUpdate @203..250; only the neck has the 5x scaler.
+            let scaler = if index == 9 { 5.0 } else { 1.0 };
+            loss += 0.2857143 * 0.0057142857 * scaler * updates * p.bleeding_time / 10.0;
+            p.bleeding_time = (p.bleeding_time - 0.00002 * updates).max(0.0);
             p.bleeding = p.bleeding_time > 0.0;
-            p.health = (p.health - 0.5).max(0.0);
+        }
+        if p.infected_wound && p.alcohol_level > 0.0 {
+            let treat = (0.0002 * updates).min(p.alcohol_level);
+            p.alcohol_level -= treat;
+            p.wound_infection_level = (p.wound_infection_level - treat).max(0.0);
+            if p.wound_infection_level == 0.0 {
+                p.infected_wound = false;
+            }
+        }
+        if p.stitch_time > 0.0 && p.stitch_time < 50.0 {
+            p.stitch_time =
+                (p.stitch_time + updates * if p.bandaged { 0.0004 } else { 0.0001 }).min(50.0);
+            if p.bandaged {
+                p.bandage_life = (p.bandage_life - 0.0001 * updates).max(0.0);
+            }
+        }
+        if !p.bandaged {
+            continue;
+        }
+        // Injury timers and dressing wear follow BodyPart.DamageUpdate's bandaged path.
+        for (timer, rate, wear) in [
+            (&mut p.bite_time, 0.0001, 0.0001),
+            (
+                &mut p.bleeding_time,
+                0.0002,
+                if p.deep_wound_time > 0.0 {
+                    0.005
+                } else {
+                    0.0003
+                },
+            ),
+            (&mut p.scratch_time, 0.00015, 0.00008),
+            (&mut p.cut_time, 0.00005, 0.00001),
+        ] {
+            if *timer > 0.0 {
+                *timer = (*timer - rate * updates).max(0.0);
+                p.bandage_life = (p.bandage_life - wear * updates).max(0.0);
+            }
+        }
+        // Normal-rate BodyDamage.standardHealthAddition divided among treated injuries.
+        if p.health < 100.0 {
+            p.health = (p.health + 0.002 * updates / healing_parts).min(100.0);
         }
     }
+    general_damage(&mut parts, loss);
     let death = injure(world, target, parts)?;
-    target.next_bleed_ms = parts
+    target.next_bleed_ms = target
+        .parts
         .iter()
-        .any(|p| p.bleeding && p.bleeding_time > 0.0)
+        .any(BodyPartState::needs_wound_tick)
         .then_some(now.saturating_add(1000));
     Ok(death)
 }
@@ -334,7 +402,7 @@ pub(crate) fn bite(
     }
     let random =
         barricade_formats::loot::mix64(world.world_seed() ^ ((zombie.id.0 as u64) << 32) ^ now);
-    let mut parts = target.parts;
+    let mut parts = target.parts.clone();
     let count = parts.iter().filter(|p| p.health > 0.0).count();
     let (index, part) = parts
         .iter_mut()
@@ -359,11 +427,37 @@ pub(crate) fn thump(
     sender: PeerId,
     zombie: &ZombieEntity,
     key: ObjectKey,
-    damage: i32,
-) -> Result<(), WorldError> {
+    surrounding: i32,
+) -> Result<Vec<ObjectKey>, WorldError> {
     if !can_hit(zombie, sender, object_pos(key)) {
         return Err(WorldError::InvalidDamage);
     }
+    let (lore, _) = world.zombie_attack_settings();
+    let strength = match lore {
+        1 => 5,
+        3 => 1,
+        4 => {
+            let seed = world.world_seed() ^ u64::from(zombie.id.0 as u16);
+            1 + (barricade_formats::loot::mix64(seed) % 4) as i32
+        }
+        _ => 3,
+    };
+    let damage = if let Some(window) = world.window_state(key) {
+        if window.is_open || window.destroyed {
+            return Err(WorldError::InvalidDamage);
+        }
+        strength
+    } else {
+        let door = world
+            .door_for_object(key.square, key.object_index)
+            .and_then(|k| world.door_state(k))
+            .ok_or(WorldError::InvalidDamage)?;
+        if door.is_open || door.destroyed() || surrounding < 2 {
+            return Err(WorldError::InvalidDamage);
+        }
+        // ThumpOnConstruction gates IsoThumpable, not native map doors or windows.
+        strength + if lore == 1 { 2 * surrounding } else { 0 }
+    };
     world.damage_object(key, None, damage)
 }
 
@@ -571,6 +665,31 @@ mod tests {
     }
 
     #[test]
+    fn stitched_wound_crosses_mature_removal_threshold() {
+        let mut world = WorldState::default();
+        let mut target = player(&mut world, 1);
+        target.parts[1].stitched = true;
+        target.parts[1].stitch_time = 39.999;
+        assert!(target.parts[1].needs_wound_tick());
+        bleed(&mut world, &mut target, 1000).unwrap();
+        assert!(target.parts[1].stitch_time >= 40.0);
+    }
+
+    #[test]
+    fn new_wound_removes_dressing_and_resumes_bleeding() {
+        let mut p = BodyPartState {
+            bandaged: true,
+            bandage_type: Some("Base.Bandage".into()),
+            bandage_life: 4.0,
+            bite_time: 3.0,
+            ..Default::default()
+        };
+        wound(&mut p, 2, 4, 0);
+        assert!(p.bitten && p.scratched && p.bleeding && p.needs_wound_tick());
+        assert!(!p.bandaged && p.bandage_type.is_none() && p.bandage_life == 0.0);
+    }
+
+    #[test]
     fn strength_and_transmission_change_wounds_and_bleeding_is_bounded() {
         let mut outcomes = Vec::new();
         for (strength, transmission) in [(1, 2), (3, 4)] {
@@ -596,8 +715,14 @@ mod tests {
             for tick in 1..=12 {
                 bleed(&mut world, &mut p, tick * 1000).unwrap();
             }
-            assert!(p.next_bleed_ms.is_none());
+            assert!(
+                p.next_bleed_ms.is_some(),
+                "unbandaged wound still needs treatment"
+            );
             assert!(overall(&p.parts) < *outcomes.last().unwrap());
+            p.parts[i].bleeding_time = 0.00001;
+            bleed(&mut world, &mut p, 13_000).unwrap();
+            assert!(p.next_bleed_ms.is_none());
             assert_eq!(world.player_health(p.online_id), Some(overall(&p.parts)));
         }
         assert!(outcomes[0] < outcomes[1]);
@@ -629,7 +754,7 @@ mod tests {
         z.pos.x = 10.5;
         assert_eq!(world.window_state(key).unwrap().health, 50);
         thump(&mut world, peer, &z, key, 1).unwrap();
-        assert_eq!(world.window_state(key).unwrap().health, 49);
+        assert_eq!(world.window_state(key).unwrap().health, 47);
         bite(&mut world, &mut p, peer, &z, true, 10).unwrap();
         assert_eq!(world.player_health(p.online_id), Some(100.0));
         bite(&mut world, &mut p, peer, &z, false, 10).unwrap();

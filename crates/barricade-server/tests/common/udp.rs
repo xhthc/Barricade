@@ -331,6 +331,7 @@ impl Client {
                             id:
                                 PacketId(
                                     16
+                                    | 25
                                     | 40
                                     | 43
                                     | 49
@@ -769,7 +770,12 @@ impl Client {
             assert_eq!(player.pos.x, x);
             assert!(player.display_name.eq_ignore_ascii_case(name));
             assert_eq!(player.descriptor.id, i32::from(id) + 1);
-            for (index, item) in player.inventory.iter().enumerate() {
+            for (index, item) in player
+                .inventory
+                .iter()
+                .filter(|item| !matches!(item.kind, SpawnItemKind::WorldItem(_)))
+                .enumerate()
+            {
                 assert_eq!(
                     item.item_id,
                     STARTER_ITEM_BASE + i32::from(id) * 128 + index as i32 + 1

@@ -49,7 +49,7 @@ impl ProtocolHandler {
             };
             let frame = SyncIsoObject::Stove {
                 square,
-                object_index: object_index.into(),
+                object_index: world.wire_object_index(square, object_index),
                 activated: stove.activated,
                 seconds_timer: stove.seconds_timer,
                 max_temperature: stove.max_temperature,
@@ -90,7 +90,10 @@ impl ProtocolHandler {
                 seconds_timer,
                 max_temperature,
             } => {
-                let Ok(obj_idx) = u8::try_from(object_index) else {
+                let Some(obj_idx) = u8::try_from(object_index)
+                    .ok()
+                    .and_then(|index| world.base_object_index(square, index))
+                else {
                     return Ok(Vec::new());
                 };
                 if !can_access(world, actor, ContainerKey::GroundSquare(square))
@@ -122,7 +125,10 @@ impl ProtocolHandler {
                 object_index,
                 activated,
             } => {
-                let Ok(obj_idx) = u8::try_from(object_index) else {
+                let Some(obj_idx) = u8::try_from(object_index)
+                    .ok()
+                    .and_then(|index| world.base_object_index(square, index))
+                else {
                     return Ok(Vec::new());
                 };
                 if !can_access(world, actor, ContainerKey::GroundSquare(square))
@@ -154,7 +160,10 @@ impl ProtocolHandler {
                 glass_removed,
                 ..
             } => {
-                let Ok(obj_idx) = u8::try_from(object_index) else {
+                let Some(obj_idx) = u8::try_from(object_index)
+                    .ok()
+                    .and_then(|index| world.base_object_index(square, index))
+                else {
                     return Ok(Vec::new());
                 };
                 if !can_access(world, actor, ContainerKey::GroundSquare(square))
@@ -205,7 +214,10 @@ impl ProtocolHandler {
         body: &[u8],
     ) -> Result<Vec<ServerCommand>, DispatchError> {
         let pkt = SmashWindowPacket::decode(body)?;
-        let Ok(obj_idx) = u8::try_from(pkt.object_index) else {
+        let Some(obj_idx) = u8::try_from(pkt.object_index)
+            .ok()
+            .and_then(|index| world.base_object_index(pkt.square, index))
+        else {
             return Ok(Vec::new());
         };
         if !can_access(world, actor, ContainerKey::GroundSquare(pkt.square))
@@ -323,13 +335,14 @@ fn stove_args(mut r: PacketReader<'_>) -> Result<(SquareCoord, i32, f32), Protoc
     Ok((square, integer(timer)?, temp as f32))
 }
 pub(super) fn door_sync(
+    world: &WorldState,
     key: DoorKey,
     door: &DoorState,
     parts: Vec<NetObjectRef>,
 ) -> SyncIsoObjectPacket {
     SyncIsoObjectPacket {
         square: key.square,
-        object_index: door.object_index.into(),
+        object_index: world.wire_object_index(key.square, door.object_index),
         is_open: door.is_open,
         locked: door.is_locked,
         locked_by_key: false,

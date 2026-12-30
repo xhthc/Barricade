@@ -5,6 +5,10 @@ use super::{ContainerId, frame, packet_id, require};
 use crate::codec::check_limit;
 use crate::{GamePacketFrame, PacketReader, PacketWriter, ProtocolError};
 
+#[path = "medical.rs"]
+mod medical;
+pub use medical::{MedicalAction, Treatment};
+
 const DOOR_ACTION: &str = "ISOpenCloseDoor";
 const WINDOW_ACTION: &str = "ISOpenCloseWindow";
 const STOVE_ACTION: &str = "ISToggleStoveAction";
@@ -70,6 +74,7 @@ pub struct NetTimedActionPacket {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TimedAction {
+    Medical(MedicalAction),
     OpenCloseDoor {
         character_id: i16,
         square: SquareCoord,
@@ -89,6 +94,14 @@ pub enum TimedAction {
         character_id: i16,
         square: SquareCoord,
         object_index: i16,
+    },
+    AttachHotbar {
+        character_id: i16,
+        item_container: ContainerId,
+        item_id: i32,
+        slot: String,
+        slot_index: u8,
+        slot_def: super::LuaTable,
     },
     EquipWeapon {
         character_id: i16,
@@ -145,7 +158,9 @@ enum ArgVal {
     Item(ContainerId, i32),
     Object(SquareCoord, i16),
     Character(i16, u8),
+    BodyPart(i16, u8, u8),
     Null,
+    Table(super::LuaTable),
     Other,
 }
 
@@ -189,6 +204,7 @@ fn read_arg_table(
                 require(v.is_finite(), "action number")?;
                 ArgVal::Float(v)
             }
+            3 if key == "slotDef" => ArgVal::Table(super::chunks::read_table(&mut r, 0)?),
             5 => ArgVal::Bool(r.read_bool()?),
             6 => {
                 let container = ContainerId::read(&mut r)?;
@@ -226,6 +242,13 @@ fn read_arg_table(
             9 => {
                 let _c = ContainerId::read(&mut r)?;
                 ArgVal::Other
+            }
+            10 => {
+                let id = r.read_i16_be()?;
+                let slot = r.read_u8()?;
+                let index = r.read_i32_be()?;
+                require(id >= 0 && (0..17).contains(&index), "action body part")?;
+                ArgVal::BodyPart(id, slot, index as u8)
             }
             13 => {
                 let _x = r.read_i32_be()?;
@@ -336,6 +359,9 @@ fn parse_named_action(
     let strict_door = name == DOOR_ACTION;
     let (_ctor, pairs) = read_arg_table(args, player_ref, strict_door)?;
     let parsed = match name {
+        name if medical::known(name) => Some(TimedAction::Medical(medical::parse(
+            name, &pairs, player_ref,
+        )?)),
         DOOR_ACTION => {
             let character_id = find_char(&pairs, player_ref)?;
             let (square, object_index) = find_object(&pairs, &["item"])?;
@@ -370,6 +396,34 @@ fn parse_named_action(
                 character_id,
                 square,
                 object_index,
+            })
+        }
+        "ISAttachItemHotbar" => {
+            require(_ctor.is_empty() && pairs.len() == 5, "hotbar constructor")?;
+            let character_id = find_char(&pairs, player_ref)?;
+            let (item_container, item_id) = find_item(&pairs)?;
+            let slot =
+                find_opt_str(&pairs, "slot").ok_or(ProtocolError::InvalidField("hotbar slot"))?;
+            let index = find_opt_f64(&pairs, "slotIndex")
+                .ok_or(ProtocolError::InvalidField("hotbar index"))?;
+            require(
+                (1.0..=255.0).contains(&index) && index.fract() == 0.0,
+                "hotbar index",
+            )?;
+            let slot_def = pairs
+                .into_iter()
+                .find_map(|(key, value)| match value {
+                    ArgVal::Table(t) if key == "slotDef" => Some(t),
+                    _ => None,
+                })
+                .ok_or(ProtocolError::InvalidField("hotbar definition"))?;
+            Some(TimedAction::AttachHotbar {
+                character_id,
+                item_container,
+                item_id,
+                slot,
+                slot_index: index as u8,
+                slot_def,
             })
         }
         EQUIP_ACTION => {
@@ -469,10 +523,12 @@ impl NetTimedActionPacket {
             | TimedAction::OpenCloseWindow { .. }
             | TimedAction::ToggleStove { .. }
             | TimedAction::ToggleLight { .. }
+            | TimedAction::AttachHotbar { .. }
             | TimedAction::EquipWeapon { .. }
             | TimedAction::Unequip { .. }
             | TimedAction::WearClothing { .. }
             | TimedAction::EatFood { .. }
+            | TimedAction::Medical(_)
             | TimedAction::Other { .. } => require(self.player_ref < 4, "action slot"),
             TimedAction::Accept { duration_ms } => require(*duration_ms >= -1, "action duration"),
             TimedAction::Done | TimedAction::Reject => Ok(()),
@@ -579,6 +635,41 @@ impl NetTimedActionPacket {
                 *square,
                 *object_index,
             )?,
+            TimedAction::AttachHotbar {
+                character_id,
+                item_container,
+                item_id,
+                slot,
+                slot_index,
+                slot_def,
+            } => {
+                require(
+                    *character_id >= 0
+                        && *item_id > 0
+                        && *slot_index != 0
+                        && !slot.is_empty()
+                        && slot.len() <= MAX_NAME,
+                    "hotbar arguments",
+                )?;
+                w.write_pz_string_i16("ISAttachItemHotbar")?;
+                w.write_pz_string_i16("")?;
+                w.write_i32_be(5);
+                write_char_kv(&mut w, *character_id, self.player_ref as u8)?;
+                write_item_kv(&mut w, item_container, *item_id)?;
+                w.write_u8(1);
+                w.write_pz_string_i16("slot")?;
+                w.write_u8(1);
+                w.write_pz_string_i16(slot)?;
+                w.write_u8(1);
+                w.write_pz_string_i16("slotIndex")?;
+                w.write_u8(2);
+                w.write_f64_be(f64::from(*slot_index));
+                w.write_u8(1);
+                w.write_pz_string_i16("slotDef")?;
+                w.write_u8(3);
+                super::chunks::write_table(&mut w, slot_def, 0)?;
+                check_limit("NetTimedAction", w.len(), MAX_ACTION_BYTES)?;
+            }
             TimedAction::EquipWeapon {
                 character_id,
                 item_container,
@@ -679,8 +770,12 @@ impl NetTimedActionPacket {
                 w.write_u8(2);
                 w.write_f64_be(*percentage);
             }
+            TimedAction::Medical(medical) => medical.encode_args(&mut w, self.player_ref as u8)?,
             TimedAction::Other { name, arguments } => {
-                require(!name.is_empty(), "other action name")?;
+                require(
+                    !name.is_empty() && !medical::known(name),
+                    "other action name",
+                )?;
                 require(
                     !matches!(
                         name.as_str(),
@@ -692,6 +787,7 @@ impl NetTimedActionPacket {
                             | UNEQUIP_ACTION
                             | WEAR_ACTION
                             | EAT_ACTION
+                            | "ISAttachItemHotbar"
                     ),
                     "other action name",
                 )?;

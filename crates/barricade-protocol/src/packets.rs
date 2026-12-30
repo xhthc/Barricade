@@ -4,7 +4,10 @@ mod bootstrap;
 mod chat;
 mod chunks;
 mod combat;
+#[path = "packets/actions/doors.rs"]
 mod doors;
+#[path = "packets/actions/hotbar.rs"]
+mod hotbar;
 mod ids;
 mod item_codec;
 mod items;
@@ -22,6 +25,7 @@ pub use chat::*;
 pub use chunks::*;
 pub use combat::*;
 pub use doors::*;
+pub use hotbar::*;
 pub use ids::packet_id;
 pub use item_codec::*;
 pub use items::*;
@@ -36,6 +40,9 @@ pub use znet::*;
 use barricade_core::{MAX_Z_LEVEL, MIN_Z_LEVEL, SquareCoord};
 
 use crate::{GamePacketFrame, PacketId, PacketReader, PacketWriter, ProtocolError};
+
+/// Cap serialized item blobs below the 64 KiB inventory wire-frame limit.
+pub const MAX_ITEM_BLOB_BYTES: usize = 60_000;
 
 /// Decode the payload after the caller has selected a packet type and direction.
 pub trait PacketDecode: Sized {

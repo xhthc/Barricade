@@ -444,6 +444,13 @@ impl PacketRegistry {
             (CLIENT_COMMAND, "ClientCommand", ClientToServerOnly, 8192, 2),
             (GENERAL_ACTION, "GeneralAction", Bidirectional, 4, 1),
             (HUMAN_VISUAL, "HumanVisual", Bidirectional, 16384, 2),
+            (
+                GAME_CHARACTER_ATTACHED_ITEM,
+                "GameCharacterAttachedItem",
+                Bidirectional,
+                65536,
+                2,
+            ),
             (EQUIP, "Equip", Bidirectional, 10, 1),
             (SYNC_CLOTHING, "SyncClothing", Bidirectional, 16384, 2),
             (SYNC_VISUALS, "SyncVisuals", Bidirectional, 32768, 2),

@@ -235,9 +235,14 @@ fn death_transfers_inventory_once_and_corpse_loot_survives_restart() {
         ..Default::default()
     };
     world.set_character(ALICE, saved).unwrap();
-    world.create_corpse(MOVED, -2).unwrap();
-    let first = world.create_corpse(POS, 47).unwrap();
-    let body_id = world.damage_player(ALICE, 100.0).unwrap().unwrap();
+    world
+        .create_corpse(MOVED, -2, CorpsePose::default())
+        .unwrap();
+    let first = world.create_corpse(POS, 47, CorpsePose::default()).unwrap();
+    let body_id = world
+        .change_player_health(ALICE, HealthChange::Damage(100.0))
+        .unwrap()
+        .unwrap();
     let body = world.corpse_at(DOOR.square, 1).unwrap();
     assert_eq!(
         (body.body_id, body.former_online_id, body.pos),
@@ -253,7 +258,11 @@ fn death_transfers_inventory_once_and_corpse_loot_survives_restart() {
     let saved = profile.character.as_ref().unwrap();
     assert!(saved.dead && saved.worn_items.is_empty());
     assert_eq!((saved.primary_hand, saved.secondary_hand), (None, None));
-    assert!(world.damage_player(ALICE, 100.0).is_err());
+    assert!(
+        world
+            .change_player_health(ALICE, HealthChange::Damage(100.0))
+            .is_err()
+    );
     assert!(world.corpse_at(DOOR.square, 2).is_none());
     for index in [-1, 0, 2] {
         let invalid = ContainerKey::DeadBody {
@@ -291,8 +300,8 @@ fn death_transfers_inventory_once_and_corpse_loot_survives_restart() {
 #[test]
 fn removing_empty_corpses_never_rebinds_ids_or_pending_loot() {
     let mut world = two_players();
-    let first = world.create_corpse(POS, 5).unwrap();
-    let second = world.create_corpse(POS, 6).unwrap();
+    let first = world.create_corpse(POS, 5, CorpsePose::default()).unwrap();
+    let second = world.create_corpse(POS, 6, CorpsePose::default()).unwrap();
     let key = world.corpse(second).unwrap().key();
     let loot = world.mint_item("Base.Hat", 50, key).unwrap();
     let rev = world.world_revision();
@@ -306,7 +315,7 @@ fn removing_empty_corpses_never_rebinds_ids_or_pending_loot() {
     assert!(world.corpse_at(DOOR.square, 1).is_none());
     let payload = snapshot::encode(&world, "test").unwrap();
     let mut world = snapshot::decode(payload.as_slice(), 5).unwrap().world;
-    let replacement = world.create_corpse(POS, 7).unwrap();
+    let replacement = world.create_corpse(POS, 7, CorpsePose::default()).unwrap();
     assert!(replacement > second);
     assert!(world.corpse(second).is_none());
     assert_eq!(
@@ -350,7 +359,12 @@ fn object_damage_and_combat_state_round_trip_without_repairing_broken_doors() {
     world.damage_object(key, Some(ALICE), 30).unwrap();
     let gun = world.mint_item("Base.Pistol", 80, A).unwrap();
     world.set_ammo(gun, 3).unwrap();
-    assert_eq!(world.damage_player(BOB, 25.0).unwrap(), None);
+    assert_eq!(
+        world
+            .change_player_health(BOB, HealthChange::Damage(25.0))
+            .unwrap(),
+        None
+    );
     let payload = snapshot::encode(&world, "test").unwrap();
     let mut world = snapshot::decode(payload.as_slice(), 5).unwrap().world;
     assert!(world.spawn_player(BOB, PeerId(2), "bob".into(), MOVED));
@@ -361,8 +375,57 @@ fn object_damage_and_combat_state_round_trip_without_repairing_broken_doors() {
     assert_eq!(world.door_state(DOOR).unwrap().health, 0);
     assert!(world.toggle_door_group(DOOR, BOB).is_err());
     assert!(world.damage_object(key, None, 2).is_err());
-    assert!(world.damage_player(BOB, f32::NAN).is_err());
+    assert!(
+        world
+            .change_player_health(BOB, HealthChange::Damage(f32::NAN))
+            .is_err()
+    );
     assert_eq!(world.player_health(BOB), Some(75.0));
+}
+
+#[test]
+fn health_transition_rejects_invalid_damage_and_cannot_revive() {
+    let mut world = two_players();
+    for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY, 201.0] {
+        assert!(
+            world
+                .change_player_health(BOB, HealthChange::Damage(invalid))
+                .is_err()
+        );
+    }
+    assert_eq!(world.player_health(BOB), Some(100.0));
+    assert_eq!(
+        world
+            .change_player_health(BOB, HealthChange::Damage(25.0))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        world
+            .change_player_health(BOB, HealthChange::HealTo(90.0))
+            .unwrap(),
+        None
+    );
+    for invalid in [89.0, 101.0, f32::NAN] {
+        assert!(
+            world
+                .change_player_health(BOB, HealthChange::HealTo(invalid))
+                .is_err()
+        );
+    }
+    assert_eq!(world.player_health(BOB), Some(90.0));
+    assert!(
+        world
+            .change_player_health(BOB, HealthChange::Damage(90.0))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        world
+            .change_player_health(BOB, HealthChange::HealTo(1.0))
+            .is_err()
+    );
+    assert_eq!(world.player_health(BOB), Some(0.0));
 }
 
 fn play_one_tick() -> WorldState {
@@ -619,6 +682,7 @@ fn character_rejects_bad_snapshots_and_detaches_transferred_or_deleted_items() {
         primary_hand: Some(axe),
         secondary_hand: Some(axe),
         worn_items: [("Hat".to_owned(), (hat, "Base.Hat".to_owned()))].into(),
+        hotbar: Default::default(),
         world_version: 253,
         dead: false,
         split_username: "alice".into(),

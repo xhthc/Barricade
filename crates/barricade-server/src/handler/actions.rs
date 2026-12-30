@@ -15,6 +15,10 @@ use crate::world::{ContainerKey, ItemId, ObjectKey, WorldState};
 
 const MAX_PENDING_ACTIONS_PER_PEER: usize = 8;
 pub(super) enum ScheduledActionKind {
+    Medical {
+        action: MedicalAction,
+        guard: (u64, [f32; 2]),
+    },
     OpenCloseWindow {
         key: ObjectKey,
     },
@@ -31,6 +35,10 @@ pub(super) enum ScheduledActionKind {
     },
     Unequip {
         item_id: ItemId,
+    },
+    AttachHotbar {
+        slot_index: u8,
+        attached: crate::world::HotbarAttachment,
     },
     WearClothing {
         item_id: ItemId,
@@ -86,13 +94,20 @@ impl ProtocolHandler {
 
         let relevant = |s: &&PeerSession| player_relevant(world, s.online_id, action.online_id);
         match action.kind {
+            ScheduledActionKind::Medical { action: med, guard } => {
+                if self.commit_medical(sessions, world, action.online_id, &med, guard, out)? {
+                    send_done(out)
+                } else {
+                    send_reject(out)
+                }
+            }
             ScheduledActionKind::OpenCloseWindow { key } => {
                 let Ok((win, notify)) = world.toggle_window(key, action.online_id) else {
                     return send_reject(out);
                 };
                 let sync = SyncIsoObject::Window {
                     square: key.square,
-                    object_index: i16::from(key.object_index),
+                    object_index: world.wire_object_index(key.square, key.object_index),
                     open: win.is_open,
                     destroyed: win.destroyed,
                     locked: win.is_locked,
@@ -114,7 +129,7 @@ impl ProtocolHandler {
                 };
                 let sync = SyncIsoObject::Stove {
                     square: key.square,
-                    object_index: i16::from(key.object_index),
+                    object_index: world.wire_object_index(key.square, key.object_index),
                     activated: stove.activated,
                     seconds_timer: stove.seconds_timer,
                     max_temperature: stove.max_temperature,
@@ -133,7 +148,7 @@ impl ProtocolHandler {
                 };
                 let sync = SyncIsoObject::LightSwitch {
                     square: key.square,
-                    object_index: i16::from(key.object_index),
+                    object_index: world.wire_object_index(key.square, key.object_index),
                     activated: ls.activated,
                 }
                 .encode()?;
@@ -225,6 +240,15 @@ impl ProtocolHandler {
                     for s in sessions.in_world().filter(relevant) {
                         out.push(game(s.peer_id, cf.clone()));
                     }
+                }
+                send_done(out)
+            }
+            ScheduledActionKind::AttachHotbar {
+                slot_index,
+                attached,
+            } => {
+                if !self.commit_hotbar(action.peer, slot_index, attached, sessions, world, out)? {
+                    return send_reject(out);
                 }
                 send_done(out)
             }
@@ -441,7 +465,10 @@ impl ProtocolHandler {
             {
                 return reject();
             }
-            let Some(key) = world.door_for_object(square, object_index as u8) else {
+            let Some(base) = world.base_object_index(square, object_index as u8) else {
+                return reject();
+            };
+            let Some(key) = world.door_for_object(square, base) else {
                 return reject();
             };
             let Ok(result) = world.toggle_door_group(key, actor) else {
@@ -452,10 +479,11 @@ impl ProtocolHandler {
                 .into_iter()
                 .map(|(sq, idx)| NetObjectRef {
                     square: sq,
-                    object_index: idx,
+                    object_index: world.wire_object_index(sq, idx as u8),
                 })
                 .collect();
-            let sync = door_sync(result.primary_key, &result.primary_door, parts).encode()?;
+            let sync =
+                door_sync(world, result.primary_key, &result.primary_door, parts).encode()?;
             let mut out = vec![reply(TimedAction::Accept { duration_ms: 0 })?];
             for session in sessions.in_world() {
                 if result
@@ -483,6 +511,23 @@ impl ProtocolHandler {
 
         let owner_inv = ContainerKey::PlayerInventory(actor);
         let (duration_ms, reserved_item, kind) = match request.action {
+            TimedAction::Medical(med) => {
+                let Some(plan) = self.plan_medical(sessions, world, actor, &med) else {
+                    return reject();
+                };
+                let id = med.item.as_ref().map(|(_, id)| ItemId(*id as u64));
+                if id.is_some_and(|id| !self.reserved_items.insert(id)) {
+                    return reject();
+                }
+                (
+                    plan.duration_ms,
+                    id,
+                    ScheduledActionKind::Medical {
+                        action: med,
+                        guard: (plan.patient_generation, plan.start),
+                    },
+                )
+            }
             TimedAction::OpenCloseWindow {
                 character_id,
                 square,
@@ -494,9 +539,12 @@ impl ProtocolHandler {
                 {
                     return reject();
                 }
+                let Some(base) = world.base_object_index(square, object_index as u8) else {
+                    return reject();
+                };
                 let key = ObjectKey {
                     square,
-                    object_index: object_index as u8,
+                    object_index: base,
                 };
                 if world
                     .window_state(key)
@@ -517,9 +565,12 @@ impl ProtocolHandler {
                 {
                     return reject();
                 }
+                let Some(base) = world.base_object_index(square, object_index as u8) else {
+                    return reject();
+                };
                 let key = ObjectKey {
                     square,
-                    object_index: object_index as u8,
+                    object_index: base,
                 };
                 if world.stove_state(key).is_none() {
                     return reject();
@@ -537,9 +588,12 @@ impl ProtocolHandler {
                 {
                     return reject();
                 }
+                let Some(base) = world.base_object_index(square, object_index as u8) else {
+                    return reject();
+                };
                 let key = ObjectKey {
                     square,
-                    object_index: object_index as u8,
+                    object_index: base,
                 };
                 if world.light_switch_state(key).is_none() {
                     return reject();
@@ -589,6 +643,39 @@ impl ProtocolHandler {
                     .map(|t| (t.saturating_mul(20)).clamp(250, 1000))
                     .unwrap_or(300);
                 (dur, None, ScheduledActionKind::Unequip { item_id: id })
+            }
+            TimedAction::AttachHotbar {
+                character_id,
+                item_container,
+                item_id,
+                slot,
+                slot_index,
+                slot_def,
+            } => {
+                let id = ItemId(item_id as u64);
+                if character_id != actor.0
+                    || self.container_key(world, &item_container, actor) != Some(owner_inv)
+                    || self.reserved_items.contains(&id)
+                {
+                    return reject();
+                }
+                let Some(session) = sessions.get(peer) else {
+                    return reject();
+                };
+                let Some(attached) =
+                    self.hotbar_attachment(session, world, id, &slot, slot_index, &slot_def)
+                else {
+                    return reject();
+                };
+                self.reserved_items.insert(id);
+                (
+                    250,
+                    Some(id),
+                    ScheduledActionKind::AttachHotbar {
+                        slot_index,
+                        attached,
+                    },
+                )
             }
             TimedAction::WearClothing {
                 character_id,
@@ -649,7 +736,15 @@ impl ProtocolHandler {
             _ => return reject(),
         };
 
-        let accept = reply(TimedAction::Accept { duration_ms })?;
+        // Attach's Lua duration is -1; serverStart triggers attachConnect after 250ms.
+        let wire_duration = if matches!(kind, ScheduledActionKind::AttachHotbar { .. }) {
+            -1
+        } else {
+            duration_ms
+        };
+        let accept = reply(TimedAction::Accept {
+            duration_ms: wire_duration,
+        })?;
         self.pending_actions.push(PendingTimedAction {
             peer,
             online_id: actor,

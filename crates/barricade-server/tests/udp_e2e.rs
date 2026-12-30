@@ -1,6 +1,8 @@
 #![cfg(test)]
 
 mod common;
+#[path = "udp_e2e/hotbar.rs"]
+mod hotbar;
 #[path = "udp_e2e/zombies.rs"]
 mod zombies;
 

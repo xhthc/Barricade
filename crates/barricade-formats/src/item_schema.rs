@@ -16,6 +16,12 @@ pub struct ItemDef {
 }
 
 impl ItemDef {
+    /// Look up a script property without case-sensitive spelling requirements.
+    #[must_use]
+    pub fn property(&self, key: &str) -> Option<&str> {
+        get_prop_ci(&self.properties, key)
+    }
+
     /// Extracts strongly-typed Build 42.23.0 stats from this item definition's properties.
     #[must_use]
     pub fn typed_stats(&self) -> ItemTypedStats {

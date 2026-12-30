@@ -4,8 +4,10 @@ use barricade_core::{OnlineId, SquareCoord, WorldPos};
 use bytes::Bytes;
 
 use super::chunks::{LuaTable, read_table, write_table};
-use super::{frame, packet_id, require};
+use super::{MAX_ITEM_BLOB_BYTES, frame, packet_id, require};
 
+mod medical_body;
+use medical_body::read_body_part;
 mod stats;
 use crate::codec::check_limit;
 use crate::{GamePacketFrame, PacketReader, PacketWriter, ProtocolError};
@@ -434,6 +436,8 @@ impl CreatePlayerRequest {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SpawnItemKind {
+    /// An authoritative inventory item included in a reconnect profile.
+    WorldItem(Bytes),
     Clothing {
         visual: Box<ItemVisual>,
         last_update: f32,
@@ -459,8 +463,9 @@ impl SpawnItem {
     fn read(r: &mut PacketReader<'_>) -> Result<Self, ProtocolError> {
         require(r.read_u32_be()? == 1, "starter stack count")?;
         let length = r.read_u32_be()? as usize;
-        check_limit("starter item", length, 2048)?;
-        let mut item = PacketReader::new(r.read_bytes_exact(length)?);
+        check_limit("saved item", length, MAX_ITEM_BLOB_BYTES)?;
+        let raw = r.read_bytes_exact(length)?;
+        let mut item = PacketReader::new(raw);
         let registry_id = item.read_i16_be()?;
         require(
             registry_id >= 0 && item.read_u8()? == 0xff,
@@ -468,6 +473,15 @@ impl SpawnItem {
         )?;
         let item_id = item.read_i32_be()?;
         require(item_id > 0, "starter item id")?;
+        if item_id < STARTER_ITEM_BASE {
+            validate_hotbar_blob(raw)?;
+            return Ok(Self {
+                registry_id,
+                item_id,
+                kind: SpawnItemKind::WorldItem(Bytes::copy_from_slice(raw)),
+            });
+        }
+        check_limit("starter item", length, 2048)?;
         let kind = match item.read_u8()? {
             0x48 => {
                 let visual = Box::new(ItemVisual::read(&mut item)?);
@@ -524,6 +538,21 @@ impl SpawnItem {
         item.write_u8(0xff);
         item.write_i32_be(self.item_id);
         match &self.kind {
+            SpawnItemKind::WorldItem(raw) => {
+                let mut reader = PacketReader::new(raw);
+                require(
+                    reader.read_i16_be()? == self.registry_id
+                        && reader.read_u8()? == 0xff
+                        && reader.read_i32_be()? == self.item_id
+                        && self.item_id < STARTER_ITEM_BASE,
+                    "saved item IDs",
+                )?;
+                validate_hotbar_blob(raw)?;
+                w.write_u32_be(1);
+                w.write_u32_be(raw.len() as u32);
+                w.write_bytes(raw);
+                return Ok(());
+            }
             SpawnItemKind::Clothing {
                 visual,
                 last_update,
@@ -557,6 +586,44 @@ impl SpawnItem {
         w.write_bytes(item.as_slice());
         Ok(())
     }
+}
+
+/// Validate the generated hotbar item's common header, keeping the class trailer opaque.
+fn validate_hotbar_blob(raw: &[u8]) -> Result<(), ProtocolError> {
+    check_limit("saved item", raw.len(), MAX_ITEM_BLOB_BYTES)?;
+    let mut r = PacketReader::new(raw);
+    require(
+        r.read_i16_be()? >= 0
+            && r.read_u8()? == 0xff
+            && (1..STARTER_ITEM_BASE).contains(&r.read_i32_be()?),
+        "saved item header",
+    )?;
+    let flags = r.read_u8()?;
+    require(
+        matches!(flags & !4, 0x40 | 0x41 | 0x48 | 0x49),
+        "saved item flags",
+    )?;
+    if flags & 1 != 0 {
+        r.read_i32_be()?;
+    }
+    if flags & 4 != 0 {
+        r.read_u8()?;
+    }
+    if flags & 8 != 0 {
+        ItemVisual::read(&mut r)?;
+    }
+    let mask = r.read_u32_be()?;
+    require(mask & !0x0002_0000 == 0x021c_0000, "saved item hotbar mask")?;
+    if mask & 0x0002_0000 != 0 {
+        r.read_i32_be()?;
+    }
+    require(
+        (1..=255).contains(&r.read_i32_be()?)
+            && !r.read_string_limited(128)?.is_empty()
+            && !r.read_string_limited(128)?.is_empty(),
+        "saved item hotbar fields",
+    )?;
+    Ok(())
 }
 
 /// Barricade's v253 character layout. Inventory deltas are synchronized separately at join.
@@ -646,6 +713,15 @@ impl CreatePlayerResponse {
         })
     }
 
+    /// Body locations and registry IDs of the worn items in this saved player.
+    pub fn worn_registry_ids(&self) -> impl Iterator<Item = (&str, i16)> + Clone {
+        self.worn.iter().filter_map(|(location, index)| {
+            self.inventory
+                .get(usize::from(*index))
+                .map(|item| (location.as_str(), item.registry_id))
+        })
+    }
+
     /// Apply the authoritative position and remap reserved starter IDs to this session.
     pub fn bind_session(
         &mut self,
@@ -724,6 +800,27 @@ impl CreatePlayerResponse {
         w.write_u8(self.slot);
         self.write_character(&mut w, &fresh_stats())?;
         Ok(frame(packet_id::CREATE_PLAYER, w))
+    }
+
+    /// Include a real owned item before the client creates its hotbar UI.
+    /// The caller uses a transient clone and avoids resending the same item on join.
+    pub fn add_saved_inventory_item(&mut self, raw: Bytes) -> Result<(), ProtocolError> {
+        count(self.inventory.len() + 1)?;
+        validate_hotbar_blob(&raw)?;
+        let mut reader = PacketReader::new(&raw);
+        let registry_id = reader.read_i16_be()?;
+        reader.read_u8()?;
+        let item_id = reader.read_i32_be()?;
+        require(
+            !self.inventory.iter().any(|entry| entry.item_id == item_id),
+            "saved inventory item",
+        )?;
+        self.inventory.push(SpawnItem {
+            item_id,
+            registry_id,
+            kind: SpawnItemKind::WorldItem(raw),
+        });
+        Ok(())
     }
 
     /// Encode the unframed `IsoPlayer.save` stream used by slot-based profile replies.
@@ -896,111 +993,6 @@ fn fresh_body_parts() -> Bytes {
         w.write_bytes(&[0; 6 * 4]); // Cut, wetness, stiffness, treatments
     }
     w.finish()
-}
-
-impl CreatePlayerResponse {
-    pub fn body_state(&self) -> Result<[BodyPartState; 17], ProtocolError> {
-        let mut parts = [BodyPartState::default(); 17];
-        let mut r = PacketReader::new(&self.body_parts);
-        for part in &mut parts {
-            let (state, _, _) = read_body_part(&mut r)?;
-            *part = state;
-        }
-        Ok(parts)
-    }
-
-    /// Patch only server-owned fields, retaining variable-length bandages, splints and treatments.
-    pub fn set_body_state(&mut self, parts: &[BodyPartState; 17]) -> Result<(), ProtocolError> {
-        let mut bytes = self.body_parts.to_vec();
-        let mut r = PacketReader::new(&self.body_parts);
-        for &p in parts {
-            p.validate()?;
-            let start = r.position();
-            let (old, timers, cut) = read_body_part(&mut r)?;
-            if old == p {
-                continue;
-            }
-            let invalid = || ProtocolError::InvalidField("body part offset");
-            for (offset, flag) in [
-                (0, p.cut),
-                (1, p.bitten),
-                (2, p.scratched),
-                (4, p.bleeding),
-                (7, p.infected),
-            ] {
-                *bytes.get_mut(start + offset).ok_or_else(invalid)? = u8::from(flag);
-            }
-            for (offset, n) in [
-                (start + 8, p.health),
-                (timers, p.cut_time),
-                (timers + 4, p.bite_time),
-                (timers + 8, p.scratch_time),
-                (timers + 12, p.bleeding_time),
-                (cut, p.cut_time),
-            ] {
-                bytes
-                    .get_mut(offset..offset + 4)
-                    .ok_or_else(invalid)?
-                    .copy_from_slice(&n.to_be_bytes());
-            }
-        }
-        self.body_parts = bytes.into();
-        Ok(())
-    }
-}
-
-fn read_body_part(
-    r: &mut PacketReader<'_>,
-) -> Result<(BodyPartState, usize, usize), ProtocolError> {
-    let mut injuries = [false; 8];
-    for flag in &mut injuries {
-        *flag = r.read_bool()?;
-    }
-    let health = r.read_f32_be()?;
-    require((0.0..=100.0).contains(&health), "body part health")?;
-    if injuries[3] {
-        read_floats::<1>(r)?;
-    } // Bandage life
-    if r.read_bool()? {
-        read_floats::<1>(r)?;
-    } // Wound infection
-    let timers = r.position();
-    let [_, bite_time, scratch_time, bleeding_time, ..] = read_floats::<7>(r)?;
-    for _ in 0..3 {
-        r.read_bool()?;
-    } // Glass, bandage XP, stitched
-    read_floats::<1>(r)?;
-    r.read_bool()?;
-    r.read_bool()?;
-    read_floats::<1>(r)?; // Fracture
-    if r.read_bool()? {
-        read_floats::<1>(r)?;
-    } // Splint factor
-    r.read_bool()?;
-    read_floats::<1>(r)?;
-    r.read_bool()?;
-    read_floats::<1>(r)?;
-    text(r)?; // Splint item
-    text(r)?; // Bandage type
-    let cut = r.position();
-    let [cut_time, _, stiffness, ..] = read_floats::<6>(r)?;
-    require((0.0..=100.0).contains(&stiffness), "body part stiffness")?;
-    Ok((
-        BodyPartState {
-            health,
-            cut: injuries[0],
-            bitten: injuries[1],
-            scratched: injuries[2],
-            bleeding: injuries[4],
-            infected: injuries[7],
-            cut_time,
-            bite_time,
-            scratch_time,
-            bleeding_time,
-        },
-        timers,
-        cut,
-    ))
 }
 
 fn write_main_and_thermo(
@@ -1410,6 +1402,14 @@ pub enum ConnectedPlayerKind {
     Remote(Box<PlayerAppearance>),
 }
 
+/// ConnectedPacket.write stores remote attachment models, types and instance IDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectedAttachment {
+    pub location: String,
+    pub full_type: String,
+    pub item_id: i32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConnectedPlayerPacket {
     pub kind: ConnectedPlayerKind,
@@ -1419,6 +1419,7 @@ pub struct ConnectedPlayerPacket {
     pub username: String,
     pub display_name: String,
     pub chat_color: [f32; 3],
+    pub attachments: Vec<ConnectedAttachment>,
     pub levels: [i32; 3],
 }
 
@@ -1441,6 +1442,7 @@ impl ConnectedPlayerPacket {
             username: username.into(),
             display_name: username.into(),
             chat_color: [1.0; 3],
+            attachments: Vec::new(),
             levels: [0; 3],
         }
     }
@@ -1495,7 +1497,18 @@ impl ConnectedPlayerPacket {
         write_text(&mut w, &self.display_name)?;
         floats(&mut w, &self.chat_color)?;
         w.write_bytes(&[1, 0, 1]);
-        w.write_i32_be(0); // Attachments
+        w.write_i32_be(i32::from(count(self.attachments.len())?));
+        for attachment in &self.attachments {
+            require(
+                attachment.item_id > 0
+                    && !attachment.location.is_empty()
+                    && !attachment.full_type.is_empty(),
+                "connected attachment",
+            )?;
+            write_text(&mut w, &attachment.location)?;
+            write_text(&mut w, &attachment.full_type)?;
+            w.write_i32_be(attachment.item_id);
+        }
         for level in self.levels {
             w.write_i32_be(level);
         }
@@ -1559,9 +1572,24 @@ impl super::PacketDecode for ConnectedPlayerPacket {
         let display_name = text(&mut r)?;
         let chat_color = read_floats(&mut r)?;
         require(
-            r.read_bytes_exact(3)? == [1, 0, 1] && r.read_i32_be()? == 0,
+            r.read_bytes_exact(3)? == [1, 0, 1],
             "initial player settings",
         )?;
+        let mut attachments = Vec::new();
+        for _ in 0..count(r.read_u32_be()? as usize)? {
+            let location = text(&mut r)?;
+            let full_type = text(&mut r)?;
+            let item_id = r.read_i32_be()?;
+            require(
+                item_id > 0 && !location.is_empty() && !full_type.is_empty(),
+                "connected attachment",
+            )?;
+            attachments.push(ConnectedAttachment {
+                location,
+                full_type,
+                item_id,
+            });
+        }
         let levels = [r.read_i32_be()?, r.read_i32_be()?, r.read_i32_be()?];
         r.ensure_eof()?;
         Ok(Self {
@@ -1572,6 +1600,7 @@ impl super::PacketDecode for ConnectedPlayerPacket {
             username,
             display_name,
             chat_color,
+            attachments,
             levels,
         })
     }

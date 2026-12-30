@@ -121,6 +121,15 @@ impl Replication {
         self.authority.snapshot(id)
     }
 
+    pub(super) fn surrounding_thumpers(&self, owner: PeerId, pos: WorldPos) -> i32 {
+        // IsoMovingObject.getSurroundingThumpers counts horizontal distance, including self.
+        self.authority
+            .relevant_ids(owner)
+            .filter_map(|id| self.authority.snapshot(id))
+            .filter(|z| z.health > 0 && (z.pos.x - pos.x).hypot(z.pos.y - pos.y) < 1.5)
+            .count() as i32
+    }
+
     pub(super) fn record_hit(&mut self, id: ZombieId, now: u64) {
         self.last_hit.insert(id, now);
     }
