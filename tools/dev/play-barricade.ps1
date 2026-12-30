@@ -14,6 +14,7 @@ param(
     [ValidateRange(1, 65535)][int]$Port = 16261,
     [switch]$ResetWorld,
     [switch]$Release,
+    [switch]$Zombies,
     [string]$SandboxDir = '',
     [string]$LogLevel = 'info,barricade_server=info'
 )
@@ -167,6 +168,9 @@ if ($PSVersionTable.PSEdition -eq 'Core' -and (Get-Command pwsh -ErrorAction Sil
     $psExe = (Get-Command pwsh).Source
 }
 
+$zombiesFlag = if ($Zombies) { ' --zombies' } else { '' }
+$zombiesLabel = if ($Zombies) { 'enabled (--zombies)' } else { 'disabled (pass -Zombies to enable)' }
+
 $windowTitle = "Barricade barricade-server ($bindAddr) - Ctrl+C to save & stop"
 $serverScript = @"
 `$Host.UI.RawUI.WindowTitle = '$(Escape-PsSingleQuoted $windowTitle)'
@@ -178,8 +182,9 @@ Write-Host '  Bind Addr : $(Escape-PsSingleQuoted $bindAddr)'
 Write-Host '  Save Dir  : $(Escape-PsSingleQuoted $worldDir)'
 Write-Host '  Game Dir  : $(Escape-PsSingleQuoted $resolvedGameDir)'
 Write-Host '  Profile   : $(Escape-PsSingleQuoted $buildProfile)'
+Write-Host '  Zombies   : $(Escape-PsSingleQuoted $zombiesLabel)'
 Write-Host ''
-& '$(Escape-PsSingleQuoted $serverExe)' --config '$(Escape-PsSingleQuoted $configPath)' --game-dir '$(Escape-PsSingleQuoted $resolvedGameDir)' --log-level '$(Escape-PsSingleQuoted $LogLevel)'
+& '$(Escape-PsSingleQuoted $serverExe)' --config '$(Escape-PsSingleQuoted $configPath)' --game-dir '$(Escape-PsSingleQuoted $resolvedGameDir)' --log-level '$(Escape-PsSingleQuoted $LogLevel)'$zombiesFlag
 Write-Host ''
 Write-Host ("barricade-server exited with code {0}. Close this window or re-run play-barricade.ps1." -f `$LASTEXITCODE) -ForegroundColor Yellow
 "@
@@ -215,9 +220,10 @@ for ($slot = 1; $slot -le $Players; $slot++) {
 
 $userHint = if ($Players -eq 2) { 'dev1 (Slot 1) and dev2 (Slot 2)' } else { 'dev1' }
 $rerunRelease = if ($Release) { ' -Release' } else { '' }
+$rerunZombies = if ($Zombies) { ' -Zombies' } else { '' }
 $rerunPlayers = if ($Players -eq 2) { ' -Players 2' } else { '' }
 $rerunPort = if ($Port -ne 16261) { " -Port $Port" } else { '' }
-$rerunCmd = ".\tools\dev\play-barricade.ps1$rerunPlayers$rerunPort$rerunRelease"
+$rerunCmd = ".\tools\dev\play-barricade.ps1$rerunPlayers$rerunPort$rerunRelease$rerunZombies"
 
 Write-Host ''
 Write-Host '=====================================================================' -ForegroundColor Green
@@ -225,6 +231,7 @@ Write-Host 'Barricade One-Click Session Ready (Muldraugh, Zero Mods)' -Foregroun
 Write-Host '=====================================================================' -ForegroundColor Green
 Write-Host "  JOIN -> IP: 127.0.0.1 | Port: $Port | Username: $userHint" -ForegroundColor Yellow
 Write-Host "  Save -> $worldDir\world.barricadedb"
+Write-Host "  Zombies -> $zombiesLabel"
 Write-Host ''
 Write-Host '  Restart Persistence Test / Проверка сохранения после рестарта:' -ForegroundColor Cyan
 Write-Host '    1) Open doors or move items in-game.'
@@ -234,6 +241,6 @@ Write-Host '       Нажмите Ctrl+C в окне barricade-server, чтоб�
 Write-Host "    3) Re-run: $rerunCmd (WITHOUT -ResetWorld) and reconnect!"
 Write-Host "       Запустите снова: $rerunCmd (БЕЗ -ResetWorld) и подключитесь заново!"
 Write-Host ''
-Write-Host "  Fresh world / Новый мир : .\tools\dev\play-barricade.ps1$rerunPlayers$rerunPort$rerunRelease -ResetWorld"
-Write-Host "  Fast release / Релиз    : .\tools\dev\play-barricade.ps1$rerunPlayers$rerunPort -Release"
+Write-Host "  Fresh world / Новый мир : .\tools\dev\play-barricade.ps1$rerunPlayers$rerunPort$rerunRelease$rerunZombies -ResetWorld"
+Write-Host "  Fast release / Релиз    : .\tools\dev\play-barricade.ps1$rerunPlayers$rerunPort$rerunZombies -Release"
 Write-Host '=====================================================================' -ForegroundColor Green

@@ -3,18 +3,17 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use barricade_core::PacketDirection;
 use barricade_raknet::{
     ConnectedControlPacket, DecodedDatagram, DecodedMessage, ID_USER_PACKET_ENUM, OfflinePacket,
-    PassiveDecoderStats, PassiveRakNetDecoder, RakNetConfig,
 };
 use bytes::Bytes;
 use clap::ValueEnum;
 
 use crate::audit::{M1AuditCollector, M1AuditReport, format_m1_audit_into};
-use crate::capture::{CaptureHeader, CaptureReader, PortTag, ProxyError};
+use crate::capture::{CaptureHeader, PortTag, ProxyError};
+use crate::decode::CaptureDecoder;
 
 /// Default maximum payload bytes dumped per packet when `--hex` is active.
 pub const DEFAULT_MAX_HEX_BYTES: usize = 64;
@@ -337,13 +336,9 @@ pub fn inspect_capture(
     path: &Path,
     options: &InspectOptions,
 ) -> Result<InspectionReport, ProxyError> {
-    let mut reader = CaptureReader::open(path)?;
-    let header = *reader.header();
-
-    let max_split = RakNetConfig::default().max_split_packet_bytes;
-    let mut decoders = DirectionDecoders::new(max_split);
+    let mut decoder = CaptureDecoder::open(path)?;
+    let header = decoder.header();
     let mut m1_collector = options.check_m1.then(M1AuditCollector::default);
-    let base_instant = Instant::now();
     let mut next_pz_seq = 0u64;
 
     let mut report = InspectionReport {
@@ -380,7 +375,8 @@ pub fn inspect_capture(
         m1_audit: None,
     };
 
-    while let Some(record) = reader.next_record()? {
+    while let Some(item) = decoder.next_record()? {
+        let record = item.record;
         report.duration_us = report.duration_us.max(record.delta_us);
         report.total_datagrams = report.total_datagrams.saturating_add(1);
         report.total_bytes = report
@@ -420,10 +416,15 @@ pub fn inspect_capture(
             }
         }
 
-        let logical_now = base_instant + Duration::from_micros(record.delta_us);
-        let decoder = decoders.get_mut(record.port_tag, record.direction);
+        if let Some(collector) = m1_collector.as_mut() {
+            collector.record_datagram(
+                record.direction,
+                record.delta_us,
+                item.decoded.as_ref().ok(),
+            );
+        }
 
-        match decoder.decode_at(&record.payload, logical_now) {
+        match item.decoded {
             Ok(DecodedDatagram::Offline(offline)) => {
                 record_milestone(&mut report.milestones, offline.name(), record.delta_us);
                 record_offline_finding(&mut report.handshake, &offline);
@@ -493,14 +494,6 @@ pub fn inspect_capture(
                         DecodedMessage::Application(payload) => {
                             let event_index = next_significant_event_index(&mut report);
                             if let Some(pz_id) = extract_pz_packet_id(&payload) {
-                                if let Some(collector) = m1_collector.as_mut() {
-                                    collector.record_pz_packet(
-                                        record.direction,
-                                        pz_id,
-                                        record.delta_us,
-                                        &payload,
-                                    );
-                                }
                                 let seq = next_pz_seq;
                                 next_pz_seq = next_pz_seq.saturating_add(1);
                                 let table = match record.direction {
@@ -531,27 +524,22 @@ pub fn inspect_capture(
                                         },
                                     );
                                 }
-                            } else {
-                                if let Some(collector) = m1_collector.as_mut() {
-                                    collector.record_app_other(record.direction, &payload);
-                                }
-                                if options.packet_id.is_none()
-                                    && options.direction.matches(record.direction)
-                                {
-                                    push_event(
-                                        &mut report,
-                                        options,
-                                        event_index,
-                                        record.delta_us,
-                                        record.port_tag,
-                                        record.direction,
-                                        TimelineKind::ApplicationOther {
-                                            was_split: frame.was_split,
-                                            split_parts: frame.split_parts,
-                                            payload,
-                                        },
-                                    );
-                                }
+                            } else if options.packet_id.is_none()
+                                && options.direction.matches(record.direction)
+                            {
+                                push_event(
+                                    &mut report,
+                                    options,
+                                    event_index,
+                                    record.delta_us,
+                                    record.port_tag,
+                                    record.direction,
+                                    TimelineKind::ApplicationOther {
+                                        was_split: frame.was_split,
+                                        split_parts: frame.split_parts,
+                                        payload,
+                                    },
+                                );
                             }
                         }
                     }
@@ -577,7 +565,7 @@ pub fn inspect_capture(
         }
     }
 
-    let agg = decoders.aggregate_stats();
+    let agg = decoder.stats();
     report.ack_datagrams = agg.ack_datagrams;
     report.nack_datagrams = agg.nack_datagrams;
     report.unknown_datagrams = agg.unknown_datagrams;
@@ -590,7 +578,7 @@ pub fn inspect_capture(
     report.split_in_flight = agg.split.in_flight;
 
     if let Some(collector) = m1_collector {
-        report.m1_audit = Some(collector.finalize(&report));
+        report.m1_audit = Some(collector.finalize(path.to_path_buf(), agg));
     }
 
     Ok(report)
@@ -1602,69 +1590,6 @@ fn record_milestone(
             first_delta_us: delta_us,
             last_delta_us: delta_us,
         });
-}
-
-pub(crate) struct DirectionDecoders {
-    pri_c2s: PassiveRakNetDecoder,
-    pri_s2c: PassiveRakNetDecoder,
-    aux_c2s: PassiveRakNetDecoder,
-    aux_s2c: PassiveRakNetDecoder,
-}
-
-impl DirectionDecoders {
-    pub(crate) fn new(max_split_packet_bytes: usize) -> Self {
-        Self {
-            pri_c2s: PassiveRakNetDecoder::new(max_split_packet_bytes),
-            pri_s2c: PassiveRakNetDecoder::new(max_split_packet_bytes),
-            aux_c2s: PassiveRakNetDecoder::new(max_split_packet_bytes),
-            aux_s2c: PassiveRakNetDecoder::new(max_split_packet_bytes),
-        }
-    }
-
-    pub(crate) fn get_mut(
-        &mut self,
-        port: PortTag,
-        dir: PacketDirection,
-    ) -> &mut PassiveRakNetDecoder {
-        match (port, dir) {
-            (PortTag::Primary, PacketDirection::ClientToServer) => &mut self.pri_c2s,
-            (PortTag::Primary, PacketDirection::ServerToClient) => &mut self.pri_s2c,
-            (PortTag::Aux, PacketDirection::ClientToServer) => &mut self.aux_c2s,
-            (PortTag::Aux, PacketDirection::ServerToClient) => &mut self.aux_s2c,
-        }
-    }
-
-    fn aggregate_stats(&self) -> PassiveDecoderStats {
-        let mut total = PassiveDecoderStats::default();
-        for s in [
-            self.pri_c2s.stats(),
-            self.pri_s2c.stats(),
-            self.aux_c2s.stats(),
-            self.aux_s2c.stats(),
-        ] {
-            total.datagrams_decoded = total.datagrams_decoded.saturating_add(s.datagrams_decoded);
-            total.decode_errors = total.decode_errors.saturating_add(s.decode_errors);
-            total.ack_datagrams = total.ack_datagrams.saturating_add(s.ack_datagrams);
-            total.nack_datagrams = total.nack_datagrams.saturating_add(s.nack_datagrams);
-            total.unknown_datagrams = total.unknown_datagrams.saturating_add(s.unknown_datagrams);
-            total.split.fragments_received = total
-                .split
-                .fragments_received
-                .saturating_add(s.split.fragments_received);
-            total.split.packets_reassembled = total
-                .split
-                .packets_reassembled
-                .saturating_add(s.split.packets_reassembled);
-            total.split.duplicates_ignored = total
-                .split
-                .duplicates_ignored
-                .saturating_add(s.split.duplicates_ignored);
-            total.split.expired = total.split.expired.saturating_add(s.split.expired);
-            total.split.evicted = total.split.evicted.saturating_add(s.split.evicted);
-            total.split.in_flight = total.split.in_flight.saturating_add(s.split.in_flight);
-        }
-        total
-    }
 }
 
 /// Parses a 1-based significant event index (`>= 1`).

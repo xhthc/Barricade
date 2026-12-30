@@ -713,10 +713,7 @@ fn read_u64_be(bytes: &[u8], offset: usize) -> Result<u64, RakNetError> {
 }
 
 fn read_i64_be(bytes: &[u8], offset: usize) -> Result<i64, RakNetError> {
-    let end = offset.checked_add(8).ok_or(RakNetError::MalformedPacket)?;
-    let slice = bytes.get(offset..end).ok_or(RakNetError::MalformedPacket)?;
-    let arr: [u8; 8] = slice.try_into().map_err(|_| RakNetError::MalformedPacket)?;
-    Ok(i64::from_be_bytes(arr))
+    read_u64_be(bytes, offset).map(|value| value as i64)
 }
 
 #[cfg(test)]

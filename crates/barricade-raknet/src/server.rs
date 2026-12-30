@@ -230,6 +230,32 @@ enum ServerCommand {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowMode {
+    RespectWindow,
+    BypassWindow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisconnectNotify {
+    Silent,
+    NotifyRemote,
+}
+
+fn validate_outbound_payload(
+    channel: ChannelId,
+    payload: &[u8],
+    max_split_packet_bytes: usize,
+) -> Result<(), RakNetError> {
+    if !channel.is_valid() || payload.is_empty() {
+        return Err(RakNetError::MalformedPacket);
+    }
+    if payload.len() > max_split_packet_bytes {
+        return Err(RakNetError::PacketTooLarge);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PeerState {
     Handshake,
     Connected,
@@ -507,12 +533,7 @@ impl PeerSession {
         max_split_packet_bytes: usize,
         now: Duration,
     ) -> Result<Vec<Bytes>, RakNetError> {
-        if !channel.is_valid() || payload.is_empty() {
-            return Err(RakNetError::MalformedPacket);
-        }
-        if payload.len() > max_split_packet_bytes {
-            return Err(RakNetError::PacketTooLarge);
-        }
+        validate_outbound_payload(channel, &payload, max_split_packet_bytes)?;
 
         let (effective_reliability, chunk_count, _, _) =
             self.estimate_outbound_plan(reliability, payload.len())?;
@@ -527,7 +548,7 @@ impl PeerSession {
                 payload,
                 max_split_packet_bytes,
                 now,
-                false,
+                WindowMode::RespectWindow,
             );
         }
 
@@ -548,7 +569,7 @@ impl PeerSession {
         &mut self,
         max_split_packet_bytes: usize,
         now: Duration,
-        bypass_window: bool,
+        window: WindowMode,
     ) -> Vec<Bytes> {
         let mut out = Vec::new();
         while let Some(front) = self.pending_tx.front() {
@@ -562,7 +583,7 @@ impl PeerSession {
                 continue;
             };
 
-            if !bypass_window
+            if window == WindowMode::RespectWindow
                 && effective_rel.is_reliable()
                 && self.in_flight.len().saturating_add(chunk_count) > MAX_TX_WINDOW
                 && !self.in_flight.is_empty()
@@ -574,13 +595,18 @@ impl PeerSession {
                 break;
             };
             self.pending_tx_bytes = self.pending_tx_bytes.saturating_sub(item.payload.len());
+            let item_window = if window == WindowMode::BypassWindow || self.in_flight.is_empty() {
+                WindowMode::BypassWindow
+            } else {
+                WindowMode::RespectWindow
+            };
             if let Ok(dgs) = self.build_outbound_datagrams(
                 item.reliability,
                 item.channel,
                 item.payload,
                 max_split_packet_bytes,
                 now,
-                bypass_window || self.in_flight.is_empty(),
+                item_window,
             ) {
                 out.extend(dgs);
             }
@@ -595,20 +621,15 @@ impl PeerSession {
         payload: Bytes,
         max_split_packet_bytes: usize,
         now: Duration,
-        bypass_window: bool,
+        window: WindowMode,
     ) -> Result<Vec<Bytes>, RakNetError> {
-        if !channel.is_valid() || payload.is_empty() {
-            return Err(RakNetError::MalformedPacket);
-        }
-        if payload.len() > max_split_packet_bytes {
-            return Err(RakNetError::PacketTooLarge);
-        }
+        validate_outbound_payload(channel, &payload, max_split_packet_bytes)?;
 
         let (effective_reliability, chunk_count, max_split_chunk, needs_split) =
             self.estimate_outbound_plan(reliability, payload.len())?;
 
         let ch_idx = usize::from(channel.0);
-        if !bypass_window
+        if window == WindowMode::RespectWindow
             && effective_reliability.is_reliable()
             && self.in_flight.len().saturating_add(chunk_count) > MAX_TX_WINDOW
         {
@@ -981,7 +1002,11 @@ impl ServerRuntime {
             for ack in peer.take_ack_datagrams() {
                 flush_outbound.push((peer.addr, ack));
             }
-            for dg in peer.drain_pending_tx(self.config.max_split_packet_bytes, elapsed, true) {
+            for dg in peer.drain_pending_tx(
+                self.config.max_split_packet_bytes,
+                elapsed,
+                WindowMode::BypassWindow,
+            ) {
                 flush_outbound.push((peer.addr, dg));
             }
         }
@@ -1001,7 +1026,9 @@ impl ServerRuntime {
                 reason,
                 reply,
             } => {
-                let res = self.disconnect_peer(peer, reason, true, now).await;
+                let res = self
+                    .disconnect_peer(peer, reason, DisconnectNotify::NotifyRemote, now)
+                    .await;
                 let _ = reply.send(res);
             }
         }
@@ -1041,7 +1068,7 @@ impl ServerRuntime {
         &mut self,
         peer_id: PeerId,
         reason: DisconnectReason,
-        notify_remote: bool,
+        notify: DisconnectNotify,
         now: Instant,
     ) -> Result<(), RakNetError> {
         let Some(mut peer) = self.peers.remove(&peer_id) else {
@@ -1054,7 +1081,7 @@ impl ServerRuntime {
             self.send_raw(peer.addr, &ack).await;
         }
 
-        if notify_remote
+        if notify == DisconnectNotify::NotifyRemote
             && let Ok(encoded_ctrl) = ConnectedControlPacket::DisconnectionNotification.encode()
             && let Ok(datagrams) = peer.build_outbound_datagrams(
                 WireReliability::ReliableOrdered,
@@ -1062,7 +1089,7 @@ impl ServerRuntime {
                 encoded_ctrl,
                 self.config.max_split_packet_bytes,
                 self.elapsed(now),
-                true,
+                WindowMode::BypassWindow,
             )
         {
             for dg in datagrams {
@@ -1120,7 +1147,12 @@ impl ServerRuntime {
                 if let Some(&peer_id) = self.addr_to_peer.get(&src) {
                     warn!(%src, ?peer_id, "disconnecting peer for sustained rate limit violation");
                     if let Err(err) = self
-                        .disconnect_peer(peer_id, DisconnectReason::RateLimited, true, now)
+                        .disconnect_peer(
+                            peer_id,
+                            DisconnectReason::RateLimited,
+                            DisconnectNotify::NotifyRemote,
+                            now,
+                        )
                         .await
                     {
                         debug!(%src, ?peer_id, error = %err, "peer already removed before rate-limit disconnect");
@@ -1258,7 +1290,11 @@ impl ServerRuntime {
         let unblocked = if let Some(peer) = self.peers.get_mut(&peer_id) {
             peer.last_seen = elapsed;
             peer.apply_ack(&ranges);
-            peer.drain_pending_tx(self.config.max_split_packet_bytes, elapsed, false)
+            peer.drain_pending_tx(
+                self.config.max_split_packet_bytes,
+                elapsed,
+                WindowMode::RespectWindow,
+            )
         } else {
             Vec::new()
         };
@@ -1295,7 +1331,12 @@ impl ServerRuntime {
                 "reliable datagrams exhausted retry limit on NACK; disconnecting peer"
             );
             if let Err(err) = self
-                .disconnect_peer(peer_id, DisconnectReason::TimedOut, true, now)
+                .disconnect_peer(
+                    peer_id,
+                    DisconnectReason::TimedOut,
+                    DisconnectNotify::NotifyRemote,
+                    now,
+                )
                 .await
             {
                 debug!(%src, ?peer_id, error = %err, "peer already removed before NACK exhaustion disconnect");
@@ -1394,7 +1435,12 @@ impl ServerRuntime {
 
         if disconnect_requested {
             if let Err(err) = self
-                .disconnect_peer(peer_id, DisconnectReason::ClientRequested, false, now)
+                .disconnect_peer(
+                    peer_id,
+                    DisconnectReason::ClientRequested,
+                    DisconnectNotify::Silent,
+                    now,
+                )
                 .await
             {
                 debug!(%src, ?peer_id, error = %err, "peer already removed before client disconnect cleanup");
@@ -1444,7 +1490,7 @@ impl ServerRuntime {
                             encoded,
                             self.config.max_split_packet_bytes,
                             elapsed,
-                            true,
+                            WindowMode::BypassWindow,
                         )
                     {
                         to_send = dgs;
@@ -1463,7 +1509,12 @@ impl ServerRuntime {
                 {
                     if connected_now >= self.config.max_connections {
                         if let Err(err) = self
-                            .disconnect_peer(peer_id, DisconnectReason::Kicked, true, now)
+                            .disconnect_peer(
+                                peer_id,
+                                DisconnectReason::Kicked,
+                                DisconnectNotify::NotifyRemote,
+                                now,
+                            )
                             .await
                         {
                             debug!(%src, ?peer_id, error = %err, "peer already removed before over-capacity disconnect");
@@ -1500,7 +1551,7 @@ impl ServerRuntime {
                         encoded,
                         self.config.max_split_packet_bytes,
                         elapsed,
-                        true,
+                        WindowMode::BypassWindow,
                     )
                 {
                     to_send = dgs;
@@ -1555,7 +1606,11 @@ impl ServerRuntime {
             for retry in retries {
                 outbound.push((peer.addr, retry));
             }
-            for dg in peer.drain_pending_tx(self.config.max_split_packet_bytes, elapsed, false) {
+            for dg in peer.drain_pending_tx(
+                self.config.max_split_packet_bytes,
+                elapsed,
+                WindowMode::RespectWindow,
+            ) {
                 outbound.push((peer.addr, dg));
             }
         }
@@ -1566,7 +1621,12 @@ impl ServerRuntime {
 
         for peer_id in timed_out {
             if let Err(err) = self
-                .disconnect_peer(peer_id, DisconnectReason::TimedOut, false, now)
+                .disconnect_peer(
+                    peer_id,
+                    DisconnectReason::TimedOut,
+                    DisconnectNotify::Silent,
+                    now,
+                )
                 .await
             {
                 debug!(?peer_id, error = %err, "peer already removed before idle timeout disconnect");
@@ -1575,7 +1635,12 @@ impl ServerRuntime {
 
         for peer_id in retry_exhausted {
             if let Err(err) = self
-                .disconnect_peer(peer_id, DisconnectReason::TimedOut, true, now)
+                .disconnect_peer(
+                    peer_id,
+                    DisconnectReason::TimedOut,
+                    DisconnectNotify::NotifyRemote,
+                    now,
+                )
                 .await
             {
                 debug!(?peer_id, error = %err, "peer already removed before RTO exhaustion disconnect");
@@ -1641,323 +1706,4 @@ fn current_time_ms() -> i64 {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
-    use super::*;
-
-    fn test_session(base_time: Duration) -> PeerSession {
-        let mut peer = PeerSession::new(
-            "127.0.0.1:40000".parse().unwrap(),
-            0xABCD_EF01,
-            1200,
-            base_time,
-            1024 * 1024,
-            Duration::from_secs(5),
-        );
-        peer.state = PeerState::Connected;
-        peer
-    }
-
-    #[test]
-    fn mixed_sequenced_and_ordered_indices_never_collide_on_channel_5() {
-        let t0 = Duration::ZERO;
-        let mut tx = test_session(t0);
-        let mut rx = test_session(t0);
-        let ch = ChannelId(5);
-
-        let frames_to_send = [
-            (
-                WireReliability::ReliableOrdered,
-                Bytes::from_static(b"ord-0"),
-            ),
-            (
-                WireReliability::UnreliableSequenced,
-                Bytes::from_static(b"seq-0a"),
-            ),
-            (
-                WireReliability::UnreliableSequenced,
-                Bytes::from_static(b"seq-0b"),
-            ),
-            (
-                WireReliability::ReliableOrdered,
-                Bytes::from_static(b"ord-1"),
-            ),
-            (
-                WireReliability::UnreliableSequenced,
-                Bytes::from_static(b"seq-1a"),
-            ),
-            (
-                WireReliability::ReliableOrdered,
-                Bytes::from_static(b"ord-2"),
-            ),
-        ];
-
-        let mut decoded_frames = Vec::new();
-        for (rel, payload) in frames_to_send {
-            let dgs = tx
-                .build_outbound_datagrams(rel, ch, payload, 1024 * 1024, t0, false)
-                .unwrap();
-            assert_eq!(dgs.len(), 1);
-            let dg = DataDatagram::decode(&dgs[0]).unwrap();
-            assert_eq!(dg.frames.len(), 1);
-            decoded_frames.push(dg.frames.into_iter().next().unwrap());
-        }
-
-        // Verify TX wire indices match RakNet 4.x: sequenced stamps current order epoch without advancing it.
-        assert_eq!(decoded_frames[0].ordering_index, Some(U24::new(0)));
-        assert_eq!(decoded_frames[0].sequencing_index, None);
-
-        assert_eq!(decoded_frames[1].ordering_index, Some(U24::new(1)));
-        assert_eq!(decoded_frames[1].sequencing_index, Some(U24::new(0)));
-
-        assert_eq!(decoded_frames[2].ordering_index, Some(U24::new(1)));
-        assert_eq!(decoded_frames[2].sequencing_index, Some(U24::new(1)));
-
-        assert_eq!(decoded_frames[3].ordering_index, Some(U24::new(1)));
-        assert_eq!(decoded_frames[3].sequencing_index, None);
-
-        assert_eq!(decoded_frames[4].ordering_index, Some(U24::new(2)));
-        assert_eq!(decoded_frames[4].sequencing_index, Some(U24::new(0)));
-
-        assert_eq!(decoded_frames[5].ordering_index, Some(U24::new(2)));
-        assert_eq!(decoded_frames[5].sequencing_index, None);
-
-        // Simulate UDP loss of `seq-0a` (index 1) and out-of-order arrival of `ord-2` before `ord-1`.
-        let delivery_order = [0usize, 2, 5, 4, 3];
-        let mut received = Vec::new();
-        for idx in delivery_order {
-            let f = &decoded_frames[idx];
-            let ready = rx.deliver_ordered_frame(
-                f.reliability,
-                f.sequencing_index,
-                f.ordering_index,
-                f.ordering_channel.unwrap(),
-                f.payload.clone(),
-            );
-            for (_, got_ch, data) in ready {
-                assert_eq!(got_ch, ch);
-                received.push(data);
-            }
-        }
-        assert_eq!(
-            received,
-            vec![
-                Bytes::from_static(b"ord-0"),
-                Bytes::from_static(b"seq-0b"),
-                Bytes::from_static(b"ord-1"),
-                Bytes::from_static(b"seq-1a"),
-                Bytes::from_static(b"ord-2"),
-            ]
-        );
-        // Late/stale sequenced frame from epoch 1 must be dropped now that order index is 3.
-        let stale = rx.deliver_ordered_frame(
-            decoded_frames[1].reliability,
-            decoded_frames[1].sequencing_index,
-            decoded_frames[1].ordering_index,
-            ch,
-            decoded_frames[1].payload.clone(),
-        );
-        assert!(stale.is_empty());
-    }
-
-    #[test]
-    fn retry_exhaustion_evicts_in_flight_via_rto_and_nack() {
-        // 1. RTO exhaustion path
-        let t0 = Duration::ZERO;
-        let mut rto_peer = test_session(t0);
-        let dgs = rto_peer
-            .build_outbound_datagrams(
-                WireReliability::ReliableOrdered,
-                ChannelId(0),
-                Bytes::from_static(b"rto-loss"),
-                1024 * 1024,
-                t0,
-                false,
-            )
-            .unwrap();
-        assert_eq!(dgs.len(), 1);
-        assert_eq!(rto_peer.in_flight.len(), 1);
-
-        let mut now = t0;
-        for attempt in 1..=MAX_RETRIES {
-            now += MAX_RTO;
-            let (retransmits, evicted) = rto_peer.collect_rto_retransmits(now);
-            assert_eq!(retransmits.len(), 1, "expected retry #{attempt}");
-            assert_eq!(evicted, 0);
-            assert_eq!(rto_peer.in_flight.len(), 1);
-        }
-        now += MAX_RTO;
-        let (retransmits, evicted) = rto_peer.collect_rto_retransmits(now);
-        assert!(retransmits.is_empty());
-        assert_eq!(evicted, 1);
-        assert!(rto_peer.in_flight.is_empty());
-        assert_eq!(rto_peer.retry_exhausted_count, 1);
-
-        // 2. NACK exhaustion path
-        let mut nack_peer = test_session(t0);
-        let dgs = nack_peer
-            .build_outbound_datagrams(
-                WireReliability::ReliableOrdered,
-                ChannelId(0),
-                Bytes::from_static(b"nack-loss"),
-                1024 * 1024,
-                t0,
-                false,
-            )
-            .unwrap();
-        let seq = DataDatagram::decode(&dgs[0]).unwrap().sequence;
-        let ranges = [AckRange::single(seq)];
-        let mut nack_now = t0;
-        for attempt in 1..=MAX_RETRIES {
-            nack_now += NACK_RETRY_COOLDOWN;
-            let (retransmits, evicted) = nack_peer.collect_nack_retransmits(&ranges, nack_now);
-            assert_eq!(retransmits.len(), 1, "expected NACK retry #{attempt}");
-            assert_eq!(evicted, 0);
-            assert_eq!(nack_peer.in_flight.len(), 1);
-        }
-        nack_now += NACK_RETRY_COOLDOWN;
-        let (retransmits, evicted) = nack_peer.collect_nack_retransmits(&ranges, nack_now);
-        assert!(retransmits.is_empty());
-        assert_eq!(evicted, 1);
-        assert!(nack_peer.in_flight.is_empty());
-        assert_eq!(nack_peer.retry_exhausted_count, 1);
-    }
-
-    #[test]
-    fn u24_wraparound_across_datagram_reliable_ordered_and_sequenced_indices() {
-        let t0 = Duration::ZERO;
-        let start = U24::new(U24::MASK - 1); // 0x00FF_FFFE
-        let ch = ChannelId(5);
-        let mut tx = test_session(t0);
-        let mut rx = test_session(t0);
-
-        tx.next_tx_datagram_seq = start;
-        tx.next_tx_reliable_index = start;
-        tx.next_tx_order_index[usize::from(ch.0)] = start;
-        tx.next_tx_seq_index[usize::from(ch.0)] = start;
-
-        rx.highest_rx_seq = Some(start.wrapping_sub(1));
-        rx.reliable_rx_base = start;
-        rx.rx_channels[usize::from(ch.0)].next_order_index = start;
-
-        // 1. Sequenced wraparound within the starting ordering epoch (0xFFFFFE -> 0xFFFFFF -> 0 -> 1).
-        let mut seq_frames = Vec::new();
-        for i in 0u8..4 {
-            let wire = tx
-                .build_outbound_datagrams(
-                    WireReliability::UnreliableSequenced,
-                    ch,
-                    Bytes::from(vec![0xE0, i]),
-                    1024 * 1024,
-                    t0,
-                    false,
-                )
-                .unwrap();
-            seq_frames.push(DataDatagram::decode(&wire[0]).unwrap());
-        }
-        assert_eq!(seq_frames[0].sequence, U24::new(0x00FF_FFFE));
-        assert_eq!(seq_frames[1].sequence, U24::new(0x00FF_FFFF));
-        assert_eq!(seq_frames[2].sequence, U24::new(0));
-        assert_eq!(seq_frames[3].sequence, U24::new(1));
-        assert_eq!(
-            seq_frames[0].frames[0].sequencing_index,
-            Some(U24::new(0x00FF_FFFE))
-        );
-        assert_eq!(
-            seq_frames[1].frames[0].sequencing_index,
-            Some(U24::new(0x00FF_FFFF))
-        );
-        assert_eq!(seq_frames[2].frames[0].sequencing_index, Some(U24::new(0)));
-        assert_eq!(seq_frames[3].frames[0].sequencing_index, Some(U24::new(1)));
-        // Ordering epoch must remain unchanged at 0x00FF_FFFE.
-        assert_eq!(tx.next_tx_order_index[usize::from(ch.0)], start);
-
-        for dg in &seq_frames {
-            rx.record_rx_datagram(dg.sequence);
-            let f = &dg.frames[0];
-            let out = rx.deliver_ordered_frame(
-                f.reliability,
-                f.sequencing_index,
-                f.ordering_index,
-                ch,
-                f.payload.clone(),
-            );
-            assert_eq!(out.len(), 1);
-        }
-        // Stale wrapped sequenced index (0x00FF_FFFF < 1) must be dropped.
-        let stale_seq = rx.deliver_ordered_frame(
-            WireReliability::UnreliableSequenced,
-            Some(U24::new(0x00FF_FFFF)),
-            Some(start),
-            ch,
-            Bytes::from_static(b"stale"),
-        );
-        assert!(stale_seq.is_empty());
-
-        // 2. ReliableOrdered wraparound (0xFFFFFE -> 0xFFFFFF -> 0 -> 1), delivered out of order.
-        let mut ord_dgs = Vec::new();
-        for i in 0u8..4 {
-            let wire = tx
-                .build_outbound_datagrams(
-                    WireReliability::ReliableOrdered,
-                    ch,
-                    Bytes::from(vec![0xD0, i]),
-                    1024 * 1024,
-                    t0,
-                    false,
-                )
-                .unwrap();
-            ord_dgs.push(DataDatagram::decode(&wire[0]).unwrap());
-        }
-        assert_eq!(
-            ord_dgs[0].frames[0].reliable_index,
-            Some(U24::new(0x00FF_FFFE))
-        );
-        assert_eq!(
-            ord_dgs[1].frames[0].reliable_index,
-            Some(U24::new(0x00FF_FFFF))
-        );
-        assert_eq!(ord_dgs[2].frames[0].reliable_index, Some(U24::new(0)));
-        assert_eq!(ord_dgs[3].frames[0].reliable_index, Some(U24::new(1)));
-        assert_eq!(
-            ord_dgs[0].frames[0].ordering_index,
-            Some(U24::new(0x00FF_FFFE))
-        );
-        assert_eq!(ord_dgs[2].frames[0].ordering_index, Some(U24::new(0)));
-
-        // Deliver out of order: #2 (0), #1 (0xFFFFFF), #3 (1), then #0 (0xFFFFFE).
-        let mut delivered = Vec::new();
-        for idx in [2usize, 1, 3, 0] {
-            let dg = &ord_dgs[idx];
-            rx.record_rx_datagram(dg.sequence);
-            let f = &dg.frames[0];
-            assert!(rx.accept_reliable_index(f.reliable_index.unwrap()));
-            let out = rx.deliver_ordered_frame(
-                f.reliability,
-                f.sequencing_index,
-                f.ordering_index,
-                ch,
-                f.payload.clone(),
-            );
-            delivered.extend(out.into_iter().map(|(_, _, p)| p));
-        }
-        assert_eq!(
-            delivered,
-            vec![
-                Bytes::from_static(&[0xD0, 0]),
-                Bytes::from_static(&[0xD0, 1]),
-                Bytes::from_static(&[0xD0, 2]),
-                Bytes::from_static(&[0xD0, 3]),
-            ]
-        );
-        assert_eq!(rx.reliable_rx_base, U24::new(2));
-        assert_eq!(
-            rx.rx_channels[usize::from(ch.0)].next_order_index,
-            U24::new(2)
-        );
-
-        // 3. Wrapping ACK range clears in-flight across 0x00FF_FFFF -> 0.
-        let ack_range = AckRange::range(ord_dgs[0].sequence, ord_dgs[3].sequence);
-        tx.apply_ack(&[ack_range]);
-        assert!(tx.in_flight.is_empty());
-    }
-}
+mod tests;

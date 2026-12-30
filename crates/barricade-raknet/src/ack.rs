@@ -90,15 +90,13 @@ pub fn decode_ack_ranges(bytes: &[u8]) -> Result<(Vec<AckRange>, usize), RakNetE
         cursor = cursor.checked_add(1).ok_or(RakNetError::MalformedPacket)?;
         let start = U24::decode(bytes, cursor)?;
         cursor = cursor.checked_add(3).ok_or(RakNetError::MalformedPacket)?;
-        let end = if is_single {
-            start
+        let range = if is_single {
+            AckRange::single(start)
         } else {
-            let e = U24::decode(bytes, cursor)?;
+            let end = U24::decode(bytes, cursor)?;
             cursor = cursor.checked_add(3).ok_or(RakNetError::MalformedPacket)?;
-            e
+            AckRange::range(start, end)
         };
-
-        let range = AckRange::range(start, end);
         let span = usize::try_from(range.len()).map_err(|_| RakNetError::PacketTooLarge)?;
         expanded_total = expanded_total
             .checked_add(span)

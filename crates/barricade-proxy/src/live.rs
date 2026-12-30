@@ -6,7 +6,8 @@ use barricade_core::PacketDirection;
 use barricade_raknet::{ConnectedControlPacket, DecodedDatagram, DecodedMessage, OfflinePacket};
 
 use crate::capture::CaptureRecord;
-use crate::inspect::{DirectionDecoders, dir_label, extract_pz_packet_id, format_delta};
+use crate::decode::DirectionDecoders;
+use crate::inspect::{dir_label, extract_pz_packet_id, format_delta};
 
 const ZNET_RAKVOICE_OPEN: u8 = 0x2C;
 const ZNET_RAKVOICE_CONFIG: u8 = 0x2D;

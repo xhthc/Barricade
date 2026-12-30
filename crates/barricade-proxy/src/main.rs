@@ -4,7 +4,9 @@ use std::error::Error;
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
+use barricade_proxy::bench::{BenchConfig, format_bench_json, format_bench_text, run_bench};
 use barricade_proxy::diff::{DEFAULT_DIFF_LIMIT, DiffOptions, diff_captures, format_diff_report};
 use barricade_proxy::inspect::{
     DEFAULT_MAX_HEX_BYTES, DirectionFilter, InspectOptions, MAX_FULL_HEX_BYTES, format_report,
@@ -114,6 +116,24 @@ enum Command {
         #[arg(long)]
         redact: bool,
     },
+    /// Drive concurrent headless RakNet 4 clients to benchmark join latency, chunk streaming, and movement.
+    Bench {
+        /// Target server UDP address.
+        #[arg(long, default_value = "127.0.0.1:16261")]
+        target: SocketAddr,
+        /// Number of concurrent headless clients.
+        #[arg(long, default_value_t = 2)]
+        clients: usize,
+        /// Steady-state in-world duration in seconds per admitted client.
+        #[arg(long, default_value_t = 15)]
+        duration_secs: u64,
+        /// Request 169 Muldraugh chunks (13x13 around 10695, 9383) per client.
+        #[arg(long)]
+        chunk_burst: bool,
+        /// Print metrics as JSON instead of plain text.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
@@ -219,6 +239,29 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             };
             let report = diff_captures(&reference, &candidate, &options)?;
             let rendered = format_diff_report(&report, &options);
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(rendered.as_bytes())?;
+            stdout.flush()?;
+        }
+        Command::Bench {
+            target,
+            clients,
+            duration_secs,
+            chunk_burst,
+            json,
+        } => {
+            let config = BenchConfig {
+                target,
+                clients,
+                duration: Duration::from_secs(duration_secs),
+                chunk_burst,
+            };
+            let report = run_bench(&config).await?;
+            let rendered = if json {
+                format_bench_json(&report)
+            } else {
+                format_bench_text(&report)
+            };
             let mut stdout = io::stdout().lock();
             stdout.write_all(rendered.as_bytes())?;
             stdout.flush()?;

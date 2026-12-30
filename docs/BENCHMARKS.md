@@ -11,14 +11,17 @@ All Barricade measurements below were taken headless on a single Windows worksta
 | RAM | 32 GiB (`34,359,738,368` bytes) |
 | Rust toolchain | `rustc 1.101.0 (4fe83d837 2026-12-22)` |
 | Project Zomboid target | Build `42.23.0 bda9fe80f6` (`WorldVersion 253`) |
-| Barricade commit | `c884cab` (`target/release/barricade-server.exe`: `3.75 MiB` / `3,932,672` bytes) |
+| Barricade commit (idle / formats) | `c884cab` (`target/release/barricade-server.exe`: `3.75 MiB` / `3,932,672` bytes) |
+| Barricade commit (2 / 32 / 100-player load) | `e9cc6bc` + `barricade-proxy bench` (`target/release/barricade-server.exe`: `4.29 MiB` / `4,495,360` bytes) |
 
 ## Server memory and boot comparison
 
 | Server build and scenario | Boot time | Private memory | Working set | Peak working set | Verification |
 | --- | ---: | ---: | ---: | ---: | --- |
 | **Barricade `--release`, Idle (0 players, `--game-dir`)** | **194 ms** (median of 3) | **58.16 MiB** (`60.98 MB`) | 61.32 MiB (`64.30 MB`) | 61.32 MiB (`64.30 MB`) | `[MEASURED]` (`c884cab`) |
-| Barricade `--release`, 2 players (Muldraugh) | `[PENDING]` | `[PENDING]` | `[PENDING]` | `[PENDING]` | `[PENDING]` |
+| **Barricade `--release`, 2 players (`--chunk-burst`, 15 s, Muldraugh)** | n/a | **59.19 MiB** (`62.06 MB`) | 63.64 MiB (`66.73 MB`) | 63.64 MiB (`66.73 MB`) | `[MEASURED]` (TZ-24) |
+| **Barricade `--release`, 32 players (`--chunk-burst`, 15 s, Muldraugh)** | n/a | **60.73 MiB** (`63.68 MB`) | 64.68 MiB (`67.82 MB`) | 64.92 MiB (`68.08 MB`) | `[MEASURED]` (TZ-24) |
+| **Barricade `--release`, 100 players (`--chunk-burst`, 15 s, Muldraugh)** | n/a | **63.96 MiB** (`67.06 MB`) | 68.02 MiB (`71.33 MB`) | 68.02 MiB (`71.33 MB`) | `[MEASURED]` (TZ-24) |
 | Barricade `DEBUG`, 2 live stock clients in Muldraugh (TZ-11) | n/a | 38.78 MiB (`40.66 MB`) | 42.80 MiB (`44.88 MB`) | 54.08 MiB | `[HISTORICAL]` (TZ-11, pre-loot) |
 | Vanilla Java `barricade_ref` (`-nosteam -Xms2g -Xmx4g`), Idle (0 players) | **25.4 s** | **787.7 MB** (`~751.2 MiB`) | 4,827.1 MB* | n/a | `[HISTORICAL]` (TZ-05B) |
 | Vanilla Java `barricade_ref`, active players (2 / 32 / 100) | `[PENDING]` | `[PENDING]` | `[PENDING]` | `[PENDING]` | `[PENDING]` |
@@ -45,6 +48,25 @@ Internal startup phase breakdown from Run 1 (`tracing` timestamps):
 - Item catalog (`1,004` script files, `5,093` items, `0` warnings): `+89 ms`
 - UDP bind and ready log: `+9 ms`
 
+## Multi-player `--release` load benchmarks (2 / 32 / 100 headless clients)
+
+Each scenario ran `target/release/barricade-server.exe` against the full Build `42.23.0` `--game-dir` (Muldraugh tilesets, loot tables, and 5,093-item catalog), a fresh temporary `--save-dir` deleted after the run, default settings (`zombies_enabled = false`), and a temporary TOML setting `max_players = 128` for the 100-client run.
+
+`target/release/barricade-proxy.exe bench` drove `N` concurrent headless RakNet 4 UDP clients over localhost through the full handshake (`OpenConnectionRequest1/2`, `ConnectionRequest`, `NewIncomingConnection`), `0x2C`/`0x2D` RakVoice, `0x0001 Login` (`"42.23.0"`, unique `bot001..botN`), all six `0x002B` bootstrap sections (including multi-window ACKs), `0x0004`, `0x0002`, `0x0005 CreatePlayer`, `0x0003`, and `0x0006 PlayerConnect`. Upon admission (`0x0007`), each client requested all `169` Muldraugh chunks (`13x13` around `(10695, 9383)` via `0x0029`) and sent `8 Hz` reliable movement (`0x000D`) for `15 s` while ACKing incoming datagrams. Server memory was polled every `500 ms` during the live run via `Get-Process`; CPU is measured from `TotalProcessorTime` delta over wall time (`100%` = 1 full logical core).
+
+| Clients | Admitted | Join p50 / p95 | Chunks received | S->C / C->S pkt/s | Private memory (peak) | Working set / Peak WS | Server CPU (1-core / host) | Disconnects / Timeouts / Errors |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **2** | 2 / 2 | 3.02 / 3.19 ms | 338 / 338 (100%) | 134.7 / 42.1 | 59.19 MiB (`62,062,592 B`) | 63.64 / 63.64 MiB | 0.81% / 0.03% | 0 / 0 / 0 |
+| **32** | 32 / 32 | 29.62 / 34.44 ms | 5,408 / 5,408 (100%) | 9,883.9 / 1,120.1 | 60.73 MiB (`63,684,608 B`) | 64.68 / 64.92 MiB | 14.63% / 0.52% | 0 / 0 / 0 |
+| **100** | 100 / 100 | 110.25 / 155.70 ms | 16,900 / 16,900 (100%) | 84,943.0 / 8,346.1 | 63.96 MiB (`67,063,808 B`) | 68.02 / 68.02 MiB | 110.61% / 3.95% | 0 / 0 / 0 |
+
+### Bottleneck observations and caveats
+
+1. **`O(N^2)` co-located movement fan-out dominates CPU and bandwidth at 100 players:** All 100 bots orbit the same Muldraugh spawn chunk `(10695, 9383)`. At `8 Hz`, `100` clients send `800` movement updates/sec and each update relays to `99` neighbors (`~79,200` S->C reliable frames/sec, `~92%` of the `1,288,485` S->C datagrams and `115.93 MB` transferred over `15.17 s`). Server CPU scales from `0.81%` (2p) to `14.63%` (32p) to `110.61%` of one core (100p across Tokio engine, RakNet transport, and forwarder tasks). Players spread across different towns are filtered by chunk interest (`player_relevant`), whereas stacking more than ~150 co-located players on one tile will saturate the single RakNet UDP loop and `mpsc(4096)` command forwarder well before memory becomes a limit.
+2. **Per-player RAM overhead stays near `~50 KiB/player`:** Going from `2` to `100` active players with `16,900` streamed chunk requests adds `4.77 MiB` of private memory (`59.19 MiB` -> `63.96 MiB`), because tilesets, loot tables, and item definitions are loaded once at startup and chunk wire blobs are shared through the map cache.
+3. **Chunk scheduler ceiling (`CHUNKS_PER_TICK = 64` at `20 Hz`):** `barricade-server` caps outbound terrain streaming at `64` chunks per tick (`1,280 chunks/sec` global). Delivering `16,900` chunks to `100` simultaneous joiners takes at least `13.2 s` purely from that cap; all `16,900` finished inside the `15 s` window with `0` server warnings.
+4. **Loopback and feature scope:** Measurements ran on localhost UDP (sub-millisecond RTT, zero artificial packet loss) with zombies disabled (`zombies_enabled = false`) and headless bots (no inventory transfers, combat, or door toggles). Real WAN jitter, lossy links, and active zombie simulation (`--zombies`) will increase server CPU and retransmit pressure.
+
 ## `barricade-formats` and item-codec `--release` throughput
 
 Measured directly on `c884cab` via the ignored local Build `42.23.0` release smoke tests (matching historical TZ-12B figures of `~50 ms` tilesets and `~13.7–15.2 ms` for 169 chunks):
@@ -60,17 +82,22 @@ Measured directly on `c884cab` via the ignored local Build `42.23.0` release smo
 
 The following measurements do not exist yet and will be added once the relevant test harnesses and gameplay systems land:
 
-- `[PENDING]` Barricade `--release` with 2 live/headless players streaming 169 Muldraugh chunks each.
-- `[PENDING]` Barricade 32-player soak test (tick-time p50/p95/p99, packet loss, RSS growth over 1 hour).
-- `[PENDING]` Barricade 100-player load test (with and without active zombies in M3).
+- `[PENDING]` Barricade 32-player 1-hour soak test (tick-time p50/p95/p99, packet loss, RSS drift over 1 hour).
+- `[PENDING]` Barricade 100-player load test with active zombies (`--zombies`) and simulated WAN latency/loss.
 - `[PENDING]` Vanilla Java `42.23.0` server comparison with 2, 32, and 100 active players on identical hardware.
 
 ## Reproduce locally
 
-Build the release server binary:
+Build the release server and benchmark driver binaries:
 
 ```sh
-cargo build --release --locked -p barricade-server
+cargo build --release --locked -p barricade-server -p barricade-proxy
+```
+
+Run the headless multi-player benchmark against a running `barricade-server`:
+
+```sh
+./target/release/barricade-proxy bench --target 127.0.0.1:16261 --clients 32 --duration-secs 15 --chunk-burst
 ```
 
 Measure idle startup and steady memory on Windows PowerShell:
