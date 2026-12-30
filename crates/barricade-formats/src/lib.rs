@@ -19,6 +19,7 @@ pub mod script;
 #[path = "lua/spawnpoints.rs"]
 pub mod spawnpoints;
 pub mod tiles;
+pub mod vehicles;
 #[path = "codec/zlib.rs"]
 pub mod zlib;
 
@@ -70,4 +71,5 @@ pub use tiles::{
     MAX_TOTAL_SPRITES, SEASONAL_JUMBO_TREE_SPRITES, TILES_MAGIC, TileDefinitions, TileSpriteDef,
     WALL_EDGE_NORTH, WALL_EDGE_SE, WALL_EDGE_WEST,
 };
+pub use vehicles::{VehicleCatalog, VehicleDef, VehiclePartDef};
 pub use zlib::{adler32, crc32_ieee, decode_zlib_stored, encode_zlib_stored};

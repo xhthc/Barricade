@@ -69,17 +69,7 @@ impl CraftRecipeCatalog {
     /// Returns [`FormatError`] if `<game_dir>/media/scripts` cannot be read or file limits are
     /// exceeded.
     pub fn load_from_game_dir(game_dir: &Path) -> Result<Self, FormatError> {
-        let scripts_root = game_dir.join("media").join("scripts");
-        let meta = fs::metadata(&scripts_root)?;
-        if !meta.is_dir() {
-            return Err(FormatError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotADirectory,
-                format!(
-                    "scripts root is not a directory: {}",
-                    scripts_root.display()
-                ),
-            )));
-        }
+        let scripts_root = scripts_root_dir(game_dir)?;
 
         let mut catalog = Self::default();
         let mut stack: Vec<(PathBuf, usize)> = vec![(scripts_root, 0)];
@@ -343,7 +333,22 @@ fn parse_skill_required(raw: &str, recipe_name: &str) -> Result<Vec<(String, i32
     Ok(out)
 }
 
-fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+pub(crate) fn scripts_root_dir(game_dir: &Path) -> Result<PathBuf, FormatError> {
+    let scripts_root = game_dir.join("media").join("scripts");
+    let meta = fs::metadata(&scripts_root)?;
+    if !meta.is_dir() {
+        return Err(FormatError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            format!(
+                "scripts root is not a directory: {}",
+                scripts_root.display()
+            ),
+        )));
+    }
+    Ok(scripts_root)
+}
+
+pub(crate) fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
     }

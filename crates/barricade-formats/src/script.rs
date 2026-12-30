@@ -35,17 +35,25 @@ pub struct ScriptBlock {
 
 /// Parses a Project Zomboid script file into a structured AST with bounded depth and size.
 pub fn parse_script(input: &str) -> Result<ScriptFile, FormatError> {
-    if input.len() > MAX_SCRIPT_BYTES {
-        return Err(FormatError::LimitExceeded {
-            kind: "script input bytes",
-            len: input.len(),
-            max: MAX_SCRIPT_BYTES,
-        });
-    }
+    Parser::from_bounded(input)?.parse_file()
+}
 
-    let trimmed_bom = input.strip_prefix('\u{feff}').unwrap_or(input);
-    let mut parser = Parser::new(trimmed_bom);
-    parser.parse_file()
+#[derive(Debug, Clone)]
+pub(crate) enum OrderedStmt {
+    Property { key: String, value: String },
+    Block(OrderedBlock),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct OrderedBlock {
+    pub kind: String,
+    pub name: String,
+    pub stmts: Vec<OrderedStmt>,
+}
+
+/// Parses a script while preserving duplicate keys and exact statement order inside each block.
+pub(crate) fn parse_ordered_script(input: &str) -> Result<Vec<OrderedBlock>, FormatError> {
+    Parser::from_bounded(input)?.parse_ordered_file()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +80,18 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
+    fn from_bounded(input: &'a str) -> Result<Self, FormatError> {
+        if input.len() > MAX_SCRIPT_BYTES {
+            return Err(FormatError::LimitExceeded {
+                kind: "script input bytes",
+                len: input.len(),
+                max: MAX_SCRIPT_BYTES,
+            });
+        }
+        let trimmed_bom = input.strip_prefix('\u{feff}').unwrap_or(input);
+        Ok(Self::new(trimmed_bom))
+    }
+
     const fn new(src: &'a str) -> Self {
         Self {
             src,
@@ -274,6 +294,46 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn expect_header_open_brace(
+        &mut self,
+        entry: &RawEntry,
+        header: &str,
+        expected_label: &str,
+        eq_label: &str,
+    ) -> Result<usize, FormatError> {
+        let open_line = match entry.stop {
+            StopReason::OpenBrace => self.line,
+            StopReason::Newline => {
+                self.skip_ws_and_comments()?;
+                if self.peek_byte() == Some(b'{') {
+                    let line = self.line;
+                    self.pos += 1;
+                    line
+                } else {
+                    return Err(FormatError::ScriptSyntax {
+                        line: entry.line,
+                        message: format!("expected '{{' after {expected_label} '{header}'"),
+                    });
+                }
+            }
+            StopReason::CloseBrace | StopReason::Comma | StopReason::Eof => {
+                return Err(FormatError::ScriptSyntax {
+                    line: entry.line,
+                    message: format!("expected '{{' after {expected_label} '{header}'"),
+                });
+            }
+        };
+
+        if entry.first_eq.is_some() {
+            return Err(FormatError::ScriptSyntax {
+                line: entry.line,
+                message: format!("unexpected '=' in {eq_label}"),
+            });
+        }
+
+        Ok(open_line)
+    }
+
     fn parse_file(&mut self) -> Result<ScriptFile, FormatError> {
         let mut modules = Vec::new();
         loop {
@@ -301,37 +361,12 @@ impl<'a> Parser<'a> {
                 Some(_) => {
                     let entry = self.read_entry()?;
                     let header = entry.text.trim();
-                    let open_line = match entry.stop {
-                        StopReason::OpenBrace => self.line,
-                        StopReason::Newline => {
-                            self.skip_ws_and_comments()?;
-                            if self.peek_byte() == Some(b'{') {
-                                let line = self.line;
-                                self.pos += 1;
-                                line
-                            } else {
-                                return Err(FormatError::ScriptSyntax {
-                                    line: entry.line,
-                                    message: format!(
-                                        "expected '{{' after top-level header '{header}'"
-                                    ),
-                                });
-                            }
-                        }
-                        StopReason::CloseBrace | StopReason::Comma | StopReason::Eof => {
-                            return Err(FormatError::ScriptSyntax {
-                                line: entry.line,
-                                message: format!("expected '{{' after top-level header '{header}'"),
-                            });
-                        }
-                    };
-
-                    if entry.first_eq.is_some() {
-                        return Err(FormatError::ScriptSyntax {
-                            line: entry.line,
-                            message: "unexpected '=' in top-level module header".to_owned(),
-                        });
-                    }
+                    let open_line = self.expect_header_open_brace(
+                        &entry,
+                        header,
+                        "top-level header",
+                        "top-level module header",
+                    )?;
 
                     let (kind, name) = split_block_header(header, entry.line)?;
                     if !kind.eq_ignore_ascii_case("module") {
@@ -400,35 +435,12 @@ impl<'a> Parser<'a> {
                         continue;
                     }
 
-                    let child_open_line = match entry.stop {
-                        StopReason::OpenBrace => self.line,
-                        StopReason::Newline => {
-                            self.skip_ws_and_comments()?;
-                            if self.peek_byte() == Some(b'{') {
-                                let line = self.line;
-                                self.pos += 1;
-                                line
-                            } else {
-                                return Err(FormatError::ScriptSyntax {
-                                    line: entry.line,
-                                    message: format!("expected '{{' after block header '{header}'"),
-                                });
-                            }
-                        }
-                        StopReason::CloseBrace | StopReason::Comma | StopReason::Eof => {
-                            return Err(FormatError::ScriptSyntax {
-                                line: entry.line,
-                                message: format!("expected '{{' after block header '{header}'"),
-                            });
-                        }
-                    };
-
-                    if entry.first_eq.is_some() {
-                        return Err(FormatError::ScriptSyntax {
-                            line: entry.line,
-                            message: "unexpected '=' in block header".to_owned(),
-                        });
-                    }
+                    let child_open_line = self.expect_header_open_brace(
+                        &entry,
+                        header,
+                        "block header",
+                        "block header",
+                    )?;
 
                     let (kind, name) = split_block_header(header, entry.line)?;
                     let child = self.parse_block(kind, name, child_open_line, depth + 1)?;
@@ -546,6 +558,164 @@ impl<'a> Parser<'a> {
             }
         }
     }
+
+    fn parse_ordered_file(&mut self) -> Result<Vec<OrderedBlock>, FormatError> {
+        let mut modules = Vec::new();
+        loop {
+            self.skip_ws_and_comments()?;
+            match self.peek_byte() {
+                None => break,
+                Some(b'}') => {
+                    return Err(FormatError::ScriptSyntax {
+                        line: self.line,
+                        message: "unexpected '}' at top level".to_owned(),
+                    });
+                }
+                Some(b',') => {
+                    return Err(FormatError::ScriptSyntax {
+                        line: self.line,
+                        message: "unexpected ',' at top level".to_owned(),
+                    });
+                }
+                Some(b'{') => {
+                    return Err(FormatError::ScriptSyntax {
+                        line: self.line,
+                        message: "missing module header before '{'".to_owned(),
+                    });
+                }
+                Some(_) => {
+                    let entry = self.read_entry()?;
+                    let header = entry.text.trim();
+                    let open_line = self.expect_header_open_brace(
+                        &entry,
+                        header,
+                        "top-level header",
+                        "top-level module header",
+                    )?;
+                    let (kind, name) = split_block_header(header, entry.line)?;
+                    if !kind.eq_ignore_ascii_case("module") {
+                        return Err(FormatError::ScriptSyntax {
+                            line: entry.line,
+                            message: format!("expected top-level 'module' block, found '{kind}'"),
+                        });
+                    }
+                    if name.is_empty() {
+                        return Err(FormatError::ScriptSyntax {
+                            line: entry.line,
+                            message: "missing module name".to_owned(),
+                        });
+                    }
+                    let module = self.parse_ordered_block(kind, name, open_line, 1)?;
+                    modules.push(module);
+                }
+            }
+        }
+        Ok(modules)
+    }
+
+    fn parse_ordered_block(
+        &mut self,
+        kind: String,
+        name: String,
+        open_line: usize,
+        depth: usize,
+    ) -> Result<OrderedBlock, FormatError> {
+        check_depth(depth)?;
+        let mut stmts = Vec::new();
+        loop {
+            self.skip_ws_and_comments()?;
+            match self.peek_byte() {
+                None => {
+                    return Err(FormatError::ScriptSyntax {
+                        line: open_line,
+                        message: "unclosed block '{'".to_owned(),
+                    });
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(OrderedBlock { kind, name, stmts });
+                }
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'{') => {
+                    return Err(FormatError::ScriptSyntax {
+                        line: self.line,
+                        message: "missing block header before '{'".to_owned(),
+                    });
+                }
+                Some(_) => {
+                    let entry = self.read_entry()?;
+                    let trimmed = entry.text.trim();
+                    if trimmed.is_empty() {
+                        match entry.stop {
+                            StopReason::CloseBrace => {
+                                return Ok(OrderedBlock { kind, name, stmts });
+                            }
+                            StopReason::OpenBrace => {
+                                return Err(FormatError::ScriptSyntax {
+                                    line: entry.line,
+                                    message: "missing block header before '{'".to_owned(),
+                                });
+                            }
+                            StopReason::Comma | StopReason::Newline | StopReason::Eof => continue,
+                        }
+                    }
+
+                    if entry.stop == StopReason::OpenBrace {
+                        if entry.first_eq.is_some() {
+                            return Err(FormatError::ScriptSyntax {
+                                line: entry.line,
+                                message: "unexpected '{' in property value".to_owned(),
+                            });
+                        }
+                        let (child_kind, child_name) = split_block_header(trimmed, entry.line)?;
+                        let child =
+                            self.parse_ordered_block(child_kind, child_name, self.line, depth + 1)?;
+                        stmts.push(OrderedStmt::Block(child));
+                        continue;
+                    }
+
+                    if entry.stop == StopReason::Newline && entry.first_eq.is_none() {
+                        self.skip_ws_and_comments()?;
+                        if self.peek_byte() == Some(b'{') {
+                            let child_open_line = self.line;
+                            self.pos += 1;
+                            let (child_kind, child_name) = split_block_header(trimmed, entry.line)?;
+                            let child = self.parse_ordered_block(
+                                child_kind,
+                                child_name,
+                                child_open_line,
+                                depth + 1,
+                            )?;
+                            stmts.push(OrderedStmt::Block(child));
+                            continue;
+                        }
+                    }
+
+                    if let Some(eq_idx) = entry.first_eq {
+                        let raw_key = entry.text.get(..eq_idx).unwrap_or("").trim();
+                        if raw_key.is_empty() {
+                            return Err(FormatError::ScriptSyntax {
+                                line: entry.line,
+                                message: "empty property key before '='".to_owned(),
+                            });
+                        }
+                        let raw_val = entry.text.get(eq_idx + 1..).unwrap_or("").trim();
+                        let value = unquote_if_wrapped(raw_val);
+                        stmts.push(OrderedStmt::Property {
+                            key: raw_key.to_owned(),
+                            value,
+                        });
+                    }
+
+                    if entry.stop == StopReason::CloseBrace {
+                        return Ok(OrderedBlock { kind, name, stmts });
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn check_depth(depth: usize) -> Result<(), FormatError> {
@@ -559,7 +729,10 @@ fn check_depth(depth: usize) -> Result<(), FormatError> {
     Ok(())
 }
 
-fn split_block_header(header: &str, line: usize) -> Result<(String, String), FormatError> {
+pub(crate) fn split_block_header(
+    header: &str,
+    line: usize,
+) -> Result<(String, String), FormatError> {
     let trimmed = header.trim();
     if trimmed.is_empty() {
         return Err(FormatError::ScriptSyntax {
@@ -577,7 +750,7 @@ fn split_block_header(header: &str, line: usize) -> Result<(String, String), For
 }
 
 /// Unquotes a single outer `"..."` literal while leaving composite values intact.
-fn unquote_if_wrapped(raw: &str) -> String {
+pub(crate) fn unquote_if_wrapped(raw: &str) -> String {
     let bytes = raw.as_bytes();
     if bytes.len() < 2 || bytes.first() != Some(&b'"') || bytes.last() != Some(&b'"') {
         return raw.to_owned();
