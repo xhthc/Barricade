@@ -183,7 +183,8 @@ impl ServerEngine {
                     self.stats.ticks_executed += 1;
                     let now = Instant::now();
                     let mut due = self.protocol.poll_pending(now, &mut self.sessions, &mut self.world);
-                    ProtocolHandler::advance_stats(&mut self.sessions, self.world.tick(), self.config.tick_rate_hz, self.config.day_length_seconds, &mut due);
+                    pending.extend(self.finish_combat_logouts(now));
+                    self.protocol.advance_stats(&mut self.sessions, self.world.tick(), self.config.tick_rate_hz, &mut due);
                     for command in &due {
                         if let ServerCommand::Send(packet) = command
                             && let Some(session) = self.sessions.get_mut(packet.peer)
@@ -259,6 +260,23 @@ impl ServerEngine {
             }
             PeerEvent::Disconnected { peer, reason } => {
                 debug!(peer_id = peer.0, ?reason, "peer disconnected");
+                let s = self.sessions.get_mut(peer)?;
+                if s.logout_until.is_some() {
+                    return None;
+                }
+                let pvp = self.protocol.pvp;
+                if pvp.enabled
+                    && pvp.safety
+                    && pvp.disconnect_delay > 0
+                    && s.was_in_world
+                    && !s.character.dead
+                    && s.safety_cooldown.is_some_and(|until| now < until)
+                {
+                    s.logout_until =
+                        Some(now + Duration::from_secs(u64::from(pvp.disconnect_delay)));
+                    s.state = SessionState::Disconnecting;
+                    return Some(self.protocol.on_peer_disconnected(peer, &self.sessions));
+                }
                 self.handle_disconnect(peer)
             }
             PeerEvent::Payload {
@@ -382,6 +400,25 @@ impl ServerEngine {
         }
     }
 
+    fn finish_combat_logouts(&mut self, now: Instant) -> Vec<ServerCommand> {
+        let expired: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.logout_until
+                    .is_some_and(|end| now >= end || s.character.dead)
+            })
+            .map(|s| s.peer_id)
+            .collect();
+        let mut out = Vec::new();
+        for peer in expired {
+            if let Some(commands) = self.handle_disconnect(peer) {
+                out.extend(commands);
+            }
+        }
+        out
+    }
+
     fn handle_disconnect(&mut self, peer: PeerId) -> Option<Vec<ServerCommand>> {
         let (was_in_world, online_id, generation) = {
             let session = self.sessions.get(peer)?;
@@ -393,7 +430,11 @@ impl ServerEngine {
         };
         let mut commands = Vec::new();
         // Cancel pending transactions/actions, release item locks, and close PM chats (0x010F).
-        let teardown_cmds = self.protocol.on_peer_disconnected(peer, &self.sessions);
+        let teardown_cmds = if self.sessions.get(peer)?.logout_until.is_none() {
+            self.protocol.on_peer_disconnected(peer, &self.sessions)
+        } else {
+            Vec::new()
+        };
         for cmd in teardown_cmds {
             if let ServerCommand::Send(ref packet) = cmd
                 && let Some(target_session) = self.sessions.get_mut(packet.peer)
@@ -653,6 +694,64 @@ mod tests {
     }
 
     #[test]
+    fn safety_disconnect_delay_keeps_the_target_vulnerable_until_expiry() {
+        let dir = crate::common::TestDir::new();
+        let mut engine = ServerEngine::new(ServerConfig {
+            save_dir: dir.0.clone(),
+            sandbox: [
+                ("PVP".into(), "true".into()),
+                ("SafetyDisconnectDelay".into(), "2".into()),
+            ]
+            .into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let peer = PeerId(1);
+        let id = engine
+            .sessions
+            .admit_peer(
+                peer,
+                ([127, 0, 0, 1], 42).into(),
+                1,
+                1400,
+                engine.world.tick(),
+                crate::tests::test_limiter(),
+            )
+            .unwrap();
+        let session = engine.sessions.get_mut(peer).unwrap();
+        session.state = SessionState::InWorld;
+        session.was_in_world = true;
+        let pos = WorldPos {
+            x: 1.0,
+            y: 1.0,
+            z: 0,
+        };
+        assert!(engine.world.spawn_player(id, peer, "target".into(), pos));
+        let toggle = barricade_protocol::GamePacketFrame {
+            id: barricade_protocol::packet_id::CHANGE_SAFETY,
+            payload: vec![0; 12].into(),
+        };
+        engine.dispatch(peer, WireEnvelope::Game(toggle));
+        let now =
+            engine.sessions.get(peer).unwrap().safety_cooldown.unwrap() - Duration::from_secs(1);
+        engine.handle_event(
+            PeerEvent::Disconnected {
+                peer,
+                reason: DisconnectReason::TimedOut,
+            },
+            now,
+        );
+        engine.finish_combat_logouts(now + Duration::from_millis(1999));
+        let s = engine.sessions.get_mut(peer).unwrap();
+        assert_eq!(s.state, SessionState::Disconnecting);
+        s.take_damage(&mut engine.world, 3.0).unwrap();
+        assert_eq!(engine.world.player_health(id), Some(97.0));
+        engine.finish_combat_logouts(now + Duration::from_secs(2));
+        assert!(engine.world.player(id).is_none());
+        assert!(engine.sessions.is_empty());
+    }
+
+    #[test]
     fn session_phase_gates_packets_and_disconnect_removes_world_membership() {
         let dir = crate::common::TestDir::new();
         let mut engine = ServerEngine::new(ServerConfig {
@@ -698,22 +797,17 @@ mod tests {
             engine.sessions.get_mut(peer).unwrap().state = state;
             let mut updates = Vec::new();
             for tick in 1..200 {
-                ProtocolHandler::advance_stats(
+                engine.protocol.advance_stats(
                     &mut engine.sessions,
                     ServerTick(tick),
                     20,
-                    3600,
                     &mut updates,
                 );
             }
             assert!(updates.is_empty());
-            ProtocolHandler::advance_stats(
-                &mut engine.sessions,
-                ServerTick(200),
-                20,
-                3600,
-                &mut updates,
-            );
+            engine
+                .protocol
+                .advance_stats(&mut engine.sessions, ServerTick(200), 20, &mut updates);
             if state == SessionState::InWorld {
                 let [ServerCommand::Send(stats)] = updates.as_slice() else {
                     panic!("expected one stats update")
@@ -726,11 +820,10 @@ mod tests {
                 character.health_from_food_timer = 1.0;
                 updates.clear();
                 for tick in 201..450 {
-                    ProtocolHandler::advance_stats(
+                    engine.protocol.advance_stats(
                         &mut engine.sessions,
                         ServerTick(tick),
                         20,
-                        3600,
                         &mut updates,
                     );
                 }

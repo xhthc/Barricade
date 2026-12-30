@@ -9,7 +9,7 @@ use super::{frame, packet_id, require};
 mod stats;
 use crate::codec::check_limit;
 use crate::{GamePacketFrame, PacketReader, PacketWriter, ProtocolError};
-pub use stats::{PlayerHealthPacket, PlayerStatsPacket};
+pub use stats::{BodyPartState, PlayerHealthPacket, PlayerStatsPacket};
 
 const MAX_LIST: usize = 127;
 const MAX_TEXT: usize = 256;
@@ -807,7 +807,15 @@ impl CreatePlayerResponse {
         let mut expected = PacketWriter::new();
         write_stats(&mut expected, stats)?;
         match_fresh(&mut r, expected)?;
-        let body_parts = read_body_parts(&mut r, payload)?;
+        let start = r.position();
+        for _ in 0..17 {
+            read_body_part(&mut r)?;
+        }
+        let body_parts = Bytes::copy_from_slice(
+            payload
+                .get(start..r.position())
+                .ok_or(ProtocolError::InvalidField("body parts"))?,
+        );
         let mut main = PacketWriter::new();
         write_main_and_thermo(&mut main, stats)?;
         match_fresh(&mut r, main)?;
@@ -890,47 +898,109 @@ fn fresh_body_parts() -> Bytes {
     w.finish()
 }
 
-fn read_body_parts(r: &mut PacketReader<'_>, payload: &[u8]) -> Result<Bytes, ProtocolError> {
-    let start = r.position();
-    for _ in 0..17 {
-        let mut injuries = [false; 8];
-        for flag in &mut injuries {
-            *flag = r.read_bool()?;
+impl CreatePlayerResponse {
+    pub fn body_state(&self) -> Result<[BodyPartState; 17], ProtocolError> {
+        let mut parts = [BodyPartState::default(); 17];
+        let mut r = PacketReader::new(&self.body_parts);
+        for part in &mut parts {
+            let (state, _, _) = read_body_part(&mut r)?;
+            *part = state;
         }
-        require(
-            (0.0..=100.0).contains(&r.read_f32_be()?),
-            "body part health",
-        )?;
-        if injuries[3] {
-            read_floats::<1>(r)?;
-        } // Bandage life
-        if r.read_bool()? {
-            read_floats::<1>(r)?;
-        } // Wound infection
-        read_floats::<7>(r)?;
-        for _ in 0..3 {
-            r.read_bool()?;
-        } // Glass, bandage XP, stitched
-        read_floats::<1>(r)?;
-        r.read_bool()?;
-        r.read_bool()?;
-        read_floats::<1>(r)?; // Fracture
-        if r.read_bool()? {
-            read_floats::<1>(r)?;
-        } // Splint factor
-        r.read_bool()?;
-        read_floats::<1>(r)?;
-        r.read_bool()?;
-        read_floats::<1>(r)?;
-        text(r)?; // Splint item
-        text(r)?; // Bandage type
-        let [_, _, stiffness, ..] = read_floats::<6>(r)?;
-        require((0.0..=100.0).contains(&stiffness), "body part stiffness")?;
+        Ok(parts)
     }
-    payload
-        .get(start..r.position())
-        .map(Bytes::copy_from_slice)
-        .ok_or(ProtocolError::InvalidField("body parts"))
+
+    /// Patch only server-owned fields, retaining variable-length bandages, splints and treatments.
+    pub fn set_body_state(&mut self, parts: &[BodyPartState; 17]) -> Result<(), ProtocolError> {
+        let mut bytes = self.body_parts.to_vec();
+        let mut r = PacketReader::new(&self.body_parts);
+        for &p in parts {
+            p.validate()?;
+            let start = r.position();
+            let (old, timers, cut) = read_body_part(&mut r)?;
+            if old == p {
+                continue;
+            }
+            let invalid = || ProtocolError::InvalidField("body part offset");
+            for (offset, flag) in [
+                (0, p.cut),
+                (1, p.bitten),
+                (2, p.scratched),
+                (4, p.bleeding),
+                (7, p.infected),
+            ] {
+                *bytes.get_mut(start + offset).ok_or_else(invalid)? = u8::from(flag);
+            }
+            for (offset, n) in [
+                (start + 8, p.health),
+                (timers, p.cut_time),
+                (timers + 4, p.bite_time),
+                (timers + 8, p.scratch_time),
+                (timers + 12, p.bleeding_time),
+                (cut, p.cut_time),
+            ] {
+                bytes
+                    .get_mut(offset..offset + 4)
+                    .ok_or_else(invalid)?
+                    .copy_from_slice(&n.to_be_bytes());
+            }
+        }
+        self.body_parts = bytes.into();
+        Ok(())
+    }
+}
+
+fn read_body_part(
+    r: &mut PacketReader<'_>,
+) -> Result<(BodyPartState, usize, usize), ProtocolError> {
+    let mut injuries = [false; 8];
+    for flag in &mut injuries {
+        *flag = r.read_bool()?;
+    }
+    let health = r.read_f32_be()?;
+    require((0.0..=100.0).contains(&health), "body part health")?;
+    if injuries[3] {
+        read_floats::<1>(r)?;
+    } // Bandage life
+    if r.read_bool()? {
+        read_floats::<1>(r)?;
+    } // Wound infection
+    let timers = r.position();
+    let [_, bite_time, scratch_time, bleeding_time, ..] = read_floats::<7>(r)?;
+    for _ in 0..3 {
+        r.read_bool()?;
+    } // Glass, bandage XP, stitched
+    read_floats::<1>(r)?;
+    r.read_bool()?;
+    r.read_bool()?;
+    read_floats::<1>(r)?; // Fracture
+    if r.read_bool()? {
+        read_floats::<1>(r)?;
+    } // Splint factor
+    r.read_bool()?;
+    read_floats::<1>(r)?;
+    r.read_bool()?;
+    read_floats::<1>(r)?;
+    text(r)?; // Splint item
+    text(r)?; // Bandage type
+    let cut = r.position();
+    let [cut_time, _, stiffness, ..] = read_floats::<6>(r)?;
+    require((0.0..=100.0).contains(&stiffness), "body part stiffness")?;
+    Ok((
+        BodyPartState {
+            health,
+            cut: injuries[0],
+            bitten: injuries[1],
+            scratched: injuries[2],
+            bleeding: injuries[4],
+            infected: injuries[7],
+            cut_time,
+            bite_time,
+            scratch_time,
+            bleeding_time,
+        },
+        timers,
+        cut,
+    ))
 }
 
 fn write_main_and_thermo(

@@ -319,6 +319,8 @@ impl PacketRegistry {
                 4,
             ),
             (ITEM_STATS, "ItemStats", Bidirectional, 4096, 2),
+            (CHANGE_SAFETY, "ChangeSafety", Bidirectional, 12, 2),
+            (BODY_PART_SYNC, "BodyPartSync", ServerToClientOnly, 32, 1),
             (
                 PLAYER_STATS,
                 "PlayerStats",

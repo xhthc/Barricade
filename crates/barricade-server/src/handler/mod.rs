@@ -24,7 +24,7 @@ use tracing::{debug, info, warn};
 
 use crate::ServerError;
 use crate::chunks::ChunkProvider;
-use crate::config::ServerConfig;
+use crate::config::{PvpSettings, ServerConfig};
 use crate::item_factory::ItemFactory;
 use crate::session::{SessionManager, SessionState};
 use crate::storage::StorageError;
@@ -77,8 +77,10 @@ pub(crate) struct ProtocolHandler {
     loot_tables_override: Option<LootTables>,
     spawn: WorldPos,
     max_players: i32,
-    pvp: bool,
-    safety_system: bool,
+    pub(crate) pvp: PvpSettings,
+    day_seconds: u32,
+    stats_decrease: f32,
+    remove_zombie_loot: bool,
     started: Instant,
     bootstrap: Vec<GamePacketFrame>,
     resources: Vec<Vec<Vec<GamePacketFrame>>>,
@@ -144,11 +146,45 @@ impl ProtocolHandler {
             world.world_dict(),
             world.next_dict_info_id(),
         )?;
-        let details = connection_details_for_server(
+        let (sandbox, pvp) = world.configure_sandbox(config)?;
+        let day_seconds = if config.game_dir.is_none()
+            && !config.sandbox.contains_key("DayLength")
+            && config.day_length_seconds != 3600
+        {
+            config.day_length_seconds
+        } else {
+            match sandbox.get_i32("DayLength") {
+                Some(1) => 900,
+                Some(2) => 1800,
+                Some(3) => 3600,
+                Some(4) => 5400,
+                Some(n @ 5..=27) => (n as u32 - 3) * 3600,
+                Some(28) => 60,
+                Some(29) => 120,
+                Some(30) => 300,
+                _ => config.day_length_seconds,
+            }
+        };
+        let stats_decrease = match sandbox.get_i32("StatsDecrease") {
+            Some(1) => 2.0,
+            Some(2) => 1.6,
+            Some(4) => 0.8,
+            Some(5) => 0.65,
+            _ => 1.0,
+        };
+        info!(preset = %sandbox.preset, options = sandbox.wire_entries().len(), day_seconds, stats_decrease, "loaded sandbox");
+        let details = connection_details_with_options(
             &config.server_name,
             config.max_players,
             items.next_dict_info_id(),
             items.wire_dict_entries()?,
+            ConnectionOptions {
+                preset: &sandbox.preset,
+                sandbox: &sandbox.wire_entries().collect::<Vec<_>>(),
+                pvp: pvp.enabled,
+                safety_system: pvp.safety,
+                safety_disconnect_delay: pvp.disconnect_delay,
+            },
         )?;
         let bootstrap = ServerBootstrapChunk::vanilla()
             .filter(|region| config.game_dir.is_none() || region.index == 1)
@@ -193,8 +229,10 @@ impl ProtocolHandler {
             chunks,
             loot_tables_override: None,
             max_players: config.max_players as i32,
-            pvp: config.pvp,
-            safety_system: config.safety_system,
+            pvp,
+            day_seconds,
+            stats_decrease,
+            remove_zombie_loot: sandbox.get_bool("RemoveZombieLoot").unwrap_or(false),
             spawn,
             started: Instant::now(),
             bootstrap,
@@ -209,7 +247,7 @@ impl ProtocolHandler {
             next_pm_chat_id: FIRST_PM_CHAT_ID,
             zombies: config
                 .zombies_enabled
-                .then(|| zombies::Replication::new(config.max_active_zombies)),
+                .then(|| zombies::Replication::new(config.max_active_zombies, sandbox)),
         })
     }
 
@@ -303,6 +341,10 @@ impl ProtocolHandler {
                 warn!(%error, "failed to encode zombie update");
             }
         }
+        let elapsed = now.saturating_duration_since(self.started).as_millis() as u64;
+        if let Err(error) = self.bleed_players(sessions, world, elapsed, &mut out) {
+            warn!(%error,"failed to sync bleeding");
+        }
         out
     }
 
@@ -382,6 +424,7 @@ impl ProtocolHandler {
                 return self.handle_chunks(sessions, world, peer, frame);
             }
             PLAYER_DATA_REQUEST
+            | CHANGE_SAFETY
             | HUMAN_VISUAL
             | SYNC_CLOTHING
             | SYNC_VISUALS
@@ -606,6 +649,18 @@ mod tests {
         let scripts = dir.0.join("media/scripts");
         std::fs::create_dir_all(&scripts).unwrap();
         let file = scripts.join("items.txt");
+        let presets = dir.0.join("media/lua/shared/Sandbox");
+        std::fs::create_dir_all(&presets).unwrap();
+        std::fs::write(
+            dir.0.join("media/sandbox-options.txt"),
+            "option DayLength { type = enum, numValues = 30, default = 3, }",
+        )
+        .unwrap();
+        std::fs::write(
+            presets.join("Apocalypse.lua"),
+            "return { Version = 6, DayLength = 5 }",
+        )
+        .unwrap();
         std::fs::write(&file, "module Base { item SyntheticItem { Weight = 1, } }").unwrap();
         let config = ServerConfig {
             game_dir: Some(dir.0.clone()),

@@ -144,6 +144,14 @@ impl ProtocolHandler {
                     }
                     let pos = profile.last_pos;
                     player.bind_session(online_id, pos)?;
+                    if !saved.dead {
+                        session.parts = player.body_state()?;
+                        let missing = crate::combat::overall(&session.parts) - profile.health;
+                        if missing > 0.001 {
+                            crate::combat::general_damage(&mut session.parts, missing);
+                            player.set_body_state(&session.parts)?;
+                        }
+                    }
                     let response = LoadPlayerProfileResponse::Present {
                         slot,
                         x: pos.x,
@@ -156,6 +164,14 @@ impl ProtocolHandler {
                     }
                     .encode()?;
                     if !saved.dead {
+                        if session
+                            .parts
+                            .iter()
+                            .any(|p| p.bleeding && p.bleeding_time > 0.0)
+                        {
+                            session.next_bleed_ms =
+                                Some(self.started.elapsed().as_millis() as u64 + 1000);
+                        }
                         session.appearance = Some(player);
                     } else {
                         session.character = Default::default();

@@ -17,6 +17,8 @@ pub mod packet_id {
     pub const SYNC_VISUALS: PacketId = PacketId(18);
     pub const EQUIP: PacketId = PacketId(19);
     pub const PLAYER_DEATH: PacketId = PacketId(22);
+    pub const CHANGE_SAFETY: PacketId = PacketId(23);
+    pub const BODY_PART_SYNC: PacketId = PacketId(298);
     pub const SERVER_MAP: PacketId = PacketId(39);
     pub const SENT_CHUNK: PacketId = PacketId(40);
     pub const REQUEST_ZIP_LIST: PacketId = PacketId(41);

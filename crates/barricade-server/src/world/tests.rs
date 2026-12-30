@@ -136,27 +136,27 @@ fn two_players() -> WorldState {
 fn hunger_uses_awake_appetite_and_day_length_but_timer_uses_real_time() {
     let mut c = CharacterSnapshot::default();
     assert_eq!(c.hunger, 0.0);
-    assert!(!c.advance_metabolism_for_day(f32::NAN, 3600));
-    assert!(!c.advance_metabolism_for_day(1.0, 0));
-    assert!(c.advance_metabolism_for_day(1.0, 3600));
+    assert!(!c.advance_metabolism_for_day(f32::NAN, 3600, 1.0));
+    assert!(!c.advance_metabolism_for_day(1.0, 0, 1.0));
+    assert!(c.advance_metabolism_for_day(1.0, 3600, 1.0));
     assert!((c.hunger - 0.0002304).abs() < 1e-8);
     c.hunger = 0.5;
-    c.advance_metabolism_for_day(1.0, 1800);
+    c.advance_metabolism_for_day(1.0, 1800, 1.0);
     assert!((c.hunger - 0.5002304).abs() < 1e-7);
     c.health_from_food_timer = 72.0;
     let before = c.hunger;
-    c.advance_metabolism_for_day(1.0, 7200);
+    c.advance_metabolism_for_day(1.0, 7200, 1.0);
     assert_eq!((c.hunger, c.health_from_food_timer), (before, 24.0));
-    c.advance_metabolism_for_day(1.0, 3600);
+    c.advance_metabolism_for_day(1.0, 3600, 1.0);
     assert_eq!(c.health_from_food_timer, 0.0);
     assert!((c.hunger - before - 0.0000576).abs() < 1e-7);
     c.hunger = 0.0;
     for _ in 0..4 {
-        c.advance_metabolism_for_day(0.05, 1);
+        c.advance_metabolism_for_day(0.05, 1, 1.0);
     }
     assert_eq!(c.food_moodles(), (1, 0));
     c.dead = true;
-    assert!(!c.advance_metabolism_for_day(10.0, 3600));
+    assert!(!c.advance_metabolism_for_day(10.0, 3600, 1.0));
 }
 
 #[test]

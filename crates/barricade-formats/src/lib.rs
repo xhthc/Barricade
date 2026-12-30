@@ -7,10 +7,13 @@ mod chunk_verify;
 pub mod error;
 pub mod ini;
 pub mod item_schema;
+#[path = "lua/loot.rs"]
 pub mod loot;
 pub mod lotpack;
 pub mod map;
+pub mod sandbox;
 pub mod script;
+#[path = "lua/spawnpoints.rs"]
 pub mod spawnpoints;
 pub mod tiles;
 pub mod zlib;
@@ -46,6 +49,7 @@ pub use map::{
     MIN_CHUNK_WORLD_VERSION, cell_lotheader_path, cell_lotpack_path, parse_chunk_bin_header,
     parse_lotheader_summary, save_chunk_path,
 };
+pub use sandbox::SandboxConfig;
 pub use script::{
     MAX_BLOCK_DEPTH, MAX_SCRIPT_BYTES, ScriptBlock, ScriptFile, ScriptModule, parse_script,
 };

@@ -26,6 +26,9 @@ struct Cli {
     /// Load the vanilla Muldraugh map, spawnpoints and item catalog.
     #[arg(long, value_name = "PATH")]
     game_dir: Option<PathBuf>,
+    /// Sandbox preset from media/lua/shared/Sandbox (default: Apocalypse).
+    #[arg(long, value_name = "NAME")]
+    sandbox_preset: Option<String>,
     /// Override the directory for world.barricadedb.
     #[arg(long, value_name = "PATH")]
     save_dir: Option<PathBuf>,
@@ -84,6 +87,14 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     config.zombies_enabled |= cli.zombies;
     if let Some(path) = cli.game_dir {
         config.game_dir = Some(path);
+    }
+    if let Some(name) = cli.sandbox_preset {
+        config.sandbox_preset = name;
+    }
+    if config.game_dir.is_none() {
+        return Err(
+            "provide --game-dir or game_dir in the server configuration to load the sandbox".into(),
+        );
     }
     if let Some(path) = cli.save_dir {
         config.save_dir = path;

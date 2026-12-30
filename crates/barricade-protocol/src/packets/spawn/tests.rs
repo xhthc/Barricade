@@ -131,10 +131,23 @@ fn saved_injuries_and_xp_survive_a_checkpoint_and_remote_join() {
     blob.splice(part + 12..part + 12, 4.5_f32.to_be_bytes()); // bandage life
     let xp = blob.windows(12).position(|v| v == b"test:careful").unwrap() + 12;
     blob[xp..xp + 4].copy_from_slice(&412.5_f32.to_be_bytes());
-    let saved = CreatePlayerResponse::decode_saved(2, &blob, &stats).unwrap();
+    let mut saved = CreatePlayerResponse::decode_saved(2, &blob, &stats).unwrap();
     assert_eq!(saved.encode_saved(&stats).unwrap(), blob);
+    let mut parts = saved.body_state().unwrap();
+    parts[16] = BodyPartState {
+        health: 85.0,
+        bitten: true,
+        infected: true,
+        bleeding: true,
+        bite_time: 30.0,
+        bleeding_time: 12.0,
+        ..Default::default()
+    };
+    saved.set_body_state(&parts).unwrap();
     stats.health_from_food_timer = 25.0;
     let checkpoint = saved.encode_saved(&stats).unwrap();
+    let restored = CreatePlayerResponse::decode_saved(2, &checkpoint, &stats).unwrap();
+    assert_eq!(restored.body_state().unwrap(), parts);
     assert_eq!(&checkpoint[part..part + 97], &blob[part..part + 97]);
     let remote = ConnectedPlayerPacket::remote(OnlineId(2), POS, "test", &saved).unwrap();
     let frame = remote.encode().unwrap();

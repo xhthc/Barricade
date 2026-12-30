@@ -87,6 +87,35 @@ fn object_update(
 }
 
 impl ProtocolHandler {
+    pub(super) fn bleed_players(
+        &self,
+        sessions: &mut SessionManager,
+        world: &mut WorldState,
+        now: u64,
+        out: &mut Vec<ServerCommand>,
+    ) -> Result<(), ProtocolError> {
+        let mut updates = Vec::new();
+        for s in sessions.iter_mut().filter(|s| {
+            s.state == crate::session::SessionState::InWorld
+                && !s.character.dead
+                && s.next_bleed_ms.is_some_and(|due| now >= due)
+        }) {
+            let before = s.parts;
+            if let Ok(death) = combat::bleed(world, s, now) {
+                for (i, (prior, p)) in before.iter().zip(&s.parts).enumerate() {
+                    if prior.bleeding && !p.bleeding {
+                        out.push(game(s.peer_id, p.sync(s.online_id, i as u8)?));
+                    }
+                }
+                updates.push((s.online_id, death));
+            }
+        }
+        for (victim, death) in updates {
+            self.player_damage(sessions, world, victim, CharacterId::Unknown, death, out)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn sync_corpses(
         &self,
         out: &mut Vec<ServerCommand>,
@@ -137,7 +166,7 @@ impl ProtocolHandler {
                 return self.player_hit(sessions, world, peer, PlayerHitPacket::decode(body)?, now);
             }
             ZOMBIE_HIT_PLAYER => {
-                let hit = ZombieHitPlayerPacket::decode(body)?;
+                let mut hit = ZombieHitPlayerPacket::decode(body)?;
                 let id = ZombieId(hit.zombie.character.id);
                 let Some(zombies) = &mut self.zombies else {
                     return Ok(out);
@@ -152,12 +181,32 @@ impl ProtocolHandler {
                     return Ok(out);
                 };
                 let defended = hit.bite.flags & 4 != 0;
-                // Server policy until individual wounds and clothing protection are simulated.
-                let Ok(death) = combat::bite(world, target, peer, &z, defended, 25.0) else {
+                let Ok(injury) = combat::bite(world, target, peer, &z, defended, now) else {
                     return Ok(out);
                 };
                 zombies.record_hit(id, now);
-                if !defended {
+                if let Some((index, death)) = injury {
+                    let part = target
+                        .parts
+                        .get(index)
+                        .ok_or(ProtocolError::InvalidField("wound index"))?;
+                    hit.bite.body_part = index as i8;
+                    hit.bite.flags = (hit.bite.flags & 1)
+                        | 2
+                        | if part.bitten {
+                            0
+                        } else if part.cut {
+                            16
+                        } else {
+                            8
+                        };
+                    let wound = part.sync(actor, index as u8)?;
+                    for viewer in sessions
+                        .in_world()
+                        .filter(|s| s.peer_id == peer || player_relevant(world, s.online_id, actor))
+                    {
+                        out.push(game(viewer.peer_id, wound.clone()));
+                    }
                     self.player_damage(
                         sessions,
                         world,
@@ -167,6 +216,7 @@ impl ProtocolHandler {
                         &mut out,
                     )?;
                 }
+                let frame = hit.encode()?;
                 for other in sessions
                     .in_world()
                     .filter(|s| s.peer_id != peer && player_relevant(world, s.online_id, actor))
@@ -358,7 +408,7 @@ impl ProtocolHandler {
                     else {
                         return Ok(out);
                     };
-                    if !attack.can_hit_player(world, target, self.pvp, self.safety_system)
+                    if !attack.can_hit_player(world, target, self.pvp.enabled, self.pvp.safety)
                         || !targets.insert((false, victim.0))
                     {
                         return Ok(out);
@@ -404,6 +454,12 @@ impl ProtocolHandler {
             }
         }
         let killer = CharacterId::Player(actor.0);
+        if !players.is_empty()
+            && self.pvp.safety
+            && let Some(s) = sessions.get_mut(peer)
+        {
+            s.safety_cooldown = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+        }
         for (id, damage) in undead {
             let Some(z) = self.zombies.as_mut().and_then(|zs| zs.damage(id, damage)) else {
                 continue;
@@ -414,7 +470,8 @@ impl ProtocolHandler {
             let body_id = world
                 .create_corpse(z.pos, id.0)
                 .map_err(|_| ProtocolError::InvalidField("corpse capacity"))?;
-            if self.items.is_mintable("Base.Bandage")
+            if !self.remove_zombie_loot
+                && self.items.is_mintable("Base.Bandage")
                 && let Some(body) = world.corpse(body_id)
             {
                 world
@@ -439,6 +496,7 @@ impl ProtocolHandler {
             if let Some(s) = sessions.get_mut(target)
                 && let Ok(death) = s.take_damage(world, damage)
             {
+                combat::general_damage(&mut s.parts, damage);
                 self.player_damage(sessions, world, victim, killer, death, &mut out)?;
             }
         }
@@ -489,17 +547,20 @@ impl ProtocolHandler {
         let Some(player) = world.player(victim) else {
             return Ok(());
         };
-        let health = world
-            .player_health(victim)
+        let target = sessions
+            .get(player.peer_id)
             .ok_or(ProtocolError::InvalidField("victim health"))?;
-        out.push(game(
-            player.peer_id,
-            PlayerHealthPacket {
-                player_ref: victim.0,
-                health: [health; 17],
-            }
-            .encode()?,
-        ));
+        let frame = PlayerHealthPacket {
+            player_ref: victim.0,
+            health: target.parts.map(|p| p.health),
+        }
+        .encode()?;
+        for viewer in sessions
+            .in_world()
+            .filter(|s| s.online_id == victim || player_relevant(world, s.online_id, victim))
+        {
+            out.push(game(viewer.peer_id, frame.clone()));
+        }
         if let Some(body) = body {
             let (death, inventory, square) =
                 self.death(world, body, CharacterId::Player(victim.0), killer)?;

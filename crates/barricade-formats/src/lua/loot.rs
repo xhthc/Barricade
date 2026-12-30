@@ -238,6 +238,21 @@ impl LootTables {
         max_items: usize,
         catalog: &ItemCatalog,
     ) -> Vec<String> {
+        self.roll_with_modifiers(room_name, container_type, seed, max_items, catalog, |_| {
+            None
+        })
+    }
+
+    /// Apply category-specific rarity to both direct and procedural rolls.
+    pub fn roll_with_modifiers(
+        &self,
+        room_name: &str,
+        container_type: &str,
+        seed: u64,
+        max_items: usize,
+        catalog: &ItemCatalog,
+        modifier: impl Fn(&str) -> Option<f32>,
+    ) -> Vec<String> {
         if max_items == 0 {
             return Vec::new();
         }
@@ -261,7 +276,7 @@ impl LootTables {
             let Some(table) = self.procedural.get(table_name) else {
                 continue;
             };
-            let valid_items = collect_valid_entries(&table.items, catalog);
+            let valid_items = collect_valid_entries(&table.items, catalog, &modifier);
             if !valid_items.is_empty() && table.rolls > 0 {
                 proc_candidates.push(ProcCandidate {
                     table,
@@ -272,15 +287,13 @@ impl LootTables {
         }
 
         if !proc_candidates.is_empty() {
-            let table_weights: Vec<(usize, f64)> = proc_candidates
+            let table_weights: Vec<_> = proc_candidates
                 .iter()
-                .enumerate()
-                .map(|(idx, candidate)| (idx, candidate.weight))
+                .map(|candidate| (candidate, candidate.weight))
                 .collect();
-            let Some(&chosen_idx) = pick_weighted(&table_weights, &mut rng) else {
+            let Some(chosen) = pick_weighted(&table_weights, &mut rng) else {
                 return Vec::new();
             };
-            let chosen = &proc_candidates[chosen_idx];
             return roll_items_itempicker(
                 &chosen.valid_items,
                 chosen.table.rolls,
@@ -289,7 +302,7 @@ impl LootTables {
             );
         }
 
-        let direct_valid = collect_valid_entries(&room_loot.direct_items, catalog);
+        let direct_valid = collect_valid_entries(&room_loot.direct_items, catalog, &modifier);
         if !direct_valid.is_empty() && room_loot.direct_rolls > 0 {
             return roll_items_itempicker(
                 &direct_valid,
@@ -452,9 +465,48 @@ fn resolve_catalog_type<'a>(raw: &str, catalog: &'a ItemCatalog) -> Option<&'a s
     None
 }
 
+fn loot_key(def: &crate::ItemDef) -> &'static str {
+    use crate::item_schema::{ItemClass, get_prop_ci};
+    let prop = |k| get_prop_ci(&def.properties, k).unwrap_or_default();
+    match prop("DisplayCategory") {
+        "FirstAid" | "Bandage" | "FirstAidWeapon" => "MedicalLootNew",
+        "Ammo" => "AmmoLootNew",
+        "VehicleMaintenance" => "MechanicsLootNew",
+        "Camping" | "Fishing" | "Trapping" => "SurvivalGearsLootNew",
+        "SkillBook" => "SkillBookLoot",
+        "RecipeResource" => "RecipeResourceLoot",
+        "Tool" | "ToolWeapon" => "ToolLootNew",
+        "Cooking" | "CookingWeapon" => "CookwareLootNew",
+        "Gardening" | "GardeningWeapon" => "FarmingLootNew",
+        "Material" => "MaterialLootNew",
+        "Memento" => "MementoLootNew",
+        "Entertainment" => "MediaLootNew",
+        _ => match ItemClass::from_item_type(def.item_type.as_deref().unwrap_or_default()) {
+            ItemClass::Food if prop("CannedFood").eq_ignore_ascii_case("true") => {
+                "CannedFoodLootNew"
+            }
+            ItemClass::Food => "FoodLootNew",
+            ItemClass::Weapon
+                if prop("IsAimedFirearm").eq_ignore_ascii_case("true")
+                    || !prop("AmmoType").is_empty() =>
+            {
+                "RangedWeaponLootNew"
+            }
+            ItemClass::Weapon => "WeaponLootNew",
+            ItemClass::WeaponPart => "RangedWeaponLootNew",
+            ItemClass::Literature => "LiteratureLootNew",
+            ItemClass::Clothing | ItemClass::AlarmClockClothing => "ClothingLootNew",
+            ItemClass::Container => "ContainerLootNew",
+            ItemClass::Key | ItemClass::KeyRing => "KeyLootNew",
+            _ => "OtherLootNew",
+        },
+    }
+}
+
 fn collect_valid_entries<'a>(
     entries: &[LootEntry],
     catalog: &'a ItemCatalog,
+    lookup: &impl Fn(&str) -> Option<f32>,
 ) -> Vec<(&'a str, f64)> {
     let mut out = Vec::new();
     for entry in entries {
@@ -463,7 +515,18 @@ fn collect_valid_entries<'a>(
             continue;
         }
         if let Some(full_type) = resolve_catalog_type(&entry.item_type, catalog) {
-            out.push((full_type, weight));
+            let modifier = catalog
+                .get(full_type)
+                .map(loot_key)
+                .and_then(|key| lookup(key).or_else(|| lookup(key.trim_end_matches("New"))))
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .map_or(VANILLA_LOOT_MODIFIER, f64::from);
+            let probability = if weight >= 100.0 {
+                1.0
+            } else {
+                (weight * modifier / 100.0).clamp(0.0, 1.0)
+            };
+            out.push((full_type, probability));
         }
     }
     out
@@ -472,7 +535,7 @@ fn collect_valid_entries<'a>(
 /// Rolls items matching PZ `ItemPickerJava` per-roll independent percentage chances.
 ///
 /// Entries with `weight >= 100.0` always spawn once per roll; lower weights test against
-/// `(weight * VANILLA_LOOT_MODIFIER / 100.0)`. When more items pass than `max_items`, an unbiased
+/// `(weight * category modifier / 100.0)`. When more items pass than `max_items`, an unbiased
 /// deterministic partial Fisher-Yates shuffle selects `max_items` survivors so late-alphabet items
 /// are never starved.
 fn roll_items_itempicker(
@@ -487,15 +550,7 @@ fn roll_items_itempicker(
     let capped_rolls = rolls.min(MAX_LOOT_ROLLS_PER_CONTAINER);
     let mut hits: Vec<&str> = Vec::new();
     for _ in 0..capped_rolls {
-        for &(item, weight) in candidates {
-            if !weight.is_finite() || weight <= 0.0 {
-                continue;
-            }
-            let prob = if weight >= 100.0 {
-                1.0
-            } else {
-                (weight * VANILLA_LOOT_MODIFIER / 100.0).clamp(0.0, 1.0)
-            };
+        for &(item, prob) in candidates {
             if prob >= 1.0 || rng.next_unit_f64() < prob {
                 hits.push(item);
             }
@@ -544,6 +599,13 @@ struct SplitMix64 {
     state: u64,
 }
 
+/// Deterministic SplitMix64 finalizer for seeded placement, loot and combat rolls.
+pub fn mix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 impl SplitMix64 {
     fn new(seed: u64) -> Self {
         Self { state: seed }
@@ -551,10 +613,7 @@ impl SplitMix64 {
 
     fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+        mix64(self.state)
     }
 
     fn next_unit_f64(&mut self) -> f64 {
@@ -564,7 +623,7 @@ impl SplitMix64 {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum TokenKind {
+pub(crate) enum TokenKind {
     LBrace,
     RBrace,
     LBracket,
@@ -575,13 +634,13 @@ enum TokenKind {
     Comma,
     Semicolon,
     Str(String),
-    Num(f64),
+    Num(f64, bool), // Preserve decimal literals for SandboxOptions' wire types.
     Ident(String),
 }
 
 #[derive(Debug, Clone)]
-struct Token {
-    kind: TokenKind,
+pub(crate) struct Token {
+    pub(crate) kind: TokenKind,
     line: usize,
 }
 
@@ -602,7 +661,7 @@ enum LuaValue {
     Other,
 }
 
-fn tokenize(input: &str) -> Result<Vec<Token>, FormatError> {
+pub(crate) fn tokenize(input: &str) -> Result<Vec<Token>, FormatError> {
     if input.len() > MAX_LOOT_LUA_BYTES {
         return Err(FormatError::LimitExceeded {
             kind: "loot Lua bytes",
@@ -707,7 +766,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, FormatError> {
                 message: format!("invalid number literal `{slice}`"),
             })?;
             tokens.push(Token {
-                kind: TokenKind::Num(value),
+                kind: TokenKind::Num(value, slice.contains('.')),
                 line,
             });
             continue;
@@ -906,7 +965,7 @@ impl<'a> LuaParser<'a> {
                 {
                     let key = match self.peek_at(1).map(|t| &t.kind) {
                         Some(TokenKind::Str(s)) => Some(s.clone()),
-                        Some(TokenKind::Num(n)) => Some(n.to_string()),
+                        Some(TokenKind::Num(n, _)) => Some(n.to_string()),
                         _ => None,
                     };
                     let Some(key_owned) = key else {
@@ -947,7 +1006,7 @@ impl<'a> LuaParser<'a> {
                 self.pos += 1;
                 Ok(LuaValue::Str(s.clone()))
             }
-            TokenKind::Num(n) => {
+            TokenKind::Num(n, _) => {
                 self.pos += 1;
                 Ok(LuaValue::Num(*n))
             }
@@ -993,6 +1052,36 @@ module Radio {
         let mut catalog = ItemCatalog::new();
         catalog.ingest_script_str(script).unwrap();
         catalog
+    }
+
+    #[test]
+    fn loot_overrides_affect_direct_and_procedural_chances_by_class() {
+        let mut catalog = synthetic_catalog();
+        catalog
+            .ingest_script_str(
+                "module Base { item Dressing { ItemType=base:normal, DisplayCategory=FirstAid, } }",
+            )
+            .unwrap();
+        let tables = LootTables {
+            rooms: parse_distributions(r#"distributionTable={all={shelf={rolls=1,items={"Apple",50,"Axe",50}},box={procList={{name="Med"}}}}}"#).unwrap(),
+            procedural: parse_procedural_distributions(r#"ProceduralDistributions.list={Med={rolls=1,items={"Dressing",50}}}"#).unwrap(),
+        };
+        let cfg = crate::SandboxConfig::from_defaults([
+            ("FoodLootNew".into(), "0.0".into()),
+            ("WeaponLootNew".into(), "2.0".into()),
+            ("MedicalLootNew".into(), "2.0".into()),
+        ])
+        .unwrap();
+        for seed in 0..10 {
+            assert_eq!(
+                tables.roll_with_modifiers("all", "shelf", seed, 4, &catalog, |k| cfg.get_f32(k)),
+                ["Base.Axe"]
+            );
+            assert_eq!(
+                tables.roll_with_modifiers("all", "box", seed, 4, &catalog, |k| cfg.get_f32(k)),
+                ["Base.Dressing"]
+            );
+        }
     }
 
     #[test]

@@ -17,10 +17,10 @@ pub(crate) fn player_relevant(world: &WorldState, viewer: OnlineId, subject: Onl
 
 impl ProtocolHandler {
     pub(crate) fn advance_stats(
+        &self,
         sessions: &mut SessionManager,
         now: barricade_core::ServerTick,
         tick_rate: u32,
-        day_length_seconds: u32,
         out: &mut Vec<ServerCommand>,
     ) {
         for player in sessions
@@ -28,10 +28,11 @@ impl ProtocolHandler {
             .filter(|s| s.state == SessionState::InWorld)
         {
             let before = player.character.food_moodles();
-            if !player
-                .character
-                .advance_metabolism_for_day(1.0 / tick_rate as f32, day_length_seconds)
-            {
+            if !player.character.advance_metabolism_for_day(
+                1.0 / tick_rate as f32,
+                self.day_seconds,
+                self.stats_decrease,
+            ) {
                 continue;
             }
             if (before != player.character.food_moodles()
@@ -59,6 +60,40 @@ impl ProtocolHandler {
         let online_id = session.online_id;
         let mut out = Vec::new();
         let relay = match frame.id {
+            CHANGE_SAFETY => {
+                let mut r = frame.reader();
+                if r.read_i16_be()? != 0 {
+                    return Err(invalid().into());
+                }
+                r.read_bool()?;
+                r.read_bool()?;
+                if !r.read_f32_be()?.is_finite() || !r.read_f32_be()?.is_finite() {
+                    return Err(invalid().into());
+                }
+                r.ensure_eof()?;
+                let now = Instant::now();
+                if !self.pvp.enabled
+                    || !self.pvp.safety
+                    || session.safety_cooldown.is_some_and(|until| now < until)
+                {
+                    return Ok(out);
+                }
+                // SafetyPacket is a toggle request. The server owns the state and timer.
+                session.safety_enabled = !session.safety_enabled;
+                session.safety_cooldown = Some(now + std::time::Duration::from_secs(3));
+                let mut w = barricade_protocol::PacketWriter::new();
+                w.write_i16_be(online_id.0);
+                w.write_bool(session.safety_enabled);
+                w.write_bool(!session.safety_enabled);
+                w.write_f32_be(3.0);
+                w.write_f32_be(0.0);
+                let sync = GamePacketFrame {
+                    id: CHANGE_SAFETY,
+                    payload: w.finish(),
+                };
+                out.push(game(peer, sync.clone()));
+                sync
+            }
             PLAYER_DATA_REQUEST => {
                 let mut r = frame.reader();
                 let id = OnlineId(r.read_i16_be()?);
@@ -224,6 +259,56 @@ mod tests {
     use crate::config::ServerConfig;
     use crate::rate_limit::PeerRateLimiter;
     use barricade_core::WorldPos;
+
+    #[test]
+    fn sandbox_changes_hunger_without_speeding_up_the_food_timer() {
+        let advance = |day: i32, stats: i32| {
+            let mut world = WorldState::default();
+            let config = ServerConfig {
+                sandbox: [
+                    ("DayLength".into(), day.to_string()),
+                    ("StatsDecrease".into(), stats.to_string()),
+                ]
+                .into(),
+                ..Default::default()
+            };
+            let handler = ProtocolHandler::new(
+                &config,
+                Box::new(FlatWorldChunkProvider),
+                WorldPos {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0,
+                },
+                &mut world,
+            )
+            .unwrap();
+            let mut sessions = SessionManager::new(1).unwrap();
+            let peer = PeerId(1);
+            sessions
+                .admit_peer(
+                    peer,
+                    ([127, 0, 0, 1], 42).into(),
+                    1,
+                    1400,
+                    world.tick(),
+                    crate::tests::test_limiter(),
+                )
+                .unwrap();
+            let s = sessions.get_mut(peer).unwrap();
+            s.state = SessionState::InWorld;
+            s.character.health_from_food_timer = 24.0;
+            handler.advance_stats(&mut sessions, world.tick(), 1, &mut Vec::new());
+            let c = &sessions.get(peer).unwrap().character;
+            assert_eq!(c.health_from_food_timer, 0.0);
+            c.hunger
+        };
+        let normal = advance(3, 3);
+        assert!(normal > 0.0);
+        assert_eq!(advance(3, 1), 2.0 * normal);
+        assert_eq!(advance(5, 3), 0.5 * normal);
+        assert!(advance(4, 5) < advance(4, 3));
+    }
 
     #[test]
     fn movement_recenters_map_and_limits_relays_to_the_observers_grid() {

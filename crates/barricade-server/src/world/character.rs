@@ -46,11 +46,12 @@ impl CharacterSnapshot {
         self.worn_items.retain(|_, (id, _)| *id != item);
     }
 
-    /// Awake, resting character with default appetite and StatsDecrease.
+    /// Awake, resting character with default appetite.
     pub(crate) fn advance_metabolism_for_day(
         &mut self,
         seconds: f32,
         day_length_seconds: u32,
+        stats_decrease: f32,
     ) -> bool {
         if self.dead || !seconds.is_finite() || seconds <= 0.0 || day_length_seconds == 0 {
             return false;
@@ -62,7 +63,7 @@ impl CharacterSnapshot {
         self.health_from_food_timer = (self.health_from_food_timer - elapsed).max(0.0);
         if self.hunger < 1.0 {
             let rate = 0.000_009_6 * (1.0 - self.hunger) * (1800.0 / day_length_seconds as f32);
-            self.hunger = (self.hunger + hungry * rate).min(1.0);
+            self.hunger = (self.hunger + hungry * rate * stats_decrease).min(1.0);
         }
         before != (self.hunger, self.health_from_food_timer)
     }

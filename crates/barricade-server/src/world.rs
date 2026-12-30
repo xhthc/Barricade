@@ -414,6 +414,7 @@ pub enum WorldError {
 
 #[derive(Debug)]
 pub struct WorldState {
+    sandbox: Option<barricade_formats::SandboxConfig>,
     tick: ServerTick,
     world_revision: u64,
     next_item_id: u64,
@@ -444,6 +445,7 @@ pub struct WorldState {
 impl Default for WorldState {
     fn default() -> Self {
         Self {
+            sandbox: None,
             tick: ServerTick(0),
             world_revision: 0,
             next_item_id: 1,
@@ -572,6 +574,34 @@ impl WorldState {
 
     pub fn tick(&self) -> ServerTick {
         self.tick
+    }
+
+    pub(crate) fn configure_sandbox(
+        &mut self,
+        config: &crate::config::ServerConfig,
+    ) -> Result<
+        (
+            &barricade_formats::SandboxConfig,
+            crate::config::PvpSettings,
+        ),
+        crate::ServerError,
+    > {
+        let (sandbox, pvp) = config.load_sandbox()?;
+        Ok((self.sandbox.insert(sandbox), pvp))
+    }
+
+    /// Active settings, including utility shutoff days, are reloaded at each startup.
+    // korsai-ignore[pub-without-workspace-user]: public WorldState inspection API for consumers of ServerEngine::world_mut.
+    pub fn sandbox(&self) -> Option<&barricade_formats::SandboxConfig> {
+        self.sandbox.as_ref()
+    }
+
+    pub(crate) fn zombie_attack_settings(&self) -> (i32, i32) {
+        let option = |key| self.sandbox().and_then(|cfg| cfg.get_i32(key));
+        (
+            option("ZombieLore.Strength").unwrap_or(2),
+            option("ZombieLore.Transmission").unwrap_or(1),
+        )
     }
 
     pub fn advance_tick(&mut self) -> ServerTick {
@@ -890,6 +920,24 @@ impl WorldState {
         )
     }
 
+    fn roll_loot(
+        &self,
+        ctx: &LootSeedContext<'_>,
+        container: &ExtractedContainer,
+        room: &str,
+    ) -> Vec<String> {
+        let seed = container_loot_seed(self.world_seed, container);
+        let kind = &container.container_type;
+        let limit = ctx.max_items_per_container;
+        if let Some(cfg) = self.sandbox() {
+            ctx.tables
+                .roll_with_modifiers(room, kind, seed, limit, ctx.catalog, |k| cfg.get_f32(k))
+        } else {
+            ctx.tables
+                .roll_container_loot(room, kind, seed, limit, ctx.catalog)
+        }
+    }
+
     pub fn register_chunk_with_square_rooms(
         &mut self,
         coord: ChunkCoord,
@@ -960,16 +1008,8 @@ impl WorldState {
                     room_info.rooms,
                     Some(ctx.tables),
                 );
-                let seed = container_loot_seed(self.world_seed, container);
-                let rolled = ctx.tables.roll_container_loot(
-                    room_name,
-                    &container.container_type,
-                    seed,
-                    ctx.max_items_per_container,
-                    ctx.catalog,
-                );
                 let mut container_minted = 0usize;
-                for full_type in rolled {
+                for full_type in self.roll_loot(ctx, container, room_name) {
                     let Some(cond) = (ctx.mint_condition)(&full_type) else {
                         continue;
                     };
@@ -1943,9 +1983,5 @@ fn container_loot_seed(world_seed: u64, container: &ExtractedContainer) -> u64 {
             | (u64::from(container.obj_index) << 16)
             | u64::from(container.index),
     );
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
+    barricade_formats::loot::mix64(x)
 }

@@ -355,7 +355,9 @@ impl Client {
                                     | 197
                                     | 218
                                     | 269..=278
-                                    | 294,
+                                    | 23
+                                    | 294
+                                    | 298,
                                 ),
                             ..
                         }) => assert_eq!(frame.reliability, WireReliability::Reliable),

@@ -27,12 +27,12 @@ impl ChunkProvider for House {
         if coord != SPAWN.chunk_coord() {
             return Vec::new();
         }
-        (0..4)
+        (0..64)
             .map(|i| {
                 (
                     WorldPos {
-                        x: 10694.5 - i as f32,
-                        y: 9383.5,
+                        x: 10694.5 - (i % 8) as f32 * 0.5,
+                        y: 9383.5 - (i / 8) as f32 * 0.5,
                         z: 0,
                     },
                     0x0040_0011 + i,
@@ -191,6 +191,55 @@ async fn start_zombies(client: &mut Client) -> Vec<ZombiePacketRecord> {
         records.iter().map(|z| z.zombie_id).collect::<Vec<_>>()
     );
     records
+}
+
+#[tokio::test]
+#[ignore = "requires local Project Zomboid 42.23.0"]
+async fn native_sandbox_login_transmits_every_option_in_order() {
+    let game = std::path::PathBuf::from(std::env::var_os("PZ_GAME_DIR").unwrap());
+    let mut expected =
+        barricade_formats::SandboxConfig::load_from_game_dir(&game, "Rising").unwrap();
+    let dir = common::TestDir::new();
+    std::fs::write(
+        dir.0.join("SandboxVars.lua"),
+        "SandboxVars = { VERSION = 6, WaterShutModifier = 37, DayLength = 6 }",
+    )
+    .unwrap();
+    expected.set("WaterShutModifier", "37".into()).unwrap();
+    expected.set("DayLength", "7".into()).unwrap();
+    let bound = BoundServer::bind(ServerConfig {
+        bind_addr: LOCAL.parse().unwrap(),
+        game_dir: Some(game),
+        save_dir: dir.0.clone(),
+        sandbox_preset: "rIsInG".into(),
+        sandbox: [
+            ("DayLength".into(), "7".into()),
+            ("PVP".into(), "false".into()),
+        ]
+        .into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let server = TestServer::launch(bound, dir);
+    let mut client = server.connect().await;
+    client.begin_login("reader", false).await;
+    client.game_reply(SPAWN_REGION).await;
+    let details = client
+        .receive_resource(DataSection::ConnectionDetails)
+        .await;
+    let start = details.windows(4).position(|w| w == b"SAND").unwrap();
+    assert!(details[..start].windows(10).any(|s| s == b"PVP\0\x05false"));
+    let mut r = barricade_protocol::PacketReader::new(&details[start + 4..]);
+    assert_eq!(r.read_i32_be().unwrap(), 253);
+    assert_eq!(r.read_i32_be().unwrap(), 6);
+    assert_eq!(r.read_i32_be().unwrap(), 269);
+    for (key, value) in expected.options {
+        assert_eq!(r.read_pz_string_i16().unwrap(), key);
+        assert_eq!(r.read_pz_string_i16().unwrap(), value, "{key}");
+    }
+    assert_eq!(r.read_pz_string_i16().unwrap(), expected.preset);
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -420,6 +469,11 @@ async fn zombie_bites_lower_health_and_move_inventory_to_player_corpse() {
     let server = seeded_house(
         ServerConfig {
             zombies_enabled: true,
+            sandbox: [
+                ("ZombieLore.Strength".into(), "1".into()),
+                ("ZombieLore.Transmission".into(), "4".into()),
+            ]
+            .into(),
             ..Default::default()
         },
         &["Base.Apple"],
@@ -429,7 +483,11 @@ async fn zombie_bites_lower_health_and_move_inventory_to_player_corpse() {
     client.enter_world("survivor", 10695.5, 1).await;
     client.game_reply(ADD_INVENTORY_ITEM_TO_CONTAINER).await;
     let records = start_zombies(&mut client).await;
-    assert_eq!(records.len(), 4);
+    assert_eq!(records.len(), 64);
+    let weights = [
+        0.1, 0.1, 0.2, 0.2, 0.3, 0.3, 0.35, 0.4, 0.6, 0.7, 0.4, 0.3, 0.3, 0.2, 0.2, 0.2, 0.2,
+    ];
+    let mut previous = [100.0; 17];
     for (i, record) in records.iter().enumerate() {
         let hit = ZombieHitPlayerPacket {
             zombie: HitZombie {
@@ -448,9 +506,41 @@ async fn zombie_bites_lower_health_and_move_inventory_to_player_corpse() {
             },
         };
         client.send(&hit.encode().unwrap().encode()).await;
+        let wound = client.game_reply(BODY_PART_SYNC).await;
+        let part = usize::from(wound.payload[2]);
+        assert!(part < 17);
+        assert_eq!(wound.payload.len(), 32);
+        assert_eq!(wound.payload[14], 0, "transmission disabled");
         let hp =
             PlayerHealthPacket::decode(&client.game_reply(PLAYER_HEALTH).await.payload).unwrap();
-        assert_eq!(hp.health, [75.0 - i as f32 * 25.0; 17]);
+        assert_eq!(
+            hp.health
+                .iter()
+                .zip(previous)
+                .filter(|(h, prev)| **h != *prev)
+                .count(),
+            1
+        );
+        assert!(hp.health[part] < previous[part]);
+        previous = hp.health;
+        let overall = 100.0
+            - hp.health
+                .into_iter()
+                .zip(weights)
+                .map(|(h, w)| (100.0 - h) * w)
+                .sum::<f32>();
+        if i == 0 {
+            assert_eq!(hp.health.iter().filter(|&&h| h < 100.0).count(), 1);
+            assert!(overall > 86.0);
+            for _ in 0..2 {
+                client.send(&hit.encode().unwrap().encode()).await;
+            }
+            barrier(&mut client).await;
+        }
+        if overall <= 0.0 {
+            assert!(i >= 7);
+            break;
+        }
     }
     let death = PlayerDeathPacket::decode(&client.game_reply(PLAYER_DEATH).await.payload).unwrap();
     assert_eq!(death.death.victim, CharacterId::Player(0));
@@ -488,6 +578,101 @@ async fn zombie_bites_lower_health_and_move_inventory_to_player_corpse() {
     viewer.request_items(request.clone()).await;
     assert_eq!(viewer.items(request).await, death.inventory.items);
     server.stop().await;
+}
+
+#[tokio::test]
+async fn sandbox_pvp_and_safety_gate_player_hit_player() {
+    for (enabled, safety) in [(false, false), (true, false), (true, true)] {
+        let server = house(ServerConfig {
+            sandbox: [
+                ("PVP".into(), enabled.to_string()),
+                ("SafetySystem".into(), safety.to_string()),
+            ]
+            .into(),
+            ..Default::default()
+        })
+        .await;
+        let mut actor = server.connect().await;
+        actor.enter_world("attacker", 10695.5, 1).await;
+        let mut target = server.connect().await;
+        let id = target.enter_world("target", 10695.5, 1).await;
+        target.expect_remote("attacker", 0).await;
+        actor.expect_remote("target", id).await;
+        let mut entry = zombie_hit(0);
+        entry.wielder.attack_flags = 1;
+        entry.target = HitTarget::Player {
+            player: HitPlayer {
+                character: HitCharacter {
+                    id,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            fall: Fall::default(),
+        };
+        let attack = PlayerHitPacket {
+            player_ref: 0,
+            weapon_id: 7,
+            entries: vec![entry],
+        }
+        .encode()
+        .unwrap()
+        .encode();
+        if !enabled || safety {
+            actor.send(&attack).await;
+            barrier(&mut actor).await;
+            barrier(&mut target).await;
+        }
+        if safety {
+            actor
+                .send(&[0x86, 0, 23, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0])
+                .await;
+            for c in [&mut actor, &mut target] {
+                assert_eq!(c.game_reply(CHANGE_SAFETY).await.payload[2], 0);
+            }
+        }
+        if enabled {
+            actor.send(&attack).await;
+            for c in [&mut actor, &mut target] {
+                c.game_reply(PLAYER_HIT).await;
+                let hp =
+                    PlayerHealthPacket::decode(&c.game_reply(PLAYER_HEALTH).await.payload).unwrap();
+                assert_eq!(hp.player_ref, id);
+                assert_eq!(hp.health.iter().filter(|h| **h < 100.0).count(), 1);
+            }
+        }
+        server.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn population_and_toughness_overrides_change_udp_spawns() {
+    for (density, start, toughness, count, range) in [
+        ("0.5", "0.25", "3", 8, 500..800),
+        ("1.0", "1.0", "1", 12, 3500..3800),
+    ] {
+        let server = house(ServerConfig {
+            zombies_enabled: true,
+            max_active_zombies: 12,
+            sandbox: [
+                ("ZombieConfig.PopulationMultiplier".into(), density.into()),
+                (
+                    "ZombieConfig.PopulationStartMultiplier".into(),
+                    start.into(),
+                ),
+                ("ZombieLore.Toughness".into(), toughness.into()),
+            ]
+            .into(),
+            ..Default::default()
+        })
+        .await;
+        let mut client = server.connect().await;
+        client.enter_world("survivor", 10695.5, 1).await;
+        let zombies = start_zombies(&mut client).await;
+        assert_eq!(zombies.len(), count);
+        assert!(zombies.iter().all(|z| range.contains(&z.health)));
+        server.stop().await;
+    }
 }
 
 #[tokio::test]

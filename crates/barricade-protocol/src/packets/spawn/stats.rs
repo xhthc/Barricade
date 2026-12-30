@@ -3,6 +3,88 @@ use crate::packets::{PacketDecode, PacketEncode, frame, packet_id, require};
 use crate::{GamePacketFrame, PacketReader, PacketWriter, ProtocolError};
 use barricade_core::OnlineId;
 
+/// Mutable wound fields shared by the v253 character blob and BodyPartSync.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BodyPartState {
+    pub health: f32,
+    pub cut: bool,
+    pub bitten: bool,
+    pub scratched: bool,
+    pub bleeding: bool,
+    pub infected: bool,
+    pub cut_time: f32,
+    pub bite_time: f32,
+    pub scratch_time: f32,
+    pub bleeding_time: f32,
+}
+
+impl Default for BodyPartState {
+    fn default() -> Self {
+        Self {
+            health: 100.0,
+            cut: false,
+            bitten: false,
+            scratched: false,
+            bleeding: false,
+            infected: false,
+            cut_time: 0.0,
+            bite_time: 0.0,
+            scratch_time: 0.0,
+            bleeding_time: 0.0,
+        }
+    }
+}
+
+impl BodyPartState {
+    pub(super) fn validate(&self) -> Result<(), ProtocolError> {
+        require(
+            (0.0..=100.0).contains(&self.health)
+                && [
+                    self.cut_time,
+                    self.bite_time,
+                    self.scratch_time,
+                    self.bleeding_time,
+                ]
+                .iter()
+                .all(|n| n.is_finite()),
+            "body part",
+        )
+    }
+
+    /// Send only wound fields; ordered PlayerHealth owns the 17 health values.
+    pub fn sync(&self, player: OnlineId, part: u8) -> Result<GamePacketFrame, ProtocolError> {
+        self.validate()?;
+        require(
+            (0..1024).contains(&player.0) && part < 17,
+            "body part reference",
+        )?;
+        let mut w = PacketWriter::new();
+        w.write_i16_be(player.0);
+        w.write_u8(part);
+        // BodyPart.sync field IDs 3, 4, 7, 10, 13, 14, 18, 39, 40 (one-based).
+        w.write_i64_be(
+            (1 << 2)
+                | (1 << 3)
+                | (1 << 6)
+                | (1 << 9)
+                | (1 << 12)
+                | (1 << 13)
+                | (1 << 17)
+                | (1 << 38)
+                | (1 << 39),
+        );
+        for flag in [self.bitten, self.bleeding, self.scratched, self.infected] {
+            w.write_bool(flag);
+        }
+        for timer in [self.scratch_time, self.bite_time, self.bleeding_time] {
+            w.write_f32_be(timer);
+        }
+        w.write_bool(self.cut);
+        w.write_f32_be(self.cut_time);
+        Ok(frame(packet_id::BODY_PART_SYNC, w))
+    }
+}
+
 /// `0x00a9` in BodyPartType ordinal order, excluding MAX.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlayerHealthPacket {

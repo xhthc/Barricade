@@ -1,6 +1,7 @@
 //! Server-authoritative combat. All timestamps are monotonic milliseconds supplied by the caller.
 use barricade_core::{OnlineId, PeerId, WorldPos};
 use barricade_formats::ItemClass;
+use barricade_protocol::packets::BodyPartState;
 
 use crate::item_factory::ItemFactory;
 use crate::session::{PeerSession, SessionState};
@@ -27,7 +28,7 @@ fn object_pos(key: ObjectKey) -> WorldPos {
 
 fn live_pos(session: &PeerSession, world: &WorldState) -> Option<WorldPos> {
     let player = world.player(session.online_id)?;
-    (session.state == SessionState::InWorld
+    ((session.state == SessionState::InWorld || session.logout_until.is_some())
         && !session.character.dead
         && player.peer_id == session.peer_id
         && world.player_health(session.online_id)? > 0.0)
@@ -200,6 +201,120 @@ fn can_hit(zombie: &ZombieEntity, sender: PeerId, target: WorldPos) -> bool {
     zombie.health > 0 && zombie.owner_peer == Some(sender) && within(zombie.pos, target, 10.0)
 }
 
+// BodyPartType.getDamageModifyer, in the same order as PlayerHealthPacket.
+const WEIGHTS: [f32; 17] = [
+    0.1, 0.1, 0.2, 0.2, 0.3, 0.3, 0.35, 0.4, 0.6, 0.7, 0.4, 0.3, 0.3, 0.2, 0.2, 0.2, 0.2,
+];
+
+pub(crate) fn overall(parts: &[BodyPartState; 17]) -> f32 {
+    (100.0
+        - parts
+            .iter()
+            .zip(WEIGHTS)
+            .map(|(p, w)| (100.0 - p.health) * w)
+            .sum::<f32>())
+    .max(0.0)
+}
+
+/// Convert general damage (PvP or a legacy scalar save) to the client's weighted scale.
+pub(crate) fn general_damage(parts: &mut [BodyPartState; 17], mut damage: f32) {
+    let (arms, body) = parts.split_at_mut(6);
+    for (part, weight) in body
+        .iter_mut()
+        .chain(arms)
+        .zip(WEIGHTS.into_iter().cycle().skip(6))
+    {
+        let loss = (damage / weight).min(part.health);
+        part.health -= loss;
+        damage -= loss * weight;
+        if damage <= 0.00001 {
+            break;
+        }
+    }
+}
+
+fn wound(part: &mut BodyPartState, strength: i32, transmission: i32, roll: u64) {
+    let power = match strength {
+        1 => 1.4,
+        3 => 0.65,
+        _ => 1.0,
+    };
+    // Server policy: bound contact damage to the stock 0..19 part-HP envelope.
+    let severity = (roll % 100) as i32
+        + match strength {
+            1 => 12,
+            3 => -12,
+            _ => 0,
+        };
+    let (base, risk, bleed) = match severity {
+        ..=49 => {
+            part.scratched = true;
+            part.scratch_time = 10.0;
+            (5.0, 7, 4.0)
+        }
+        50..=79 => {
+            part.cut = true;
+            part.cut_time = 15.0;
+            (9.0, 25, 8.0)
+        }
+        _ => {
+            part.bitten = true;
+            part.bite_time = 30.0;
+            (14.0, 100, 12.0)
+        }
+    };
+    let loss = ((base + ((roll >> 16) % 5) as f32) * power).min(19.0);
+    part.health = (part.health - loss).max(0.0);
+    part.bleeding = true;
+    part.bleeding_time = part.bleeding_time.max(bleed);
+    part.infected |= match transmission {
+        1 => (roll >> 32) % 100 < risk,
+        2 => risk == 100,
+        3 => true,
+        _ => false,
+    };
+}
+
+/// Commit health and wound state together, including the lethal transition.
+fn injure(
+    world: &mut WorldState,
+    target: &mut PeerSession,
+    parts: [BodyPartState; 17],
+) -> Result<Option<i16>, WorldError> {
+    let hp = world
+        .player_health(target.online_id)
+        .ok_or(WorldError::InvalidDamage)?;
+    let damage = hp - overall(&parts);
+    let death = if damage > 0.0 {
+        target.take_damage(world, damage)?
+    } else {
+        None
+    };
+    target.parts = parts;
+    Ok(death)
+}
+
+pub(crate) fn bleed(
+    world: &mut WorldState,
+    target: &mut PeerSession,
+    now: u64,
+) -> Result<Option<i16>, WorldError> {
+    let mut parts = target.parts;
+    for p in &mut parts {
+        if p.bleeding && p.bleeding_time > 0.0 {
+            p.bleeding_time = (p.bleeding_time - 1.0).max(0.0);
+            p.bleeding = p.bleeding_time > 0.0;
+            p.health = (p.health - 0.5).max(0.0);
+        }
+    }
+    let death = injure(world, target, parts)?;
+    target.next_bleed_ms = parts
+        .iter()
+        .any(|p| p.bleeding && p.bleeding_time > 0.0)
+        .then_some(now.saturating_add(1000));
+    Ok(death)
+}
+
 /// `0x9f`: both the zombie and the bitten player must belong to the sending connection.
 pub(crate) fn bite(
     world: &mut WorldState,
@@ -207,8 +322,8 @@ pub(crate) fn bite(
     sender: PeerId,
     zombie: &ZombieEntity,
     defended: bool,
-    damage: f32,
-) -> Result<Option<i16>, WorldError> {
+    now: u64,
+) -> Result<Option<(usize, Option<i16>)>, WorldError> {
     if target.peer_id != sender
         || !live_pos(target, world).is_some_and(|pos| can_hit(zombie, sender, pos))
     {
@@ -217,7 +332,25 @@ pub(crate) fn bite(
     if defended {
         return Ok(None);
     }
-    target.take_damage(world, damage)
+    let random =
+        barricade_formats::loot::mix64(world.world_seed() ^ ((zombie.id.0 as u64) << 32) ^ now);
+    let mut parts = target.parts;
+    let count = parts.iter().filter(|p| p.health > 0.0).count();
+    let (index, part) = parts
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, p)| p.health > 0.0)
+        .nth(random as usize % count.max(1))
+        .ok_or(WorldError::InvalidDamage)?;
+    let (strength, transmission) = world.zombie_attack_settings();
+    let strength = match strength {
+        4 => 1 + ((random >> 48) % 3) as i32,
+        n => n,
+    };
+    wound(part, strength, transmission, random >> 8);
+    let death = injure(world, target, parts)?;
+    target.next_bleed_ms.get_or_insert(now.saturating_add(1000));
+    Ok(Some((index, death)))
 }
 
 /// `0xa3` uses the server zombie's position, owner and strength.
@@ -438,6 +571,45 @@ mod tests {
     }
 
     #[test]
+    fn strength_and_transmission_change_wounds_and_bleeding_is_bounded() {
+        let mut outcomes = Vec::new();
+        for (strength, transmission) in [(1, 2), (3, 4)] {
+            let mut world = WorldState::default();
+            let config = crate::config::ServerConfig {
+                sandbox: [
+                    ("ZombieLore.Strength".into(), strength.to_string()),
+                    ("ZombieLore.Transmission".into(), transmission.to_string()),
+                ]
+                .into(),
+                ..Default::default()
+            };
+            world.configure_sandbox(&config).unwrap();
+            let mut p = player(&mut world, 1);
+            let peer = p.peer_id;
+            let z = zombie(peer);
+            let (i, death) = bite(&mut world, &mut p, peer, &z, false, 0)
+                .unwrap()
+                .unwrap();
+            assert!(death.is_none());
+            outcomes.push(overall(&p.parts));
+            assert_eq!(p.parts[i].infected, transmission == 2 && p.parts[i].bitten);
+            for tick in 1..=12 {
+                bleed(&mut world, &mut p, tick * 1000).unwrap();
+            }
+            assert!(p.next_bleed_ms.is_none());
+            assert!(overall(&p.parts) < *outcomes.last().unwrap());
+            assert_eq!(world.player_health(p.online_id), Some(overall(&p.parts)));
+        }
+        assert!(outcomes[0] < outcomes[1]);
+        for (mode, infected) in [(1, true), (2, true), (3, true), (4, false)] {
+            let mut part = BodyPartState::default();
+            wound(&mut part, 2, mode, 90);
+            assert!(part.bitten);
+            assert_eq!(part.infected, infected);
+        }
+    }
+
+    #[test]
     fn zombie_requires_current_owner_live_target_and_finite_short_distance() {
         let mut world = WorldState::default();
         let mut p = player(&mut world, 1);
@@ -452,16 +624,18 @@ mod tests {
             z.owner_peer = Some(owner);
             z.pos.x = x;
             assert!(thump(&mut world, peer, &z, key, 1).is_err());
-            assert!(bite(&mut world, &mut p, peer, &z, false, 10.0).is_err());
+            assert!(bite(&mut world, &mut p, peer, &z, false, 10).is_err());
         }
         z.pos.x = 10.5;
         assert_eq!(world.window_state(key).unwrap().health, 50);
         thump(&mut world, peer, &z, key, 1).unwrap();
         assert_eq!(world.window_state(key).unwrap().health, 49);
-        bite(&mut world, &mut p, peer, &z, true, 10.0).unwrap();
+        bite(&mut world, &mut p, peer, &z, true, 10).unwrap();
         assert_eq!(world.player_health(p.online_id), Some(100.0));
-        bite(&mut world, &mut p, peer, &z, false, 10.0).unwrap();
-        assert_eq!(world.player_health(p.online_id), Some(90.0));
+        bite(&mut world, &mut p, peer, &z, false, 10).unwrap();
+        assert_eq!(world.player_health(p.online_id), Some(overall(&p.parts)));
+        assert!((86.0..100.0).contains(&overall(&p.parts)));
+        assert_eq!(p.parts.iter().filter(|p| p.health < 100.0).count(), 1);
         for invalid in [f32::NAN, f32::INFINITY, -1.0, 201.0] {
             assert_eq!(damage_zombie(&mut z, invalid), None);
         }

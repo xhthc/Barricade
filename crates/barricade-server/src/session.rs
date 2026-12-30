@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use barricade_core::{OnlineId, PeerId, ServerTick, WorldPos};
 use barricade_protocol::GamePacketFrame;
-use barricade_protocol::packets::{CreatePlayerResponse, PlayerStatsPacket};
+use barricade_protocol::packets::{BodyPartState, CreatePlayerResponse, PlayerStatsPacket};
 
 use crate::config::{ConfigError, validate_max_players};
 use crate::rate_limit::PeerRateLimiter;
@@ -57,8 +57,12 @@ pub struct PeerSession {
     pub(crate) last_movement_tx: Option<Instant>,
     pub(crate) last_movement_packet: Option<GamePacketFrame>,
     pub(crate) character: CharacterSnapshot,
+    pub(crate) parts: [BodyPartState; 17],
+    pub(crate) next_bleed_ms: Option<u64>,
     pub(crate) last_attack_ms: Option<u64>,
     pub(crate) safety_enabled: bool,
+    pub(crate) safety_cooldown: Option<Instant>,
+    pub(crate) logout_until: Option<Instant>,
     pub(crate) last_stats_tick: ServerTick,
     pub(crate) chat_window_start: Option<Instant>,
     pub(crate) chat_window_count: u8,
@@ -76,7 +80,7 @@ impl PeerSession {
         world: &mut WorldState,
         damage: f32,
     ) -> Result<Option<i16>, WorldError> {
-        if self.state != SessionState::InWorld
+        if (self.state != SessionState::InWorld && self.logout_until.is_none())
             || self.character.dead
             || world
                 .player(self.online_id)
@@ -105,6 +109,7 @@ impl PeerSession {
             .ok_or(StorageError::InvalidData("missing active player"))?
             .pos;
         player.bind_session(self.online_id, pos)?;
+        player.set_body_state(&self.parts)?;
         self.character.character_blob = player.encode_saved(&stats)?;
         world.set_character(self.online_id, self.character.clone())?;
         Ok(())
@@ -184,8 +189,12 @@ impl SessionManager {
             last_movement_tx: None,
             last_movement_packet: None,
             character: CharacterSnapshot::default(),
+            parts: [BodyPartState::default(); 17],
+            next_bleed_ms: None,
             last_attack_ms: None,
             safety_enabled: true,
+            safety_cooldown: None,
+            logout_until: None,
             last_stats_tick: tick,
             chat_window_start: None,
             chat_window_count: 0,

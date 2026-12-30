@@ -291,7 +291,7 @@ impl ProtocolHandler {
                 )
                 .map_err(|_| DispatchError::Denied("invalid map features"))?;
             if let Some(zombies) = &mut self.zombies {
-                zombies.load_chunk(entry.coord, self.chunks.as_ref());
+                zombies.load_chunk(entry.coord, self.chunks.as_ref(), world);
             }
         }
         debug!(

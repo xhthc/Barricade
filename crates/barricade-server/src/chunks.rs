@@ -44,6 +44,13 @@ pub trait ChunkProvider: Send + Sync {
         Vec::new()
     }
 
+    /// Explicit providers are limited to their placement list. Native maps can sample more tiles.
+    fn scaled_zombie_spawns(&self, coord: ChunkCoord, density: f32) -> Vec<(WorldPos, i32)> {
+        let mut spawns = self.zombie_spawns(coord);
+        spawns.truncate((spawns.len() as f32 * density).round() as usize);
+        spawns
+    }
+
     /// One complete zlib stream, before splitting it into SentChunk packets.
     fn get_chunk_wire_bytes(&self, coord: ChunkCoord) -> Option<Vec<u8>>;
 
@@ -314,12 +321,19 @@ impl ChunkProvider for NativeMapChunkProvider {
     }
 
     fn zombie_spawns(&self, coord: ChunkCoord) -> Vec<(WorldPos, i32)> {
+        self.scaled_zombie_spawns(coord, 1.0)
+    }
+
+    fn scaled_zombie_spawns(&self, coord: ChunkCoord, density: f32) -> Vec<(WorldPos, i32)> {
         self.with_tiles(coord, |tiles, header, defs, intensity| {
-            if intensity == 0 {
-                return Vec::new();
-            }
             let seed = (coord.x as u32).wrapping_mul(0x9e37_79b9)
                 ^ (coord.y as u32).wrapping_mul(0x85eb_ca6b);
+            // Stochastic rounding keeps fractional populations in low-intensity chunks.
+            let count =
+                (f32::from(intensity) * density + (seed & 0xffff) as f32 / 65536.0) as usize;
+            if count == 0 {
+                return Vec::new();
+            }
             let mut spawns = Vec::new();
             // An odd stride visits each tile of the 8x8 chunk exactly once.
             for i in 0..64 {
@@ -344,7 +358,7 @@ impl ChunkProvider for NativeMapChunkProvider {
                     z: 0,
                 };
                 spawns.push((pos, zombie_outfit(seed.wrapping_add(slot))));
-                if spawns.len() == usize::from(intensity) {
+                if spawns.len() == count {
                     break;
                 }
             }

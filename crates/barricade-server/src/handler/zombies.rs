@@ -26,6 +26,8 @@ pub(super) struct Replication {
     authority: ZombieAuthorityManager,
     last_hit: HashMap<ZombieId, u64>,
     capacity: usize,
+    density: f32,
+    toughness: Option<i32>,
     combat: Option<mpsc::Receiver<ZombieEvent>>,
     seeded: HashSet<ChunkCoord>,
     views: HashMap<PeerId, View>,
@@ -51,6 +53,27 @@ fn record(entity: ZombieEntity) -> ZombiePacketRecord {
     }
 }
 
+#[test]
+fn zombie_attack_interval_is_per_entity() {
+    let mut z = Replication::new(
+        4,
+        &barricade_formats::SandboxConfig::from_defaults([]).unwrap(),
+    );
+    let pos = WorldPos {
+        x: 1.0,
+        y: 1.0,
+        z: 0,
+    };
+    let first = z.authority.spawn_zombie(pos, 1).unwrap();
+    let second = z.authority.spawn_zombie(pos, 2).unwrap();
+    z.record_hit(first, 10);
+    for now in [10, 410, 1009] {
+        assert!(z.attacker(first, now).is_none(), "{now}");
+        assert!(z.attacker(second, now).is_some());
+    }
+    assert!(z.attacker(first, 1210).is_some());
+}
+
 fn sync(
     peer: PeerId,
     entities: &[ZombieEntity],
@@ -66,11 +89,15 @@ fn sync(
 }
 
 impl Replication {
-    pub(super) fn new(capacity: usize) -> Self {
+    pub(super) fn new(capacity: usize, sandbox: &barricade_formats::SandboxConfig) -> Self {
+        let factor = |key| sandbox.get_f32(key).unwrap_or(1.0);
         Self {
             authority: ZombieAuthorityManager::default(),
             last_hit: HashMap::new(),
             capacity,
+            density: factor("ZombieConfig.PopulationMultiplier")
+                * factor("ZombieConfig.PopulationStartMultiplier"),
+            toughness: sandbox.get_i32("ZombieLore.Toughness"),
             combat: None,
             seeded: HashSet::new(),
             views: HashMap::new(),
@@ -87,7 +114,7 @@ impl Replication {
         if self
             .last_hit
             .get(&id)
-            .is_some_and(|last| now.saturating_sub(*last) < 400)
+            .is_some_and(|last| now.saturating_sub(*last) < 1_100)
         {
             return None;
         }
@@ -127,15 +154,34 @@ impl Replication {
         }
     }
 
-    pub(super) fn load_chunk(&mut self, coord: ChunkCoord, provider: &dyn ChunkProvider) {
+    pub(super) fn load_chunk(
+        &mut self,
+        coord: ChunkCoord,
+        provider: &dyn ChunkProvider,
+        world: &WorldState,
+    ) {
         let remaining = self.capacity.saturating_sub(self.authority.active_count());
         if remaining == 0 || self.seeded.contains(&coord) {
             return;
         }
-        for (pos, outfit) in provider.zombie_spawns(coord).into_iter().take(remaining) {
-            if self.authority.spawn_zombie(pos, outfit).is_none() {
+        for (pos, outfit) in provider
+            .scaled_zombie_spawns(coord, self.density)
+            .into_iter()
+            .take(remaining)
+        {
+            let Some(id) = self.authority.spawn_zombie(pos, outfit) else {
                 tracing::warn!(?coord, "cannot place zombie");
                 break;
+            };
+            if let Some(level) = self.toughness {
+                let roll = barricade_formats::loot::mix64(world.world_seed() ^ id.0 as u64);
+                let base = match level {
+                    1 => 3500,
+                    2 => 1800,
+                    3 => 500,
+                    _ => 500 + ((roll >> 32) % 3000) as i16,
+                };
+                self.authority.set_health(id, base + (roll % 300) as i16);
             }
             self.seeded.insert(coord);
         }

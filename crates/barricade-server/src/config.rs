@@ -1,7 +1,11 @@
-use std::fs;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{ErrorKind, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use barricade_formats::SandboxConfig;
+use barricade_protocol::packets::OFFLINE_SANDBOX;
 use barricade_raknet::RakNetConfig;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -36,6 +40,9 @@ pub struct ServerConfig {
     pub save_dir: PathBuf,
     /// Optional stock game root containing media/scripts.
     pub game_dir: Option<PathBuf>,
+    pub sandbox_preset: String,
+    #[serde(deserialize_with = "sandbox_values")]
+    pub sandbox: BTreeMap<String, String>,
     /// Zero disables periodic saves. Shutdown still flushes dirty state.
     pub autosave_interval_secs: u64,
     pub server_name: String,
@@ -46,6 +53,7 @@ pub struct ServerConfig {
     pub day_length_seconds: u32,
     pub pvp: bool,
     pub safety_system: bool,
+    pub safety_disconnect_delay: u8,
     pub max_packets_per_sec: u32,
     pub strict_unknown_packets: bool,
     pub rate_limit_burst: u32,
@@ -63,6 +71,8 @@ impl Default for ServerConfig {
             world_seed: DEFAULT_WORLD_SEED,
             save_dir: "data/world".into(),
             game_dir: None,
+            sandbox_preset: "Apocalypse".into(),
+            sandbox: BTreeMap::new(),
             autosave_interval_secs: 60,
             server_name: "Barricade".into(),
             zombies_enabled: false,
@@ -70,6 +80,7 @@ impl Default for ServerConfig {
             day_length_seconds: 3600,
             pvp: false,
             safety_system: true,
+            safety_disconnect_delay: 60,
             max_packets_per_sec: 512,
             strict_unknown_packets: false,
             rate_limit_burst: 512,
@@ -78,14 +89,137 @@ impl Default for ServerConfig {
     }
 }
 
+fn sandbox_values<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    flatten_sandbox(toml::Table::deserialize(d)?).map_err(serde::de::Error::custom)
+}
+
+fn flatten_sandbox(table: toml::Table) -> Result<BTreeMap<String, String>, &'static str> {
+    let mut values = BTreeMap::new();
+    let mut insert = |key: String, value: toml::Value| {
+        let text = match value {
+            toml::Value::String(s) => s,
+            toml::Value::Boolean(_) | toml::Value::Integer(_) | toml::Value::Float(_) => {
+                value.to_string()
+            }
+            _ => return Err("expected a scalar sandbox value"),
+        };
+        if values.insert(key, text).is_some() {
+            return Err("duplicate sandbox option");
+        }
+        Ok(())
+    };
+    for (key, value) in table {
+        if let toml::Value::Table(group) = value {
+            for (name, v) in group {
+                insert(format!("{key}.{name}"), v)?;
+            }
+        } else {
+            insert(key, value)?;
+        }
+    }
+    Ok(values)
+}
+
+fn read_config(path: &Path) -> Result<String, ConfigError> {
+    const LIMIT: u64 = 512 * 1024;
+    let error = |source| ConfigError::Read {
+        path: path.into(),
+        source,
+    };
+    let mut text = String::new();
+    File::open(path)
+        .map_err(error)?
+        .take(LIMIT + 1)
+        .read_to_string(&mut text)
+        .map_err(error)?;
+    if text.len() as u64 > LIMIT {
+        return Err(ConfigError::Invalid("TOML file exceeds 512 KiB"));
+    }
+    Ok(text)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PvpSettings {
+    pub enabled: bool,
+    pub safety: bool,
+    pub disconnect_delay: u8,
+}
+
 impl ServerConfig {
+    pub(crate) fn load_sandbox(&self) -> Result<(SandboxConfig, PvpSettings), crate::ServerError> {
+        let mut overrides = SandboxConfig::save_overrides(&self.save_dir)?;
+        let path = self.save_dir.join("sandbox.toml");
+        match read_config(&path) {
+            Ok(text) => {
+                let table =
+                    toml::from_str(&text).map_err(|source| ConfigError::Parse { path, source })?;
+                overrides.extend(flatten_sandbox(table).map_err(ConfigError::Invalid)?);
+            }
+            Err(ConfigError::Read { source, .. }) if source.kind() == ErrorKind::NotFound => (),
+            Err(err) => return Err(err.into()),
+        }
+        overrides.extend(self.sandbox.clone());
+        let mut pvp = PvpSettings {
+            enabled: self.pvp,
+            safety: self.safety_system,
+            disconnect_delay: self.safety_disconnect_delay,
+        };
+        for (key, dest) in [("PVP", &mut pvp.enabled), ("SafetySystem", &mut pvp.safety)] {
+            if let Some(value) = overrides.remove(key) {
+                *dest = value
+                    .parse()
+                    .map_err(|_| ConfigError::Invalid("PVP and SafetySystem must be boolean"))?;
+            }
+        }
+        if let Some(value) = overrides.remove("SafetyDisconnectDelay") {
+            pvp.disconnect_delay =
+                value
+                    .parse()
+                    .ok()
+                    .filter(|v| *v <= 60)
+                    .ok_or(ConfigError::Invalid(
+                        "SafetyDisconnectDelay must be in 0..=60",
+                    ))?;
+        }
+        let mut sandbox = if let Some(root) = &self.game_dir {
+            SandboxConfig::load_from_game_dir(root, &self.sandbox_preset)?
+        } else {
+            if !self.sandbox_preset.eq_ignore_ascii_case("Apocalypse") {
+                return Err(
+                    ConfigError::Invalid("selecting a sandbox preset requires --game-dir").into(),
+                );
+            }
+            let extra = [
+                ("ZombieLore.Strength", "2"),
+                ("ZombieLore.Toughness", "2"),
+                ("ZombieLore.Transmission", "1"),
+                ("ZombieConfig.PopulationMultiplier", "1.0"),
+                ("ZombieConfig.PopulationStartMultiplier", "1.0"),
+                ("FoodLootNew", "0.6"),
+                ("WeaponLootNew", "0.6"),
+                ("MedicalLootNew", "0.6"),
+                ("RemoveZombieLoot", "false"),
+            ];
+            SandboxConfig::from_defaults(
+                OFFLINE_SANDBOX
+                    .iter()
+                    .chain(extra.iter().filter(|(k, _)| {
+                        overrides.contains_key(*k)
+                            || overrides.contains_key(k.trim_end_matches("New"))
+                    }))
+                    .map(|&(k, v)| (k.into(), v.into())),
+            )?
+        };
+        sandbox.apply_overrides(&overrides)?;
+        Ok((sandbox, pvp))
+    }
+
     pub fn load(path: Option<&Path>, bind: Option<SocketAddr>) -> Result<Self, ConfigError> {
         let mut config = match path {
             Some(path) => {
-                let text = fs::read_to_string(path).map_err(|source| ConfigError::Read {
-                    path: path.into(),
-                    source,
-                })?;
+                let text = read_config(path)?;
                 toml::from_str(&text).map_err(|source| ConfigError::Parse {
                     path: path.into(),
                     source,
@@ -102,6 +236,11 @@ impl ServerConfig {
 
     pub fn validate(&self) -> Result<(), ConfigError> {
         validate_max_players(self.max_players)?;
+        if self.safety_disconnect_delay > 60 {
+            return Err(ConfigError::Invalid(
+                "safety_disconnect_delay must be in 0..=60",
+            ));
+        }
         if !(1..=16_384).contains(&self.max_active_zombies) {
             return Err(ConfigError::Invalid(
                 "max_active_zombies must be in 1..=16384",

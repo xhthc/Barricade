@@ -128,6 +128,7 @@ fn stock_m1_delivery_and_codec_parity() {
     let mut counts = std::collections::BTreeMap::new();
     let mut datagrams = 0;
     let mut checked = 0;
+    let mut details = Vec::new();
     while !data.is_empty() {
         datagrams += 1;
         let (header, rest) = data.split_at(14);
@@ -177,7 +178,13 @@ fn stock_m1_delivery_and_codec_parity() {
                 REQUEST_ZIP_LIST => RequestZipList::decode(body).unwrap().encode(),
                 SENT_CHUNK => SentChunk::decode(body).unwrap().encode(),
                 REQUEST_DATA if direction == 0 => WorldDataRequest::decode(body).unwrap().encode(),
-                REQUEST_DATA => WorldDataChunk::decode(body).unwrap().encode(),
+                REQUEST_DATA => {
+                    let chunk = WorldDataChunk::decode(body).unwrap();
+                    if chunk.section == DataSection::ConnectionDetails {
+                        details.push(chunk.clone());
+                    }
+                    chunk.encode()
+                }
                 _ => continue,
             }
             .unwrap();
@@ -186,6 +193,24 @@ fn stock_m1_delivery_and_codec_parity() {
         }
     }
     assert_eq!(datagrams, 9265);
+    if let Some(game) = std::env::var_os("PZ_GAME_DIR") {
+        let stock = WorldDataChunk::reassemble(&details).unwrap();
+        let cfg = barricade_formats::SandboxConfig::load_from_game_dir(
+            std::path::Path::new(&game),
+            "Apocalypse",
+        )
+        .unwrap();
+        let start = stock.windows(4).position(|w| w == b"SAND").unwrap();
+        let mut r = barricade_protocol::PacketReader::new(&stock[start + 4..]);
+        assert_eq!(r.read_i32_be().unwrap(), 253);
+        assert_eq!(r.read_i32_be().unwrap(), cfg.version);
+        assert_eq!(r.read_i32_be().unwrap() as usize, cfg.options.len());
+        for (k, v) in cfg.options {
+            assert_eq!(r.read_pz_string_i16().unwrap(), k);
+            assert_eq!(r.read_pz_string_i16().unwrap(), v, "{k}");
+        }
+        assert_eq!(r.read_pz_string_i16().unwrap(), cfg.preset);
+    }
     assert_eq!(
         counts,
         std::collections::BTreeMap::from([

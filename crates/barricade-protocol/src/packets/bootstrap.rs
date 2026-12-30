@@ -213,13 +213,70 @@ pub fn connection_details_with_dictionary<'a>(
 }
 
 /// Advertise a dedicated server through the public options, leaving Steam host fields absent.
+// korsai-ignore[pub-without-workspace-user]: retain the pre-existing public offline encoder for protocol consumers.
 pub fn connection_details_for_server<'a>(
     server_name: &str,
     max_players: usize,
     next_info_id: i16,
     entries: impl IntoIterator<Item = WorldDictWireEntry<'a>>,
 ) -> Result<Bytes, ProtocolError> {
+    connection_details_with_options(
+        server_name,
+        max_players,
+        next_info_id,
+        entries,
+        ConnectionOptions {
+            preset: "Apocalypse",
+            sandbox: OFFLINE_SANDBOX,
+            pvp: true,
+            safety_system: true,
+            safety_disconnect_delay: 60,
+        },
+    )
+}
+
+/// Minimal section for offline callers without an installation.
+pub const OFFLINE_SANDBOX: &[(&str, &str)] = &[
+    ("Zombies", "4"),
+    ("Distribution", "1"),
+    ("DayLength", "4"),
+    ("StartYear", "1"),
+    ("StartMonth", "7"),
+    ("StartDay", "9"),
+    ("StartTime", "2"),
+    ("WaterShut", "2"),
+    ("ElecShut", "2"),
+    ("WaterShutModifier", "14"),
+    ("ElecShutModifier", "14"),
+    ("Temperature", "3"),
+    ("Rain", "3"),
+    ("ErosionSpeed", "3"),
+    ("StatsDecrease", "3"),
+    ("MuscleStrainFactor", "1.0"),
+    ("DiscomfortFactor", "1.0"),
+];
+
+#[derive(Debug, Clone, Copy)]
+pub struct ConnectionOptions<'a> {
+    pub preset: &'a str,
+    pub sandbox: &'a [(&'a str, &'a str)],
+    pub pvp: bool,
+    pub safety_system: bool,
+    pub safety_disconnect_delay: u8,
+}
+
+pub fn connection_details_with_options<'a>(
+    server_name: &str,
+    max_players: usize,
+    next_info_id: i16,
+    entries: impl IntoIterator<Item = WorldDictWireEntry<'a>>,
+    settings: ConnectionOptions<'_>,
+) -> Result<Bytes, ProtocolError> {
     require((1..=1024).contains(&max_players), "player limit")?;
+    require(
+        (1..=4096).contains(&settings.sandbox.len()) && !settings.preset.is_empty(),
+        "sandbox options",
+    )?;
     let mut w = PacketWriter::new();
     w.write_bool(false);
     w.write_i32_be(max_players as i32);
@@ -255,13 +312,17 @@ pub fn connection_details_for_server<'a>(
             ("MaxPlayers", &max_players.to_string()),
             ("Mods", ""),
             ("Open", "true"),
-            ("PVP", "true"),
+            ("PVP", &settings.pvp.to_string()),
             ("PauseEmpty", "false"),
             ("PlayerBumpPlayer", "false"),
             ("Public", "false"),
             ("PublicName", server_name),
             ("SafetyCooldownTimer", "3"),
-            ("SafetySystem", "true"),
+            (
+                "SafetyDisconnectDelay",
+                &settings.safety_disconnect_delay.to_string(),
+            ),
+            ("SafetySystem", &settings.safety_system.to_string()),
             ("SafetyToggleTimer", "2"),
             ("ServerPlayerID", "1000000001"),
             ("ShowFirstAndLastName", "false"),
@@ -281,29 +342,8 @@ pub fn connection_details_for_server<'a>(
     w.write_bytes(b"SAND");
     w.write_i32_be(253);
     w.write_i32_be(6);
-    options(
-        &mut w,
-        &[
-            ("Zombies", "4"),
-            ("Distribution", "1"),
-            ("DayLength", "4"),
-            ("StartYear", "1"),
-            ("StartMonth", "7"),
-            ("StartDay", "9"),
-            ("StartTime", "2"),
-            ("WaterShut", "2"),
-            ("ElecShut", "2"),
-            ("WaterShutModifier", "14"),
-            ("ElecShutModifier", "14"),
-            ("Temperature", "3"),
-            ("Rain", "3"),
-            ("ErosionSpeed", "3"),
-            ("StatsDecrease", "3"),
-            ("MuscleStrainFactor", "1.0"),
-            ("DiscomfortFactor", "1.0"),
-        ],
-    )?;
-    w.write_pz_string_i16("Apocalypse")?;
+    options(&mut w, settings.sandbox)?;
+    w.write_pz_string_i16(settings.preset)?;
     write_world_settings(&mut w)?;
     w.write_i32_be(1); // new world ResetID
     w.write_pz_string_i16("Base.BerryGeneric1")?;

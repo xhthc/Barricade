@@ -30,6 +30,54 @@ fn default_config_round_trips_through_toml() {
 }
 
 #[test]
+fn sandbox_accepts_native_toml_scalars_and_dotted_keys() {
+    let text = "sandbox_preset = 'Rising'\n[sandbox]\nZombieLore.Strength = 3\nMuscleStrainFactor = 0.25\nPVP = true";
+    let config: ServerConfig = toml::from_str(text).unwrap();
+    assert_eq!(
+        toml::from_str::<ServerConfig>(&toml::to_string(&config).unwrap()).unwrap(),
+        config
+    );
+}
+
+#[test]
+fn save_overrides_merge_in_order_and_reject_bad_bounds() {
+    let dir = crate::common::TestDir::new();
+    let config = ServerConfig {
+        save_dir: dir.0.clone(),
+        sandbox: [("DayLength".into(), "4".into())].into(),
+        ..Default::default()
+    };
+    std::fs::write(
+        dir.0.join("SandboxVars.lua"),
+        "SandboxVars = { DayLength=6, StatsDecrease=2, WaterShutModifier=-1 }",
+    )
+    .unwrap();
+    let toml = dir.0.join("sandbox.toml");
+    std::fs::write(
+        &toml,
+        "DayLength=3\nStatsDecrease=1\nZombieLore.Toughness=3\nFoodLoot=0.25\nPVP=true\n",
+    )
+    .unwrap();
+    let (cfg, pvp) = config.load_sandbox().unwrap();
+    assert!(pvp.enabled);
+    assert_eq!(cfg.get_i32("DayLength"), Some(4));
+    assert_eq!(cfg.get_i32("StatsDecrease"), Some(1));
+    assert_eq!(cfg.get_i32("WaterShutModifier"), Some(-1));
+    assert_eq!(cfg.get_i32("ZombieLore.Toughness"), Some(3));
+    assert_eq!(cfg.get_f32("FoodLootNew"), Some(0.25));
+    for bad in [
+        "ZombieLore.Toughness=5",
+        "SafetyDisconnectDelay=-1",
+        "PVP=42",
+        "StatsDecrease=[]",
+        "MuscleStrainFactor=nan",
+    ] {
+        std::fs::write(&toml, bad).unwrap();
+        assert!(config.load_sandbox().is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn partial_config_keeps_unspecified_defaults() {
     let config: ServerConfig = toml::from_str("max_players = 8").unwrap();
     assert_eq!(
@@ -115,13 +163,13 @@ fn hunger_and_well_fed_decay_are_bounded_and_quiet_between_updates() {
         ..Default::default()
     };
     let before = vitals.hunger;
-    assert!(vitals.advance_metabolism_for_day(1.0, 3600));
+    assert!(vitals.advance_metabolism_for_day(1.0, 3600, 1.0));
     assert!(vitals.hunger > before);
     assert!(vitals.health_from_food_timer < 5.0);
-    assert!(vitals.advance_metabolism_for_day(100_000.0, 3600));
+    assert!(vitals.advance_metabolism_for_day(100_000.0, 3600, 1.0));
     assert_eq!(vitals.hunger, 1.0);
     assert_eq!(vitals.health_from_food_timer, 0.0);
-    assert!(!vitals.advance_metabolism_for_day(1.0, 3600));
+    assert!(!vitals.advance_metabolism_for_day(1.0, 3600, 1.0));
 }
 
 #[test]
