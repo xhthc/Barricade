@@ -39,6 +39,14 @@ pub(crate) fn get_prop_ci<'a>(props: &'a BTreeMap<String, String>, key: &str) ->
         .map(|(_, v)| v.as_str())
 }
 
+pub(crate) fn split_semicolon_list(raw: &str) -> Vec<String> {
+    raw.split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Default Build `42.23.0` `Item.UseDelta` (`1 / 32` -> 32 uses for drainables without explicit `UseDelta`).
 pub const DEFAULT_USE_DELTA: f32 = 0.03125;
 
@@ -73,8 +81,8 @@ impl ItemClass {
         if trimmed.is_empty() {
             return Self::Normal;
         }
-        let unprefixed = match trimmed.get(..5) {
-            Some(prefix) if prefix.eq_ignore_ascii_case("base:") => &trimmed[5..],
+        let unprefixed = match trimmed.split_at_checked(5) {
+            Some((prefix, rest)) if prefix.eq_ignore_ascii_case("base:") => rest,
             _ => trimmed,
         };
         match unprefixed.to_ascii_lowercase().as_str() {
@@ -212,6 +220,20 @@ pub struct ItemTypedStats {
     pub body_location: Option<String>,
     pub clothing_item: Option<String>,
     pub display_category: Option<String>,
+    pub bite_defense: f32,
+    pub scratch_defense: f32,
+    pub bullet_defense: f32,
+    pub blood_locations: Vec<String>,
+    pub bandage_power: f32,
+    pub alcohol_power: f32,
+    pub skill_trained: Option<String>,
+    pub lvl_skill_trained: i32,
+    pub max_level_trained: i32,
+    pub teached_recipes: Vec<String>,
+    pub magazine_type: Option<String>,
+    pub ammo_type: Option<String>,
+    pub attachment_type: Option<String>,
+    pub attachments_provided: Vec<String>,
 }
 
 impl ItemTypedStats {
@@ -253,6 +275,22 @@ impl ItemTypedStats {
                 .clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8,
             no_transmit: parse_bool_prop(props, "NoTransmit", false),
         });
+
+        let lvl_skill_trained = parse_i32_prop(props, "LvlSkillTrained", 0);
+        let max_level_trained = if get_prop_ci(props, "MaxLevelTrained").is_some() {
+            parse_i32_prop(props, "MaxLevelTrained", 0)
+        } else {
+            let num_levels = parse_i32_prop(props, "NumLevelsTrained", 0);
+            if lvl_skill_trained > 0 && num_levels > 0 {
+                lvl_skill_trained.saturating_add(num_levels)
+            } else {
+                0
+            }
+        };
+        let teached_recipes = get_prop_ci(props, "TeachedRecipes")
+            .or_else(|| get_prop_ci(props, "LearnedRecipes"))
+            .map(split_semicolon_list)
+            .unwrap_or_default();
 
         Self {
             class,
@@ -308,6 +346,24 @@ impl ItemTypedStats {
             body_location: get_non_empty_prop_ci(props, "BodyLocation"),
             clothing_item: get_non_empty_prop_ci(props, "ClothingItem"),
             display_category: get_non_empty_prop_ci(props, "DisplayCategory"),
+            bite_defense: parse_f32_prop(props, "BiteDefense", 0.0),
+            scratch_defense: parse_f32_prop(props, "ScratchDefense", 0.0),
+            bullet_defense: parse_f32_prop(props, "BulletDefense", 0.0),
+            blood_locations: get_prop_ci(props, "BloodLocation")
+                .map(split_semicolon_list)
+                .unwrap_or_default(),
+            bandage_power: parse_f32_prop(props, "BandagePower", 0.0),
+            alcohol_power: parse_f32_prop(props, "AlcoholPower", 0.0),
+            skill_trained: get_non_empty_prop_ci(props, "SkillTrained"),
+            lvl_skill_trained,
+            max_level_trained,
+            teached_recipes,
+            magazine_type: get_non_empty_prop_ci(props, "MagazineType"),
+            ammo_type: get_non_empty_prop_ci(props, "AmmoType"),
+            attachment_type: get_non_empty_prop_ci(props, "AttachmentType"),
+            attachments_provided: get_prop_ci(props, "AttachmentsProvided")
+                .map(split_semicolon_list)
+                .unwrap_or_default(),
         }
     }
 }
@@ -333,7 +389,7 @@ fn has_tag_ci(props: &BTreeMap<String, String>, needle: &str) -> bool {
     })
 }
 
-fn parse_f32_prop(props: &BTreeMap<String, String>, key: &str, default: f32) -> f32 {
+pub(crate) fn parse_f32_prop(props: &BTreeMap<String, String>, key: &str, default: f32) -> f32 {
     get_prop_ci(props, key)
         .and_then(|raw| raw.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite())
@@ -718,5 +774,90 @@ module Alpha {
                 "Base.Zebra"
             ]
         );
+    }
+
+    #[test]
+    fn parses_wave_3_4_defense_medical_literature_and_firearm_fields() {
+        let script = r#"
+module Base {
+    item Vest_BulletPolice {
+        ItemType = base:clothing,
+        BiteDefense = 30,
+        ScratchDefense = 55,
+        BulletDefense = 100,
+        BloodLocation = ShirtNoSleeves;Neck,
+        AttachmentsProvided = HolsterLeft;HolsterRight,
+    }
+    item AlcoholBandage {
+        ItemType = base:normal,
+        BandagePower = 4.0,
+        AlcoholPower = 2.5,
+    }
+    item BookCarpentry2 {
+        ItemType = base:literature,
+        SkillTrained = Carpentry,
+        LvlSkillTrained = 3,
+        NumLevelsTrained = 2,
+    }
+    item LegacySkillBook {
+        ItemType = base:literature,
+        SkillTrained = Aiming,
+        LvlSkillTrained = 1,
+        MaxLevelTrained = 4,
+        TeachedRecipes = MakePipeBomb;MakeNoiseMaker,
+    }
+    item BlacksmithMag1 {
+        ItemType = base:literature,
+        LearnedRecipes = Forge_Tongs;Forge_Nails,
+    }
+    item Pistol9mm {
+        ItemType = base:weapon,
+        MagazineType = Base.9mmClip,
+        AmmoType = base:bullets_9mm,
+        MaxAmmo = 15,
+        AttachmentType = Holster,
+    }
+}
+"#;
+        let mut catalog = ItemCatalog::new();
+        catalog.ingest_script_str(script).unwrap();
+
+        let vest = catalog.get("Base.Vest_BulletPolice").unwrap().typed_stats();
+        assert_eq!(vest.bite_defense, 30.0);
+        assert_eq!(vest.scratch_defense, 55.0);
+        assert_eq!(vest.bullet_defense, 100.0);
+        assert_eq!(vest.blood_locations, vec!["ShirtNoSleeves", "Neck"]);
+        assert_eq!(
+            vest.attachments_provided,
+            vec!["HolsterLeft", "HolsterRight"]
+        );
+
+        let bandage = catalog.get("Base.AlcoholBandage").unwrap().typed_stats();
+        assert_eq!(bandage.bandage_power, 4.0);
+        assert_eq!(bandage.alcohol_power, 2.5);
+
+        let book = catalog.get("Base.BookCarpentry2").unwrap().typed_stats();
+        assert_eq!(book.skill_trained.as_deref(), Some("Carpentry"));
+        assert_eq!(book.lvl_skill_trained, 3);
+        assert_eq!(book.max_level_trained, 5);
+        assert!(book.teached_recipes.is_empty());
+
+        let legacy = catalog.get("Base.LegacySkillBook").unwrap().typed_stats();
+        assert_eq!(legacy.skill_trained.as_deref(), Some("Aiming"));
+        assert_eq!(legacy.lvl_skill_trained, 1);
+        assert_eq!(legacy.max_level_trained, 4);
+        assert_eq!(
+            legacy.teached_recipes,
+            vec!["MakePipeBomb", "MakeNoiseMaker"]
+        );
+
+        let mag = catalog.get("Base.BlacksmithMag1").unwrap().typed_stats();
+        assert_eq!(mag.teached_recipes, vec!["Forge_Tongs", "Forge_Nails"]);
+
+        let pistol = catalog.get("Base.Pistol9mm").unwrap().typed_stats();
+        assert_eq!(pistol.magazine_type.as_deref(), Some("Base.9mmClip"));
+        assert_eq!(pistol.ammo_type.as_deref(), Some("base:bullets_9mm"));
+        assert_eq!(pistol.max_ammo, 15);
+        assert_eq!(pistol.attachment_type.as_deref(), Some("Holster"));
     }
 }

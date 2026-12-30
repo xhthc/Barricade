@@ -190,7 +190,7 @@ impl ItemCatalog {
                         match report.catalog.ingest_script_str(&content) {
                             Ok(loaded) => {
                                 report.items_loaded = report.items_loaded.saturating_add(loaded);
-                                for full_type in &report.catalog.load_order[prev_len..] {
+                                for full_type in report.catalog.load_order.iter().skip(prev_len) {
                                     if let Some(def) = report.catalog.items.get(full_type)
                                         && def.item_type.as_deref().is_some_and(|raw| {
                                             ItemClass::from_item_type(raw) == ItemClass::KeyRing
@@ -295,7 +295,7 @@ fn java_hashmap_bucket(s: &str, cap_mask: usize) -> usize {
     ((h ^ (h >> 16)) as usize) & cap_mask
 }
 
-fn is_txt_file(path: &Path) -> bool {
+pub(crate) fn is_txt_file(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
