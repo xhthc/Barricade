@@ -1,7 +1,50 @@
 //! Statistics shared by character saves and 0x00A8 updates.
-use crate::packets::{PacketDecode, frame, packet_id, require};
+use crate::packets::{PacketDecode, PacketEncode, frame, packet_id, require};
 use crate::{GamePacketFrame, PacketReader, PacketWriter, ProtocolError};
 use barricade_core::OnlineId;
+
+/// `0x00a9` in BodyPartType ordinal order, excluding MAX.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerHealthPacket {
+    pub player_ref: i16,
+    pub health: [f32; 17],
+}
+
+impl PlayerHealthPacket {
+    pub(crate) const PAYLOAD_LEN: usize = 70;
+
+    fn validate(&self) -> Result<(), ProtocolError> {
+        require(
+            (0..1024).contains(&self.player_ref)
+                && self.health.iter().all(|v| (0.0..=100.0).contains(v)),
+            "player health",
+        )
+    }
+}
+
+impl PacketDecode for PlayerHealthPacket {
+    fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
+        let mut r = PacketReader::new(payload);
+        let player_ref = r.read_i16_be()?;
+        let health = super::read_floats(&mut r)?;
+        r.ensure_eof()?;
+        let packet = Self { player_ref, health };
+        packet.validate()?;
+        Ok(packet)
+    }
+}
+
+impl PacketEncode for PlayerHealthPacket {
+    fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
+        self.validate()?;
+        let mut w = PacketWriter::with_capacity(Self::PAYLOAD_LEN);
+        w.write_i16_be(self.player_ref);
+        for value in self.health {
+            w.write_f32_be(value);
+        }
+        Ok(frame(packet_id::PLAYER_HEALTH, w))
+    }
+}
 
 /// `0x00A8 PlayerStats` (S->C, exact 160 B payload):
 /// `CP (i16), Stats (24×f32 = 96B), Nutrition (5×f32 = 20B), f32 timeSinceLastSmoke, Main (38B)`.
@@ -15,6 +58,16 @@ pub struct PlayerStatsPacket {
     pub time_since_last_smoke: f32,
     /// `BodyDamage.HealthFromFoodTimer` (triggers vanilla "Well Fed" moodle when `> 0.0`).
     pub health_from_food_timer: f32,
+    pub catch_a_cold: f32,
+    pub has_a_cold: bool,
+    pub cold_strength: f32,
+    pub time_to_sneeze_or_cough: i32,
+    pub reduce_fake_infection: bool,
+    pub pain_reduction: f32,
+    pub cold_reduction: f32,
+    pub infection_time: f32,
+    pub infection_mortality_duration: f32,
+    pub cold_damage_stage: f32,
 }
 
 impl PlayerStatsPacket {
@@ -35,40 +88,50 @@ impl PlayerStatsPacket {
             nutrition: [1600.0, 0.0, 0.0, 0.0, 80.0],
             time_since_last_smoke: 0.0,
             health_from_food_timer: 0.0,
+            catch_a_cold: 0.0,
+            has_a_cold: false,
+            cold_strength: 0.0,
+            time_to_sneeze_or_cough: -1,
+            reduce_fake_infection: false,
+            pain_reduction: 0.0,
+            cold_reduction: 0.0,
+            infection_time: -1.0,
+            infection_mortality_duration: -1.0,
+            cold_damage_stage: 0.0,
         }
     }
 
     pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
-        require(self.online_id.0 >= 0, "player stats online ID")?;
-        require(self.time_since_last_smoke.is_finite(), "timeSinceLastSmoke")?;
         require(
-            self.health_from_food_timer.is_finite(),
-            "healthFromFoodTimer",
+            (0..1024).contains(&self.online_id.0),
+            "player stats online ID",
         )?;
         let mut w = PacketWriter::with_capacity(Self::PAYLOAD_LEN);
         w.write_i16_be(self.online_id.0);
-        for &v in &self.stats {
-            require(v.is_finite(), "player stat float")?;
-            w.write_f32_be(v);
-        }
-        for &v in &self.nutrition {
-            require(v.is_finite(), "player nutrition float")?;
-            w.write_f32_be(v);
-        }
-        w.write_f32_be(self.time_since_last_smoke);
-        // 38-byte BodyDamage Main defaults (04-player-state-sync.md).
-        w.write_f32_be(0.0); // catchACold
-        w.write_bool(false); // hasACold
-        w.write_f32_be(0.0); // coldStrength
-        w.write_i32_be(0); // timeToSneezeOrCough
-        w.write_bool(false); // reduceFakeInfection
-        w.write_f32_be(self.health_from_food_timer); // healthFromFoodTimer
-        w.write_f32_be(0.0); // painReduction
-        w.write_f32_be(0.0); // coldReduction
-        w.write_f32_be(-1.0); // infectionTime
-        w.write_f32_be(-1.0); // infectionMortalityDuration
-        w.write_f32_be(0.0); // coldDamageStage
+        super::floats(&mut w, &self.stats)?;
+        super::floats(&mut w, &self.nutrition)?;
+        super::floats(&mut w, &[self.time_since_last_smoke])?;
+        self.write_main(&mut w)?;
         Ok(frame(packet_id::PLAYER_STATS, w))
+    }
+
+    pub(super) fn write_main(&self, w: &mut PacketWriter) -> Result<(), ProtocolError> {
+        super::floats(w, &[self.catch_a_cold])?;
+        w.write_bool(self.has_a_cold);
+        super::floats(w, &[self.cold_strength])?;
+        w.write_i32_be(self.time_to_sneeze_or_cough);
+        w.write_bool(self.reduce_fake_infection);
+        super::floats(
+            w,
+            &[
+                self.health_from_food_timer,
+                self.pain_reduction,
+                self.cold_reduction,
+                self.infection_time,
+                self.infection_mortality_duration,
+                self.cold_damage_stage,
+            ],
+        )
     }
 }
 
@@ -76,30 +139,22 @@ impl PacketDecode for PlayerStatsPacket {
     fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
         let mut r = PacketReader::new(payload);
         let online_id = OnlineId(r.read_i16_be()?);
-        require(online_id.0 >= 0, "player stats online ID")?;
-        let mut stats = [0.0f32; 24];
-        for v in &mut stats {
-            *v = r.read_f32_be()?;
-            require(v.is_finite(), "player stat float")?;
-        }
-        let mut nutrition = [0.0f32; 5];
-        for v in &mut nutrition {
-            *v = r.read_f32_be()?;
-            require(v.is_finite(), "player nutrition float")?;
-        }
-        let time_since_last_smoke = r.read_f32_be()?;
-        require(time_since_last_smoke.is_finite(), "timeSinceLastSmoke")?;
-        // 38-byte BodyDamage Main block.
-        let _catch_cold = r.read_f32_be()?;
-        let _has_cold = r.read_bool()?;
-        let _cold_str = r.read_f32_be()?;
-        let _sneeze = r.read_i32_be()?;
-        let _reduce_fake = r.read_bool()?;
-        let health_from_food_timer = r.read_f32_be()?;
-        require(health_from_food_timer.is_finite(), "healthFromFoodTimer")?;
-        for _ in 0..5 {
-            require(r.read_f32_be()?.is_finite(), "body main float")?;
-        }
+        require((0..1024).contains(&online_id.0), "player stats online ID")?;
+        let stats = super::read_floats(&mut r)?;
+        let nutrition = super::read_floats(&mut r)?;
+        let [time_since_last_smoke, catch_a_cold] = super::read_floats(&mut r)?;
+        let has_a_cold = r.read_bool()?;
+        let [cold_strength] = super::read_floats(&mut r)?;
+        let time_to_sneeze_or_cough = r.read_i32_be()?;
+        let reduce_fake_infection = r.read_bool()?;
+        let [
+            health_from_food_timer,
+            pain_reduction,
+            cold_reduction,
+            infection_time,
+            infection_mortality_duration,
+            cold_damage_stage,
+        ] = super::read_floats(&mut r)?;
         r.ensure_eof()?;
         Ok(Self {
             online_id,
@@ -107,6 +162,16 @@ impl PacketDecode for PlayerStatsPacket {
             nutrition,
             time_since_last_smoke,
             health_from_food_timer,
+            catch_a_cold,
+            has_a_cold,
+            cold_strength,
+            time_to_sneeze_or_cough,
+            reduce_fake_infection,
+            pain_reduction,
+            cold_reduction,
+            infection_time,
+            infection_mortality_duration,
+            cold_damage_stage,
         })
     }
 }

@@ -1,0 +1,475 @@
+//! Server-authoritative combat. All timestamps are monotonic milliseconds supplied by the caller.
+use barricade_core::{OnlineId, PeerId, WorldPos};
+use barricade_formats::ItemClass;
+
+use crate::item_factory::ItemFactory;
+use crate::session::{PeerSession, SessionState};
+use crate::world::{ContainerKey, ItemId, ObjectKey, WorldError, WorldState, valid_pos};
+use crate::zombies::ZombieEntity;
+
+const MELEE_MS: u64 = 400;
+
+fn within(from: WorldPos, to: WorldPos, range: f32) -> bool {
+    valid_pos(from)
+        && valid_pos(to)
+        && from.z == to.z
+        && range.is_finite()
+        && (to.x - from.x).hypot(to.y - from.y) <= range
+}
+
+fn object_pos(key: ObjectKey) -> WorldPos {
+    WorldPos {
+        x: key.square.x as f32 + 0.5,
+        y: key.square.y as f32 + 0.5,
+        z: key.square.z,
+    }
+}
+
+fn live_pos(session: &PeerSession, world: &WorldState) -> Option<WorldPos> {
+    let player = world.player(session.online_id)?;
+    (session.state == SessionState::InWorld
+        && !session.character.dead
+        && player.peer_id == session.peer_id
+        && world.player_health(session.online_id)? > 0.0)
+        .then_some(player.pos)
+}
+
+/// Prepare once per discharge, validate each target, then commit only if the batch was accepted.
+#[derive(Debug)]
+pub(crate) struct Attack {
+    actor: OnlineId,
+    generation: u64,
+    origin: WorldPos,
+    weapon: Option<ItemId>,
+    max_range: f32,
+    door_damage: i32,
+    interval_ms: u64,
+    now_ms: u64,
+    safety: bool,
+    pub damage: f32,
+}
+
+impl Attack {
+    /// `None` represents an explicit bare-hands attack, never a failed item lookup.
+    pub(crate) fn prepare(
+        session: &PeerSession,
+        world: &WorldState,
+        items: &ItemFactory,
+        wielder: OnlineId,
+        weapon: Option<ItemId>,
+        now_ms: u64,
+    ) -> Option<Self> {
+        if session.online_id != wielder {
+            return None;
+        }
+        let origin = live_pos(session, world)?;
+        let mut attack = Self {
+            actor: wielder,
+            generation: session.session_generation,
+            origin,
+            weapon,
+            max_range: 1.0,
+            door_damage: 2,
+            interval_ms: MELEE_MS,
+            now_ms,
+            safety: session.safety_enabled,
+            damage: 0.1,
+        };
+        let full_type = match weapon {
+            Some(id) => world.get_item(id)?.full_type.as_str(),
+            None => "Base.BareHands",
+        };
+        if let Some(def) = items.catalog().get(full_type) {
+            let stats = def.typed_stats();
+            if stats.class != ItemClass::Weapon
+                || !stats.max_range.is_finite()
+                || stats.max_range < 0.0
+                || !(0.0..=200.0).contains(&stats.max_damage)
+            {
+                return None;
+            }
+            attack.max_range = stats.max_range;
+            attack.damage = stats.max_damage;
+            let prop = |name: &str| {
+                def.properties
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.as_str())
+            };
+            if let Some(raw) = prop("DoorDamage") {
+                attack.door_damage = raw.parse::<i32>().ok()?.saturating_mul(2);
+            }
+            if stats.max_ammo > 0
+                || stats.clip_size > 0
+                || prop("IsAimedFirearm").is_some_and(|s| s.eq_ignore_ascii_case("true"))
+            {
+                attack.interval_ms = if stats
+                    .fire_mode
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("Auto"))
+                {
+                    15
+                } else {
+                    150
+                };
+            }
+        } else if weapon.is_some() {
+            return None;
+        }
+        attack.ready(world, session).then_some(attack)
+    }
+
+    fn ready(&self, world: &WorldState, session: &PeerSession) -> bool {
+        if session.online_id != self.actor
+            || session.session_generation != self.generation
+            || session
+                .last_attack_ms
+                .is_some_and(|last| self.now_ms.saturating_sub(last) < self.interval_ms)
+        {
+            return false;
+        }
+        match self.weapon {
+            None => self.interval_ms == MELEE_MS,
+            Some(id) => {
+                session.character.primary_hand == Some(id)
+                    && world.get_item(id).is_some_and(|item| {
+                        item.condition > 0
+                            && item.location == ContainerKey::PlayerInventory(self.actor)
+                    })
+                    && (self.interval_ms == MELEE_MS || world.ammo(id) > 0)
+            }
+        }
+    }
+
+    pub(crate) fn in_range(&self, target: WorldPos) -> bool {
+        within(self.origin, target, self.max_range + 5.0)
+    }
+
+    pub(crate) fn can_hit_player(
+        &self,
+        world: &WorldState,
+        target: &PeerSession,
+        pvp: bool,
+        safety_system: bool,
+    ) -> bool {
+        pvp && target.online_id != self.actor
+            && !(safety_system && self.safety && target.safety_enabled)
+            && live_pos(target, world).is_some_and(|pos| self.in_range(pos))
+    }
+
+    /// `0x9a` always shatters an intact window; doors use the script's base damage at neutral strength.
+    pub(crate) fn object_damage(&self, world: &WorldState, key: ObjectKey) -> Option<i32> {
+        if !self.in_range(object_pos(key)) {
+            return None;
+        }
+        if let Some(win) = world.window_state(key) {
+            return (!win.destroyed && win.revision < u64::MAX).then_some(win.health);
+        }
+        let door = world.door_state(world.door_for_object(key.square, key.object_index)?)?;
+        (door.health > 0 && door.revision < u64::MAX && self.door_damage > 0)
+            .then_some(self.door_damage)
+    }
+
+    /// Consuming `self` prevents one call per pellet or target. Recheck equipment and cooldown.
+    pub(crate) fn commit(self, world: &mut WorldState, session: &mut PeerSession) -> bool {
+        if !self.ready(world, session) || live_pos(session, world) != Some(self.origin) {
+            return false;
+        }
+        if self.interval_ms != MELEE_MS
+            && let Some(id) = self.weapon
+            && world.set_ammo(id, world.ammo(id) - 1).is_err()
+        {
+            return false;
+        }
+        session.last_attack_ms = Some(self.now_ms);
+        true
+    }
+}
+
+/// The authority manager retires the entity and sends death exactly once on `Some(true)`.
+pub(crate) fn damage_zombie(zombie: &mut ZombieEntity, damage: f32) -> Option<bool> {
+    if zombie.health <= 0 || !(0.0..=200.0).contains(&damage) {
+        return None;
+    }
+    let amount = (damage * 1000.0).round() as i16;
+    zombie.health = (zombie.health - amount).max(0);
+    Some(zombie.health == 0)
+}
+
+fn can_hit(zombie: &ZombieEntity, sender: PeerId, target: WorldPos) -> bool {
+    zombie.health > 0 && zombie.owner_peer == Some(sender) && within(zombie.pos, target, 10.0)
+}
+
+/// `0x9f`: both the zombie and the bitten player must belong to the sending connection.
+pub(crate) fn bite(
+    world: &mut WorldState,
+    target: &mut PeerSession,
+    sender: PeerId,
+    zombie: &ZombieEntity,
+    defended: bool,
+    damage: f32,
+) -> Result<Option<i16>, WorldError> {
+    if target.peer_id != sender
+        || !live_pos(target, world).is_some_and(|pos| can_hit(zombie, sender, pos))
+    {
+        return Err(WorldError::InvalidDamage);
+    }
+    if defended {
+        return Ok(None);
+    }
+    target.take_damage(world, damage)
+}
+
+/// `0xa3` uses the server zombie's position, owner and strength.
+pub(crate) fn thump(
+    world: &mut WorldState,
+    sender: PeerId,
+    zombie: &ZombieEntity,
+    key: ObjectKey,
+    damage: i32,
+) -> Result<(), WorldError> {
+    if !can_hit(zombie, sender, object_pos(key)) {
+        return Err(WorldError::InvalidDamage);
+    }
+    world.damage_object(key, None, damage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::SessionManager;
+    use crate::tests::test_limiter;
+    use crate::world::DoorKey;
+    use crate::zombies::ZombieId;
+    use barricade_core::SquareCoord;
+
+    const ORIGIN: WorldPos = WorldPos {
+        x: 0.5,
+        y: 0.5,
+        z: 0,
+    };
+    const SQUARE: SquareCoord = SquareCoord { x: 0, y: 0, z: 0 };
+
+    fn player(world: &mut WorldState, peer: u64) -> PeerSession {
+        let mut sessions = SessionManager::new(2).unwrap();
+        let id = sessions
+            .admit_peer(
+                PeerId(peer),
+                "127.0.0.1:42".parse().unwrap(),
+                peer,
+                1400,
+                world.tick(),
+                test_limiter(),
+            )
+            .unwrap();
+        let mut session = sessions.remove_peer(PeerId(peer)).unwrap();
+        session.online_id = OnlineId(id.0 + peer as i16);
+        session.state = SessionState::InWorld;
+        assert!(world.spawn_player(
+            session.online_id,
+            session.peer_id,
+            format!("p{peer}"),
+            ORIGIN
+        ));
+        session
+    }
+
+    fn zombie(owner: PeerId) -> ZombieEntity {
+        ZombieEntity {
+            id: ZombieId(5),
+            pos: ORIGIN,
+            facing: 0.0,
+            outfit_id: 0,
+            health: 1000,
+            walk_type: 0,
+            state: 0,
+            target: None,
+            owner_peer: Some(owner),
+            last_auth_change_ms: 0,
+            last_motion_ms: 0,
+            motion_credit: 4.0,
+        }
+    }
+
+    #[test]
+    fn discharge_is_charged_once_after_validation_and_rate_is_per_player() {
+        let mut catalog = ItemFactory::fallback_catalog().unwrap();
+        catalog.ingest_script_str("module Base {
+            item Club { ItemType = base:weapon, MaxRange = 1.2, DoorDamage = 35, }
+            item SingleShot { ItemType = base:weapon, IsAimedFirearm = true, MaxRange = 18, FireMode = Single, }
+            item Rifle { ItemType = base:weapon, ClipSize = 10, MaxRange = 18, FireMode = Auto, }
+        }").unwrap();
+        let items = ItemFactory::from_catalog(catalog).unwrap();
+        for (name, interval) in [
+            ("Base.SingleShot", 150),
+            ("Base.Rifle", 15),
+            ("Base.Club", 400),
+        ] {
+            let mut world = WorldState::default();
+            let mut p = player(&mut world, 1);
+            let actor = p.online_id;
+            let id = world
+                .mint_item(name, 70, ContainerKey::PlayerInventory(actor))
+                .unwrap();
+            let prepare = |p: &PeerSession, world: &WorldState, now| {
+                Attack::prepare(p, world, &items, actor, Some(id), now)
+            };
+            assert!(prepare(&p, &world, 0).is_none());
+            p.character.primary_hand = Some(id);
+            assert!(Attack::prepare(&p, &world, &items, OnlineId(2), Some(id), 0).is_none());
+            let firearm = interval != 400;
+            if firearm {
+                assert!(prepare(&p, &world, 0).is_none());
+                world.set_ammo(id, 2).unwrap();
+            }
+            let attack = prepare(&p, &world, 0).unwrap();
+            if !firearm {
+                world.register_door(
+                    DoorKey {
+                        square: SQUARE,
+                        north: true,
+                    },
+                    false,
+                    false,
+                );
+                assert_eq!(
+                    attack.object_damage(
+                        &world,
+                        ObjectKey {
+                            square: SQUARE,
+                            object_index: 1
+                        }
+                    ),
+                    Some(70)
+                );
+            }
+            let edge = WorldPos {
+                x: if firearm { 23.5 } else { 6.7 },
+                ..ORIGIN
+            };
+            assert!(attack.in_range(edge));
+            assert!(!attack.in_range(WorldPos {
+                x: edge.x + 0.1,
+                ..edge
+            }));
+            for x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                assert!(!attack.in_range(WorldPos { x, ..ORIGIN }));
+            }
+            assert!(!attack.in_range(WorldPos { z: 1, ..ORIGIN }));
+            assert_eq!(world.ammo(id), if firearm { 2 } else { 0 });
+            let stale = prepare(&p, &world, 0).unwrap();
+            p.character.primary_hand = None;
+            assert!(!stale.commit(&mut world, &mut p));
+            p.character.primary_hand = Some(id);
+            let replay = prepare(&p, &world, 0).unwrap();
+            assert!(attack.commit(&mut world, &mut p));
+            assert!(!replay.commit(&mut world, &mut p));
+            assert_eq!(world.ammo(id), u16::from(firearm));
+            assert!(prepare(&p, &world, interval - 1).is_none());
+            assert!(
+                prepare(&p, &world, interval)
+                    .unwrap()
+                    .commit(&mut world, &mut p)
+            );
+            assert_eq!(world.ammo(id), 0);
+            assert!(prepare(&p, &world, 0).is_none());
+            assert_eq!(prepare(&p, &world, 2 * interval).is_none(), firearm);
+        }
+    }
+
+    #[test]
+    fn weapon_owner_safety_and_known_object_are_required() {
+        let items = ItemFactory::fallback_minimal().unwrap();
+        let mut world = WorldState::default();
+        let mut p = player(&mut world, 1);
+        let mut target = player(&mut world, 2);
+        let actor = p.online_id;
+        let foreign = world
+            .mint_item(
+                "Base.Axe",
+                90,
+                ContainerKey::PlayerInventory(target.online_id),
+            )
+            .unwrap();
+        let broken = world
+            .mint_item("Base.Axe", 0, ContainerKey::PlayerInventory(actor))
+            .unwrap();
+        let food = world
+            .mint_item("Base.Apple", 50, ContainerKey::PlayerInventory(actor))
+            .unwrap();
+        for weapon in [foreign, broken, food] {
+            p.character.primary_hand = Some(weapon);
+            assert!(Attack::prepare(&p, &world, &items, actor, Some(weapon), 0).is_none());
+        }
+        p.character.primary_hand = None;
+        let attack = Attack::prepare(&p, &world, &items, actor, None, 0).unwrap();
+        assert!(!attack.can_hit_player(&world, &target, true, true));
+        assert!(!attack.can_hit_player(&world, &p, true, false));
+        target.safety_enabled = false;
+        assert!(!attack.can_hit_player(&world, &target, false, true));
+        assert!(attack.can_hit_player(&world, &target, true, true));
+        let key = ObjectKey {
+            square: SQUARE,
+            object_index: 1,
+        };
+        assert_eq!(attack.object_damage(&world, key), None);
+        world.register_window(key, false, true);
+        let damage = attack.object_damage(&world, key).unwrap();
+        world.damage_object(key, Some(actor), damage).unwrap();
+        assert!(world.window_state(key).unwrap().destroyed);
+        assert_eq!(attack.object_damage(&world, key), None);
+        let door = DoorKey {
+            square: SQUARE,
+            north: false,
+        };
+        world.register_door(door, false, true);
+        let key = ObjectKey {
+            object_index: 2,
+            ..key
+        };
+        assert_eq!(attack.object_damage(&world, key), Some(2));
+        let body = target.take_damage(&mut world, 120.0).unwrap().unwrap();
+        assert!(target.character.dead);
+        assert_eq!(
+            world.corpse(body).unwrap().former_online_id,
+            target.online_id.0
+        );
+        assert!(!attack.can_hit_player(&world, &target, true, true));
+    }
+
+    #[test]
+    fn zombie_requires_current_owner_live_target_and_finite_short_distance() {
+        let mut world = WorldState::default();
+        let mut p = player(&mut world, 1);
+        let peer = p.peer_id;
+        let mut z = zombie(peer);
+        let key = ObjectKey {
+            square: SQUARE,
+            object_index: 2,
+        };
+        world.register_window(key, true, false);
+        for (owner, x) in [(PeerId(2), 1.0), (peer, 10.51), (peer, f32::NAN)] {
+            z.owner_peer = Some(owner);
+            z.pos.x = x;
+            assert!(thump(&mut world, peer, &z, key, 1).is_err());
+            assert!(bite(&mut world, &mut p, peer, &z, false, 10.0).is_err());
+        }
+        z.pos.x = 10.5;
+        assert_eq!(world.window_state(key).unwrap().health, 50);
+        thump(&mut world, peer, &z, key, 1).unwrap();
+        assert_eq!(world.window_state(key).unwrap().health, 49);
+        bite(&mut world, &mut p, peer, &z, true, 10.0).unwrap();
+        assert_eq!(world.player_health(p.online_id), Some(100.0));
+        bite(&mut world, &mut p, peer, &z, false, 10.0).unwrap();
+        assert_eq!(world.player_health(p.online_id), Some(90.0));
+        for invalid in [f32::NAN, f32::INFINITY, -1.0, 201.0] {
+            assert_eq!(damage_zombie(&mut z, invalid), None);
+        }
+        assert_eq!(damage_zombie(&mut z, 0.25), Some(false));
+        assert_eq!(z.health, 750);
+        assert_eq!(damage_zombie(&mut z, 1.5), Some(true));
+        assert_eq!(z.health, 0);
+        assert_eq!(damage_zombie(&mut z, 1.0), None);
+        assert!(thump(&mut world, peer, &z, key, 1).is_err());
+    }
+}

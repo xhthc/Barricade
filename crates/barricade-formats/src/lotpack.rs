@@ -224,7 +224,7 @@ impl LotPackIndex {
     }
 
     /// Returns the raw RLE byte record for chunk `(local_cx, local_cy)` inside `lotpack_bytes`.
-    pub fn chunk_slice<'a>(
+    fn chunk_slice<'a>(
         &self,
         lotpack_bytes: &'a [u8],
         local_cx: u8,
@@ -354,7 +354,6 @@ impl LotChunkTiles {
     /// Returns `true` when chunk-local square `(lx, ly, z)` is outside any `.lotheader` room,
     /// has a resolved `solidfloor` tile, and contains no solid, wall, door, window, tree, or
     /// water obstacle in `tile_defs`.
-    // korsai-ignore[unwired-code]: additive M3 public API exported for Sprint 9 zombie spawn walkability checks
     #[must_use]
     pub fn is_outdoor_walkable(
         &self,

@@ -4,17 +4,18 @@ use barricade_core::SquareCoord;
 use bytes::Bytes;
 
 use super::{
-    ItemWireSpec, MAX_ITEM_BLOB_BYTES, MIN_EXTRA_DATA_BYTES, encode_inventory_item, frame,
-    packet_id, require,
+    ItemWireSpec, MAX_ITEM_BLOB_BYTES, MAX_ITEMS, MIN_EXTRA_DATA_BYTES, PacketDecode,
+    encode_inventory_item, frame, packet_id, read_tile, require, write_tile,
 };
 use crate::codec::check_limit;
 use crate::{GamePacketFrame, PacketReader, PacketWriter, ProtocolError};
 
 const MAX_ADD_BYTES: usize = 65536;
 const MAX_REMOVE_BYTES: usize = 4096;
-const MAX_ITEMS: usize = 1024;
 const MAX_FLOOR_EXTRA_SQUARES: usize = 127;
 const MAX_EXTRA_STR: usize = 128;
+const MAX_TRANSFERS: usize = 64;
+const MAX_TRANSACTION_BYTES: usize = 4096;
 
 /// Build `42.23.0` `zombie.network.fields.ContainerID` (`ContainerType` ordinals `0x00..=0x09`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -38,6 +39,19 @@ pub enum ContainerId {
         square: SquareCoord,
         object_index: i16,
         container_index: i16,
+    },
+    /// Tag `0x05`: a bag in a vehicle part.
+    ObjectInVehicle {
+        square: SquareCoord,
+        vehicle_id: i16,
+        part_index: i16,
+        world_item_id: i32,
+    },
+    /// Tag `0x06`: a vehicle part's own inventory.
+    Vehicle {
+        square: SquareCoord,
+        vehicle_id: i16,
+        part_index: i16,
     },
     /// Tag `0x07`: `PlayerInventory` (`player_id: i16`, 3 B).
     PlayerInventory(i16),
@@ -80,11 +94,27 @@ impl ContainerId {
                 object_index,
                 container_index,
             } => SquareCoord::is_valid_z(square.z) && *object_index >= 0 && *container_index >= 0,
-            Self::PlayerInventory(id) => *id >= 0,
+            Self::ObjectInVehicle {
+                square,
+                vehicle_id,
+                part_index,
+                world_item_id,
+            } => {
+                SquareCoord::is_valid_z(square.z)
+                    && *vehicle_id >= 0
+                    && *part_index >= 0
+                    && *world_item_id > 0
+            }
+            Self::Vehicle {
+                square,
+                vehicle_id,
+                part_index,
+            } => SquareCoord::is_valid_z(square.z) && *vehicle_id >= 0 && *part_index >= 0,
+            Self::PlayerInventory(id) => (0..1024).contains(id),
             Self::InventoryContainer {
                 player_id,
                 container_item_id,
-            } => *player_id >= 0 && *container_item_id > 0,
+            } => (0..1024).contains(player_id) && *container_item_id > 0,
             Self::Floor {
                 square,
                 extra_squares,
@@ -107,13 +137,6 @@ impl ContainerId {
     }
 
     pub(super) fn read_kind(kind: u8, r: &mut PacketReader<'_>) -> Result<Self, ProtocolError> {
-        let read_tile = |r: &mut PacketReader<'_>| -> Result<SquareCoord, ProtocolError> {
-            Ok(SquareCoord {
-                x: r.read_i32_be()?,
-                y: r.read_i32_be()?,
-                z: r.read_i8()?,
-            })
-        };
         let container = match kind {
             0 => Self::Undefined,
             1 => {
@@ -145,6 +168,17 @@ impl ContainerId {
                     container_index: r.read_i16_be()?,
                 }
             }
+            5 => Self::ObjectInVehicle {
+                square: read_tile(r)?,
+                vehicle_id: r.read_i16_be()?,
+                part_index: r.read_i16_be()?,
+                world_item_id: r.read_i32_be()?,
+            },
+            6 => Self::Vehicle {
+                square: read_tile(r)?,
+                vehicle_id: r.read_i16_be()?,
+                part_index: r.read_i16_be()?,
+            },
             7 => Self::PlayerInventory(r.read_i16_be()?),
             8 => Self::InventoryContainer {
                 player_id: r.read_i16_be()?,
@@ -172,16 +206,11 @@ impl ContainerId {
 
     pub(super) fn write(&self, w: &mut PacketWriter) -> Result<(), ProtocolError> {
         self.validate()?;
-        let write_tile = |w: &mut PacketWriter, square: SquareCoord| {
-            w.write_i32_be(square.x);
-            w.write_i32_be(square.y);
-            w.write_i8(square.z);
-        };
         match self {
             Self::Undefined => w.write_u8(0),
             Self::DeadBody { square, index } => {
                 w.write_u8(1);
-                write_tile(w, *square);
+                write_tile(w, *square)?;
                 w.write_i16_be(*index);
             }
             Self::WorldObject {
@@ -189,7 +218,7 @@ impl ContainerId {
                 world_item_id,
             } => {
                 w.write_u8(2);
-                write_tile(w, *square);
+                write_tile(w, *square)?;
                 w.write_i32_be(*world_item_id);
             }
             Self::IsoObject {
@@ -197,7 +226,7 @@ impl ContainerId {
                 object_index,
             } => {
                 w.write_u8(3);
-                write_tile(w, *square);
+                write_tile(w, *square)?;
                 w.write_i16_be(*object_index);
             }
             Self::ObjectContainer {
@@ -206,9 +235,31 @@ impl ContainerId {
                 container_index,
             } => {
                 w.write_u8(4);
-                write_tile(w, *square);
+                write_tile(w, *square)?;
                 w.write_i16_be(*object_index);
                 w.write_i16_be(*container_index);
+            }
+            Self::ObjectInVehicle {
+                square,
+                vehicle_id,
+                part_index,
+                world_item_id,
+            } => {
+                w.write_u8(5);
+                write_tile(w, *square)?;
+                w.write_i16_be(*vehicle_id);
+                w.write_i16_be(*part_index);
+                w.write_i32_be(*world_item_id);
+            }
+            Self::Vehicle {
+                square,
+                vehicle_id,
+                part_index,
+            } => {
+                w.write_u8(6);
+                write_tile(w, *square)?;
+                w.write_i16_be(*vehicle_id);
+                w.write_i16_be(*part_index);
             }
             Self::PlayerInventory(id) => {
                 w.write_u8(7);
@@ -227,7 +278,7 @@ impl ContainerId {
                 extra_squares,
             } => {
                 w.write_u8(9);
-                write_tile(w, *square);
+                write_tile(w, *square)?;
                 w.write_u8(extra_squares.len() as u8);
                 for &(x, y) in extra_squares {
                     w.write_i32_be(x);
@@ -251,9 +302,7 @@ impl RequestItemsForContainerPacket {
             self.player_id >= 0
                 && !matches!(
                     self.container,
-                    ContainerId::Undefined
-                        | ContainerId::PlayerInventory(_)
-                        | ContainerId::InventoryContainer { .. }
+                    ContainerId::Undefined | ContainerId::PlayerInventory(_)
                 ),
             "container request",
         )?;
@@ -293,6 +342,15 @@ pub struct ItemTransfer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ItemTransactionPacket {
     Request(ItemTransfer),
+    RequestBatch(Vec<ItemTransfer>),
+    AcceptBatch {
+        transfers: Vec<ItemTransfer>,
+        duration_ms: i64,
+    },
+    DoneBatch {
+        transfers: Vec<ItemTransfer>,
+        duration_ms: i64,
+    },
     Accept {
         transfer: ItemTransfer,
         duration_ms: i64,
@@ -309,7 +367,7 @@ pub enum ItemTransactionPacket {
 
 impl ItemTransfer {
     fn validate(&self, request: bool) -> Result<(), ProtocolError> {
-        require(self.player_id >= 0, "transaction player")?;
+        require((0..1024).contains(&self.player_id), "transaction player")?;
         require(!request || self.player_id < 4, "transaction slot")?;
         if self.item_id == -1 {
             require(
@@ -327,33 +385,57 @@ impl ItemTransfer {
     }
 }
 
-impl ItemTransactionPacket {
+/// A lossless transaction, including options shared by every entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemTransactionBatch {
+    pub packet: ItemTransactionPacket,
+    pub extra: Option<String>,
+    pub direction: Option<u8>,
+    pub offsets: Option<[f32; 3]>,
+}
+
+impl ItemTransactionBatch {
     pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
+        use ItemTransactionPacket::*;
+        check_limit("transaction", payload.len(), MAX_TRANSACTION_BYTES)?;
         let mut r = PacketReader::new(payload);
         let transaction_id = r.read_u8()?;
         let tag = r.read_u8()?;
         if tag == 0 {
             r.ensure_eof()?;
-            return Ok(Self::Reject { transaction_id });
+            return Ok(Self {
+                packet: Reject { transaction_id },
+                extra: None,
+                direction: None,
+                offsets: None,
+            });
         }
+        require(tag <= 3, "transaction state")?;
         let player_id = r.read_i16_be()?;
-        require(r.read_u32_be()? == 1, "transaction flags or missing item")?;
-        let transfer = ItemTransfer {
-            transaction_id,
-            player_id,
-            item_id: r.read_i32_be()?,
-            source: ContainerId::read(&mut r)?,
-            destination: ContainerId::read(&mut r)?,
-        };
-        transfer.validate(tag == 1)?;
+        let count = r.read_u32_be()? as usize;
+        require(
+            (1..=MAX_TRANSFERS).contains(&count) && count <= r.remaining() / 6,
+            "transaction count",
+        )?;
+        let mut transfers = Vec::with_capacity(count);
+        for _ in 0..count {
+            let transfer = ItemTransfer {
+                transaction_id,
+                player_id,
+                item_id: r.read_i32_be()?,
+                source: ContainerId::read(&mut r)?,
+                destination: ContainerId::read(&mut r)?,
+            };
+            transfer.validate(tag == 1)?;
+            transfers.push(transfer);
+        }
         let flags = r.read_u8()?;
         require(flags & !0x0F == 0, "transaction state or result")?;
-        if flags & 0x01 != 0 {
-            let _extra = r.read_string_limited(MAX_EXTRA_STR)?;
-        }
-        if flags & 0x02 != 0 {
-            require(r.read_u8()? <= 7, "transaction direction")?;
-        }
+        let extra = (flags & 1 != 0)
+            .then(|| r.read_string_limited(MAX_EXTRA_STR))
+            .transpose()?;
+        let direction = (flags & 2 != 0).then(|| r.read_u8()).transpose()?;
+        require(direction.is_none_or(|v| v <= 7), "transaction direction")?;
         let duration_ms = if flags & 0x04 != 0 {
             let ms = r.read_i64_be()?;
             require(ms >= 0, "transaction duration")?;
@@ -361,64 +443,146 @@ impl ItemTransactionPacket {
         } else {
             None
         };
-        if flags & 0x08 != 0 {
-            for _ in 0..3 {
-                require(r.read_f32_be()?.is_finite(), "transaction offset")?;
-            }
-        }
-        let packet = match (tag, duration_ms) {
-            (1, None) => Self::Request(transfer),
-            (2, Some(duration_ms)) => Self::Accept {
+        let offsets = if flags & 8 != 0 {
+            let values = [r.read_f32_be()?, r.read_f32_be()?, r.read_f32_be()?];
+            require(values.into_iter().all(f32::is_finite), "transaction offset")?;
+            Some(values)
+        } else {
+            None
+        };
+        r.ensure_eof()?;
+        let single = if count == 1 { transfers.pop() } else { None };
+        let packet = match (tag, duration_ms, single) {
+            (1, None, Some(transfer)) => Request(transfer),
+            (2, Some(duration_ms), Some(transfer)) => Accept {
                 transfer,
                 duration_ms,
             },
-            (3, Some(duration_ms)) => Self::Done {
+            (3, Some(duration_ms), Some(transfer)) => Done {
                 transfer,
+                duration_ms,
+            },
+            (1, None, None) => RequestBatch(transfers),
+            (2, Some(duration_ms), None) => AcceptBatch {
+                transfers,
+                duration_ms,
+            },
+            (3, Some(duration_ms), None) => DoneBatch {
+                transfers,
                 duration_ms,
             },
             _ => return Err(ProtocolError::InvalidField("transaction state or result")),
         };
-        r.ensure_eof()?;
-        Ok(packet)
+        Ok(Self {
+            packet,
+            extra,
+            direction,
+            offsets,
+        })
     }
 
     pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
+        self.packet
+            .encode_options(self.extra.as_deref(), self.direction, self.offsets)
+    }
+}
+
+impl PacketDecode for ItemTransactionPacket {
+    fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
+        Ok(ItemTransactionBatch::decode(payload)?.packet)
+    }
+}
+
+impl ItemTransactionPacket {
+    pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
+        self.encode_options(None, None, None)
+    }
+
+    fn encode_options(
+        &self,
+        extra: Option<&str>,
+        direction: Option<u8>,
+        offsets: Option<[f32; 3]>,
+    ) -> Result<GamePacketFrame, ProtocolError> {
         let mut w = PacketWriter::new();
-        let (tag, transfer, duration) = match self {
-            Self::Request(transfer) => (1, transfer, None),
+        let (tag, transfers, duration) = match self {
+            Self::Request(transfer) => (1, std::slice::from_ref(transfer), None),
+            Self::RequestBatch(transfers) => (1, transfers.as_slice(), None),
+            Self::AcceptBatch {
+                transfers,
+                duration_ms,
+            } => (2, transfers.as_slice(), Some(*duration_ms)),
+            Self::DoneBatch {
+                transfers,
+                duration_ms,
+            } => (3, transfers.as_slice(), Some(*duration_ms)),
             Self::Accept {
                 transfer,
                 duration_ms,
-            } => (2, transfer, Some(*duration_ms)),
+            } => (2, std::slice::from_ref(transfer), Some(*duration_ms)),
             Self::Done {
                 transfer,
                 duration_ms,
-            } => (3, transfer, Some(*duration_ms)),
+            } => (3, std::slice::from_ref(transfer), Some(*duration_ms)),
             Self::Reject { transaction_id } => {
+                require(
+                    extra.is_none() && direction.is_none() && offsets.is_none(),
+                    "reject options",
+                )?;
                 w.write_bytes(&[*transaction_id, 0]);
                 return Ok(frame(packet_id::ITEM_TRANSACTION, w));
             }
         };
-        transfer.validate(tag == 1)?;
-        w.write_u8(transfer.transaction_id);
+        check_limit("transaction count", transfers.len(), MAX_TRANSFERS)?;
+        let first = transfers
+            .first()
+            .ok_or(ProtocolError::InvalidField("transaction count"))?;
+        w.write_u8(first.transaction_id);
         w.write_u8(tag);
-        w.write_i16_be(transfer.player_id);
-        w.write_u32_be(1);
-        w.write_i32_be(transfer.item_id);
-        transfer.source.write(&mut w)?;
-        transfer.destination.write(&mut w)?;
+        w.write_i16_be(first.player_id);
+        w.write_u32_be(transfers.len() as u32);
+        for transfer in transfers {
+            transfer.validate(tag == 1)?;
+            require(
+                transfer.player_id == first.player_id
+                    && transfer.transaction_id == first.transaction_id,
+                "transaction identity",
+            )?;
+            w.write_i32_be(transfer.item_id);
+            transfer.source.write(&mut w)?;
+            transfer.destination.write(&mut w)?;
+            check_limit("transaction", w.len(), MAX_TRANSACTION_BYTES)?;
+        }
+        w.write_u8(
+            u8::from(extra.is_some())
+                | (u8::from(direction.is_some()) << 1)
+                | (u8::from(duration.is_some()) << 2)
+                | (u8::from(offsets.is_some()) << 3),
+        );
+        if let Some(value) = extra {
+            check_limit("transaction extra", value.len(), MAX_EXTRA_STR)?;
+            w.write_pz_string_i16(value)?;
+        }
+        if let Some(value) = direction {
+            require(value <= 7, "transaction direction")?;
+            w.write_u8(value);
+        }
         if let Some(duration) = duration {
             require(duration >= 0, "transaction duration")?;
-            w.write_u8(4);
             w.write_i64_be(duration);
-        } else {
-            w.write_u8(0);
         }
+        if let Some(values) = offsets {
+            for value in values {
+                require(value.is_finite(), "transaction offset")?;
+                w.write_f32_be(value);
+            }
+        }
+        check_limit("transaction", w.len(), MAX_TRANSACTION_BYTES)?;
         Ok(frame(packet_id::ITEM_TRANSACTION, w))
     }
 }
 
-pub(super) fn read_ids(r: &mut PacketReader<'_>, count: usize) -> Result<Vec<i32>, ProtocolError> {
+fn read_ids(r: &mut PacketReader<'_>, count: usize) -> Result<Vec<i32>, ProtocolError> {
     check_limit("item IDs", count, MAX_ITEMS)?;
     require(count <= r.remaining() / 4, "item ID count")?;
     let mut ids = Vec::with_capacity(count);
@@ -430,7 +594,7 @@ pub(super) fn read_ids(r: &mut PacketReader<'_>, count: usize) -> Result<Vec<i32
     Ok(ids)
 }
 
-pub(super) fn write_ids(w: &mut PacketWriter, ids: &[i32]) -> Result<(), ProtocolError> {
+fn write_ids(w: &mut PacketWriter, ids: &[i32]) -> Result<(), ProtocolError> {
     for &id in ids {
         require(id > 0, "item ID")?;
         w.write_i32_be(id);
@@ -438,14 +602,18 @@ pub(super) fn write_ids(w: &mut PacketWriter, ids: &[i32]) -> Result<(), Protoco
     Ok(())
 }
 
+/// `0x0080` inherits the entire `0x007e` layout, including the container prefix.
+pub type SyncItemDeletePacket = ItemRemovalPacket<true>;
+pub type RemoveInventoryItemFromContainerPacket = ItemRemovalPacket<false>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoveInventoryItemFromContainerPacket {
+pub struct ItemRemovalPacket<const DELETE: bool> {
     pub container: ContainerId,
     pub item_ids: Vec<i32>,
 }
 
-impl RemoveInventoryItemFromContainerPacket {
-    pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
+impl<const DELETE: bool> PacketDecode for ItemRemovalPacket<DELETE> {
+    fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
         check_limit("remove inventory", payload.len(), MAX_REMOVE_BYTES)?;
         let mut r = PacketReader::new(payload);
         let container = ContainerId::read(&mut r)?;
@@ -460,7 +628,9 @@ impl RemoveInventoryItemFromContainerPacket {
             item_ids,
         })
     }
+}
 
+impl<const DELETE: bool> ItemRemovalPacket<DELETE> {
     pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
         let mut w = PacketWriter::new();
         self.container.write(&mut w)?;
@@ -472,7 +642,12 @@ impl RemoveInventoryItemFromContainerPacket {
         )?;
         w.write_u16_be(self.item_ids.len() as u16);
         write_ids(&mut w, &self.item_ids)?;
-        Ok(frame(packet_id::REMOVE_INVENTORY_ITEM_FROM_CONTAINER, w))
+        let id = if DELETE {
+            packet_id::SYNC_ITEM_DELETE
+        } else {
+            packet_id::REMOVE_INVENTORY_ITEM_FROM_CONTAINER
+        };
+        Ok(frame(id, w))
     }
 }
 
@@ -492,6 +667,10 @@ pub struct InventoryItem {
 }
 
 impl InventoryItem {
+    pub(super) fn stack_count(&self) -> usize {
+        1 + self.stack_ids.len()
+    }
+
     /// HandWeapon.load reads its own 32-bit property mask after InventoryItem.
     pub fn hand_weapon(item_id: i32, registry_id: i16, condition: Option<u8>) -> Self {
         Self::minimal(item_id, registry_id, condition, true)
@@ -567,7 +746,7 @@ impl InventoryItem {
         }
     }
 
-    fn read(r: &mut PacketReader<'_>) -> Result<Self, ProtocolError> {
+    pub(super) fn read(r: &mut PacketReader<'_>) -> Result<Self, ProtocolError> {
         let stack_count = r.read_u32_be()? as usize;
         require((1..=MAX_ITEMS).contains(&stack_count), "item stack count")?;
         let mut item = PacketReader::new(r.read_bytes_u32_be()?);
@@ -628,7 +807,7 @@ impl InventoryItem {
         })
     }
 
-    fn write(&self, w: &mut PacketWriter) -> Result<(), ProtocolError> {
+    pub(super) fn write(&self, w: &mut PacketWriter) -> Result<(), ProtocolError> {
         require(self.item_id > 0 && self.registry_id >= 0, "item IDs")?;
         check_limit("stack IDs", self.stack_ids.len(), MAX_ITEMS - 1)?;
         let size = 8
@@ -640,7 +819,7 @@ impl InventoryItem {
             w.len() + 8 + size + self.stack_ids.len() * 4,
             MAX_ADD_BYTES,
         )?;
-        w.write_u32_be(1 + self.stack_ids.len() as u32);
+        w.write_u32_be(self.stack_count() as u32);
         w.write_u32_be(size as u32);
         w.write_i16_be(self.registry_id);
         w.write_u8(0xff);
@@ -664,8 +843,8 @@ pub struct AddInventoryItemToContainerPacket {
     pub items: Vec<InventoryItem>,
 }
 
-impl AddInventoryItemToContainerPacket {
-    pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
+impl PacketDecode for AddInventoryItemToContainerPacket {
+    fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
         check_limit("add inventory", payload.len(), MAX_ADD_BYTES)?;
         let mut r = PacketReader::new(payload);
         let container = match r.read_u8()? {
@@ -682,7 +861,9 @@ impl AddInventoryItemToContainerPacket {
         r.ensure_eof()?;
         Ok(Self { container, items })
     }
+}
 
+impl AddInventoryItemToContainerPacket {
     pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
         require(!self.items.is_empty(), "item entry count")?;
         check_limit("item entries", self.items.len(), MAX_ITEMS)?;
@@ -1087,6 +1268,98 @@ mod tests {
             }
             .encode()
             .is_err()
+        );
+    }
+
+    #[test]
+    fn batch_tags_and_shared_optional_fields_match_transaction_write() {
+        // Two entries, one trailing flags byte: string + direction + xyz.
+        let body = crate::tests::hex(
+            "0901000000000002\
+            00000011050000000a0000001400000700030000002208000000000033\
+            00000012060000000a000000140000070003070000\
+            0b000161053f8000004000000000000000",
+        );
+        let batch = check(&body, ItemTransactionBatch::decode);
+        assert_eq!(batch.encode().unwrap().payload.as_ref(), body);
+        assert_eq!(batch.offsets, Some([1.0, 2.0, 0.0]));
+        assert_eq!(batch.direction, Some(5));
+        let ItemTransactionPacket::RequestBatch(entries) = batch.packet else {
+            panic!("expected batch")
+        };
+        assert_eq!(entries.len(), 2);
+        assert!(matches!(
+            entries[0].source,
+            ContainerId::ObjectInVehicle {
+                vehicle_id: 7,
+                part_index: 3,
+                world_item_id: 34,
+                ..
+            }
+        ));
+        assert!(matches!(
+            entries[0].destination,
+            ContainerId::InventoryContainer {
+                player_id: 0,
+                container_item_id: 51
+            }
+        ));
+        assert!(matches!(
+            entries[1].source,
+            ContainerId::Vehicle {
+                vehicle_id: 7,
+                part_index: 3,
+                ..
+            }
+        ));
+        for packet in [
+            ItemTransactionPacket::AcceptBatch {
+                transfers: entries.clone(),
+                duration_ms: 999,
+            },
+            ItemTransactionPacket::DoneBatch {
+                transfers: entries,
+                duration_ms: 999,
+            },
+        ] {
+            let frame = packet.encode().unwrap();
+            assert_eq!(check(&frame.payload, ItemTransactionPacket::decode), packet);
+        }
+    }
+
+    #[test]
+    fn bounded_transaction_count_and_identity() {
+        for n in [0, 1, 2, 63, 64, 65] {
+            let mut raw = vec![9, 1, 0, 1, 0, 0, 0, n];
+            for id in 1..=n {
+                raw.extend([0, 0, 0, id, 7, 0, 1, 7, 0, 2]);
+            }
+            raw.push(0);
+            let packet = ItemTransactionPacket::decode(&raw);
+            if (1..=64).contains(&n) {
+                assert_eq!(packet.unwrap().encode().unwrap().payload.as_ref(), raw);
+            } else {
+                assert!(packet.is_err());
+            }
+        }
+        let transfer = ItemTransfer {
+            transaction_id: 1,
+            player_id: 0,
+            item_id: 1,
+            source: ContainerId::PlayerInventory(0),
+            destination: ContainerId::Undefined,
+        };
+        let mut other = transfer.clone();
+        other.transaction_id = 2;
+        assert!(
+            ItemTransactionPacket::RequestBatch(vec![transfer, other])
+                .encode()
+                .is_err()
+        );
+        assert!(
+            ItemTransactionPacket::RequestBatch(Vec::new())
+                .encode()
+                .is_err()
         );
     }
 

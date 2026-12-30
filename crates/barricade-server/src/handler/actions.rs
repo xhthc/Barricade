@@ -4,6 +4,7 @@ use barricade_protocol::packets::*;
 use std::time::{Duration, Instant};
 use tracing::debug;
 
+use super::player_sync::player_relevant;
 use super::{
     DispatchError, PendingTimedAction, ProtocolHandler, ServerCommand, can_access, door_sync, game,
     within_reach,
@@ -50,6 +51,7 @@ impl ProtocolHandler {
     ) -> Result<(), ProtocolError> {
         let active = sessions.get(action.peer).is_some_and(|s| {
             s.state == SessionState::InWorld
+                && !s.character.dead
                 && s.online_id == action.online_id
                 && s.session_generation == action.session_generation
         });
@@ -81,6 +83,7 @@ impl ProtocolHandler {
             Ok(())
         };
 
+        let relevant = |s: &&PeerSession| player_relevant(world, s.online_id, action.online_id);
         match action.kind {
             ScheduledActionKind::OpenCloseWindow { key } => {
                 let Ok((win, notify)) = world.toggle_window(key, action.online_id) else {
@@ -175,7 +178,7 @@ impl ProtocolHandler {
                 let equip_frame = self
                     .build_equip_sync(action.online_id, new_primary, new_secondary, world)?
                     .encode()?;
-                for s in sessions.in_world() {
+                for s in sessions.in_world().filter(relevant) {
                     out.push(game(s.peer_id, equip_frame.clone()));
                 }
                 send_done(out)
@@ -212,13 +215,13 @@ impl ProtocolHandler {
                     let eq = self
                         .build_equip_sync(action.online_id, primary, secondary, world)?
                         .encode()?;
-                    for s in sessions.in_world() {
+                    for s in sessions.in_world().filter(relevant) {
                         out.push(game(s.peer_id, eq.clone()));
                     }
                 }
                 if clothing_changed && let Some(pkt) = clothing_pkt {
                     let cf = pkt.encode()?;
-                    for s in sessions.in_world() {
+                    for s in sessions.in_world().filter(relevant) {
                         out.push(game(s.peer_id, cf.clone()));
                     }
                 }
@@ -246,7 +249,7 @@ impl ProtocolHandler {
                     build_sync_clothing_packet(sess)
                 };
                 let cf = clothing_pkt.encode()?;
-                for s in sessions.in_world() {
+                for s in sessions.in_world().filter(relevant) {
                     out.push(game(s.peer_id, cf.clone()));
                 }
                 send_done(out)
@@ -279,14 +282,7 @@ impl ProtocolHandler {
                         return Ok(());
                     };
                     let hunger_delta = (stats.hunger_change / 100.0) * eaten_frac;
-                    sess.character.hunger = (sess.character.hunger + hunger_delta).clamp(0.0, 1.0);
-                    if hunger_delta < 0.0 && sess.character.hunger <= 0.15 {
-                        // Vanilla Build 42 drives the "Well Fed" moodle via BodyDamage.HealthFromFoodTimer.
-                        let fullness_bonus = (-hunger_delta * 12_000.0).max(600.0);
-                        sess.character.health_from_food_timer =
-                            (sess.character.health_from_food_timer + fullness_bonus)
-                                .clamp(0.0, 4_800.0);
-                    }
+                    sess.character.eat(hunger_delta);
                     sess.character.thirst = (sess.character.thirst
                         + (stats.thirst_change / 100.0) * eaten_frac)
                         .clamp(0.0, 1.0);

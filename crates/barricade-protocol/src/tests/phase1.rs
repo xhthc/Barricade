@@ -149,6 +149,8 @@ fn request_data_distinguishes_requests_acks_full_and_parts() {
     use DataSection::*;
     for (wire, req) in [
         ([3, 0], WorldDataRequest::Ack(ConnectionDetails)),
+        ([4, 0], WorldDataRequest::WindowAck(ConnectionDetails)),
+        ([4, 5], WorldDataRequest::WindowAck(PlayerVisited)),
         ([1, 5], WorldDataRequest::Request(PlayerVisited)),
     ] {
         assert_eq!(WorldDataRequest::decode(&wire).unwrap(), req);
@@ -156,7 +158,14 @@ fn request_data_distinguishes_requests_acks_full_and_parts() {
         assert!(WorldDataRequest::decode(&wire[..1]).is_err());
         assert!(WorldDataChunk::decode(&wire).is_err());
     }
-    for bad in [&[3, 6][..], &[1, 0, 0], &[4, 0], &[2, 2]] {
+    for bad in [
+        &[3, 6][..],
+        &[1, 0, 0],
+        &[4, 6],
+        &[2, 2],
+        &[4, 0, 0],
+        &[3, 1],
+    ] {
         assert!(WorldDataRequest::decode(bad).is_err());
     }
     for len in [2, 1023, 1024, 1025, 2048, 133396] {
@@ -193,6 +202,53 @@ fn request_data_distinguishes_requests_acks_full_and_parts() {
     assert!(
         WorldDataChunk::split(ConnectionDetails, Bytes::from(vec![0; TRANSFER_LIMIT + 1])).is_err()
     );
+}
+
+#[test]
+fn request_data_continues_only_after_whole_windows() {
+    let section = DataSection::ConnectionDetails;
+    assert!(
+        !WorldDataRequest::decode(&[3, 0])
+            .unwrap()
+            .is_window_ack(section)
+    );
+    assert!(
+        WorldDataRequest::decode(&[4, 0])
+            .unwrap()
+            .is_window_ack(section)
+    );
+    assert!(
+        !WorldDataRequest::decode(&[4, 1])
+            .unwrap()
+            .is_window_ack(section)
+    );
+    for windows in 1..=2 {
+        let boundary = windows * 204800;
+        for len in [boundary - 1, boundary, boundary + 1] {
+            let data = Bytes::from(vec![99; len]);
+            let all = WorldDataChunk::split(section, data.clone()).unwrap();
+            assert_eq!(all.len(), len.div_ceil(1024));
+            for (i, expected) in all.chunks(200).enumerate() {
+                let window = WorldDataChunk::split_window(section, &data, i * 204800).unwrap();
+                assert_eq!(window, expected);
+                assert_eq!(
+                    window.last().unwrap().ends_window(),
+                    (i + 1) * 204800 <= len
+                );
+            }
+            let next = WorldDataChunk::split_window(section, &data, boundary);
+            if len > boundary {
+                let tail = next.unwrap();
+                assert_eq!(tail.len(), 1);
+                assert_eq!(tail[0].offset, boundary);
+                assert_eq!(tail[0].data.as_ref(), [99]);
+            } else {
+                assert!(next.is_err());
+            }
+            assert!(WorldDataChunk::split_window(section, &data, 1024).is_err());
+            assert!(WorldDataChunk::split_window(section, &data, usize::MAX).is_err());
+        }
+    }
 }
 
 #[test]

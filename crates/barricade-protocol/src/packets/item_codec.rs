@@ -4,9 +4,9 @@
 //! script definitions into [`ItemWireSpec`] and encode blobs for `0x007D`
 //! (`AddInventoryItemToContainer`).
 
-use super::require;
+use super::{ItemVisual, chunks::read_table, require};
 use crate::codec::check_limit;
-use crate::{PacketWriter, ProtocolError};
+use crate::{PacketReader, PacketWriter, ProtocolError};
 
 /// Base extended mask `E`: `0x0200_0000` (`isInitialised`, flag-only, 0 payload bytes).
 ///
@@ -30,6 +30,7 @@ pub const MIN_ANIMAL_EXTRA_DATA_BYTES: usize = 259;
 
 /// Conservative cap for one serialized item blob (well within `0x007D`'s 64 KiB frame limit).
 pub const MAX_ITEM_BLOB_BYTES: usize = 60_000;
+pub(super) const MAX_ITEMS: usize = 1024;
 
 const MAX_MAP_SYMBOLS: usize = 4_096;
 const MAX_LEARNED_RECIPES: usize = 1_024;
@@ -190,6 +191,8 @@ pub struct ItemWireSpec {
     // Container fields
     pub capacity: i32,
     pub weight_reduction: i32,
+    /// Unstacked child blobs serialized with the same world dictionary.
+    pub contents: Vec<Vec<u8>>,
     // Literature fields
     pub num_pages: i32,
     pub can_be_write: bool,
@@ -215,9 +218,7 @@ pub struct ItemWireSpec {
     /// Optional pre-encoded raw `InventoryItem` blob for roundtrip preservation (`>= 8` bytes, or
     /// `>= 259` bytes for `WireItemClass::Animal`).
     ///
-    /// Note: encoding patches only the outer item's `registry_id` (`out[0..2]`) and `item_id`
-    /// (`out[3..7]`). Nested `WorldDictionary` `R` shorts inside `extraItems` (`E 0x20`),
-    /// `HandWeapon` attachments (`W 0x400`), or `InventoryContainer` contents are NOT remapped.
+    /// Use [`remap_item_registry`] before encoding a blob from another dictionary.
     pub extra_data: Option<Vec<u8>>,
 }
 
@@ -272,6 +273,7 @@ impl Default for ItemWireSpec {
             max_sight_range: 6.0,
             capacity: 0,
             weight_reduction: 0,
+            contents: Vec::new(),
             num_pages: 0,
             can_be_write: false,
             learned_recipes: Vec::new(),
@@ -296,8 +298,7 @@ impl Default for ItemWireSpec {
 /// Produces the bytecode-verified header and class-specific trailers matching Build `42.23.0`
 /// `InventoryItem.load` and all 16 subclass loaders.
 ///
-/// When `spec.extra_data` is supplied, only the outer `registry_id` (`[0..2]`) and `item_id`
-/// (`[3..7]`) are rewritten; nested `R` shorts inside `extra_data` are not remapped.
+/// A changed outer registry ID with unresolved nested references is rejected.
 pub fn encode_inventory_item(spec: &ItemWireSpec) -> Result<Vec<u8>, ProtocolError> {
     require(spec.item_id > 0, "item ID")?;
     require(spec.registry_id >= 0, "item registry ID")?;
@@ -312,10 +313,21 @@ pub fn encode_inventory_item(spec: &ItemWireSpec) -> Result<Vec<u8>, ProtocolErr
         };
         require(raw.len() >= min_len, "extra_data item length")?;
         check_limit("item blob", raw.len(), MAX_ITEM_BLOB_BYTES)?;
-        let mut out = raw.clone();
-        out[0..2].copy_from_slice(&spec.registry_id.to_be_bytes());
-        out[2] = 0xff;
-        out[3..7].copy_from_slice(&spec.item_id.to_be_bytes());
+        let old = PacketReader::new(raw).read_i16_be()?;
+        let mut out = if old == spec.registry_id || spec.class == WireItemClass::Animal {
+            raw.clone()
+        } else {
+            // Only this binding is known here. A full migration must supply the rest first.
+            remap_item_registry(raw, |id| {
+                (id == old).then_some((spec.registry_id, spec.class))
+            })?
+        };
+        let header = out
+            .first_chunk_mut::<7>()
+            .ok_or(ProtocolError::InvalidField("item header"))?;
+        let [hi, lo] = spec.registry_id.to_be_bytes();
+        let [a, b, c, d] = spec.item_id.to_be_bytes();
+        *header = [hi, lo, 0xff, a, b, c, d];
         return Ok(out);
     }
 
@@ -402,6 +414,219 @@ pub fn encode_inventory_item(spec: &ItemWireSpec) -> Result<Vec<u8>, ProtocolErr
 
     check_limit("item blob", w.len(), MAX_ITEM_BLOB_BYTES)?;
     Ok(w.finish().to_vec())
+}
+
+/// Rewrite a v253 saved item, including ingredients, weapon attachments and nested bags.
+/// The caller resolves each old registry ID to the new ID and the original script class.
+/// Instance IDs, stack IDs and unrelated class-specific bytes are preserved.
+pub fn remap_item_registry(
+    raw: &[u8],
+    resolve: impl Fn(i16) -> Option<(i16, WireItemClass)>,
+) -> Result<Vec<u8>, ProtocolError> {
+    check_limit("item blob", raw.len(), MAX_ITEM_BLOB_BYTES)?;
+    let mut out = raw.to_vec();
+    remap_item(raw, &mut out, &resolve, 0)?;
+    Ok(out)
+}
+
+type RegistryLookup<'a> = dyn Fn(i16) -> Option<(i16, WireItemClass)> + 'a;
+
+fn remap_id(
+    r: &mut PacketReader<'_>,
+    out: &mut [u8],
+    resolve: &RegistryLookup<'_>,
+) -> Result<WireItemClass, ProtocolError> {
+    let start = r.position();
+    let old = r.read_i16_be()?;
+    require(old >= 0, "source registry ID")?;
+    let (new, class) = resolve(old).ok_or(ProtocolError::InvalidField("unmapped registry ID"))?;
+    require(new >= 0, "target registry ID")?;
+    let dest = out
+        .get_mut(start..)
+        .and_then(<[u8]>::first_chunk_mut::<2>)
+        .ok_or(ProtocolError::InvalidField("item registry offset"))?;
+    *dest = new.to_be_bytes();
+    Ok(class)
+}
+
+fn remap_item(
+    raw: &[u8],
+    out: &mut [u8],
+    resolve: &RegistryLookup<'_>,
+    depth: usize,
+) -> Result<(), ProtocolError> {
+    check_limit("nested inventory depth", depth, 8)?;
+    let mut r = PacketReader::new(raw);
+    let class = remap_id(&mut r, out, resolve)?;
+    require(
+        r.read_u8()? == 0xff && r.read_i32_be()? > 0,
+        "saved item header",
+    )?;
+    remap_body(&mut r, out, class, resolve, depth)
+}
+
+fn remap_body(
+    r: &mut PacketReader<'_>,
+    out: &mut [u8],
+    class: WireItemClass,
+    resolve: &RegistryLookup<'_>,
+    depth: usize,
+) -> Result<(), ProtocolError> {
+    let header = r.read_u8()?;
+    require(header & 0x80 == 0, "saved item flags")?;
+    if header & 1 != 0 {
+        r.read_i32_be()?;
+    }
+    if header & 4 != 0 {
+        r.read_u8()?;
+    }
+    if header & 8 != 0 {
+        ItemVisual::read(r)?;
+    }
+    if header & 16 != 0 {
+        r.read_bytes_exact(4)?;
+    }
+    if header & 32 != 0 {
+        r.read_f32_be()?;
+    }
+    if header & 64 != 0 {
+        remap_extended(r, out, resolve)?;
+    }
+    match class {
+        WireItemClass::Container => {
+            r.read_bytes_exact(8)?; // container ID and weight reduction
+            r.read_pz_string_i16()?;
+            r.read_bool()?;
+            let groups = usize::from(r.read_u16_be()?);
+            check_limit("nested item groups", groups, MAX_ITEMS)?;
+            require(groups <= r.remaining() / 16, "nested items")?;
+            let mut remaining = MAX_ITEMS;
+            for _ in 0..groups {
+                let count = r.read_u32_be()? as usize;
+                require((1..=remaining).contains(&count), "nested stack count")?;
+                remaining -= count;
+                let blob = r.read_bytes_u32_be()?;
+                let end = r.position();
+                let nested = out
+                    .get_mut(end - blob.len()..end)
+                    .ok_or(ProtocolError::InvalidField("nested item offset"))?;
+                remap_item(blob, nested, resolve, depth + 1)?;
+                r.read_bytes_exact((count - 1) * 4)?;
+            }
+            r.read_bool()?;
+            r.read_i32_be()?;
+        }
+        WireItemClass::Weapon => {
+            let flags = r.read_u32_be()?;
+            require(flags & !0x03ff_1fff == 0, "weapon flags")?;
+            r.read_bytes_exact((flags & 0x3ff).count_ones() as usize * 4)?;
+            if flags & 0x400 != 0 {
+                let parts = r.read_u8()?;
+                require(parts <= 127, "weapon parts")?;
+                for _ in 0..parts {
+                    require(
+                        remap_id(r, out, resolve)? == WireItemClass::WeaponPart,
+                        "weapon part class",
+                    )?;
+                    require(
+                        r.read_u8()? == 0xff && r.read_i32_be()? > 0,
+                        "weapon part header",
+                    )?;
+                    // Raw WeaponPart.save has no size prefix or subclass trailer.
+                    remap_body(r, out, WireItemClass::WeaponPart, resolve, depth)?;
+                }
+            }
+            if flags & 0x800 != 0 {
+                r.read_pz_string_i16()?;
+            }
+            r.read_bytes_exact((flags & 0x71000).count_ones() as usize * 4)?;
+            if flags & 0x400000 != 0 {
+                r.read_pz_string_i16()?;
+            }
+            r.read_bytes_exact((flags & 0x0180_0000).count_ones() as usize * 4)?;
+            if flags & 0x0200_0000 != 0 {
+                let count = r.read_u8()?;
+                require(count <= 127, "legacy weapon parts")?;
+                for _ in 0..count {
+                    require(
+                        remap_id(r, out, resolve)? == WireItemClass::WeaponPart,
+                        "legacy weapon part class",
+                    )?;
+                }
+            }
+        }
+        // Other subclasses have no nested item registry fields after the base record.
+        _ => return Ok(()),
+    }
+    r.ensure_eof()
+}
+
+fn remap_extended(
+    r: &mut PacketReader<'_>,
+    out: &mut [u8],
+    resolve: &RegistryLookup<'_>,
+) -> Result<(), ProtocolError> {
+    let mask = r.read_u32_be()?;
+    require(mask != 0 && mask & 0x8000_0200 == 0, "item extended flags")?;
+    for bit in 0..31 {
+        let flag = 1 << bit;
+        if mask & flag == 0 {
+            continue;
+        }
+        match flag {
+            1 => {
+                read_table(r, 0)?;
+            }
+            2 | 0x40 | 0x4000 | 0x10000 | 0x800000 | 0x0200_0000 => (),
+            4 | 0x400000 => {
+                r.read_i16_be()?;
+            }
+            8 | 0x1000 | 0x8000 | 0x80000 | 0x100000 | 0x1000_0000 => {
+                r.read_pz_string_i16()?;
+            }
+            0x10 => {
+                r.read_bytes_u32_be()?;
+            }
+            0x20 => {
+                let count = r.read_u32_be()? as usize;
+                check_limit("ingredients", count, MAX_ITEMS)?;
+                require(count <= r.remaining() / 2, "ingredient count")?;
+                for _ in 0..count {
+                    remap_id(r, out, resolve)?;
+                }
+            }
+            0x400 => {
+                r.read_bytes_exact(8)?;
+            }
+            0x800 => {
+                r.read_bytes_exact(3)?;
+            }
+            0x0400_0000 => {
+                let count = r.read_u8()?;
+                require(count <= 127, "item components")?;
+                for _ in 0..count {
+                    require(r.read_bytes_u32_be()?.len() >= 2, "component block")?;
+                }
+            }
+            0x0800_0000 => {
+                r.read_pz_string_i16()?;
+                r.read_pz_string_i16()?;
+                r.read_bytes_exact(8)?;
+                if r.read_bool()? {
+                    r.read_i32_be()?;
+                }
+                r.read_i64_be()?;
+                r.read_bool()?;
+            }
+            0x4000_0000 => {
+                r.read_bytes_exact(12)?;
+            }
+            _ => {
+                r.read_bytes_exact(4)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn drainable_uses(spec: &ItemWireSpec) -> Result<Option<i32>, ProtocolError> {
@@ -766,7 +991,20 @@ fn write_container_trailer(w: &mut PacketWriter, spec: &ItemWireSpec) -> Result<
     w.write_i32_be(weight_reduction);
     w.write_pz_string_i16(container_type)?;
     w.write_u8(0); // is_explored
-    w.write_u16_be(0); // group_count (empty nested container)
+    check_limit("container items", spec.contents.len(), MAX_ITEMS)?;
+    w.write_u16_be(spec.contents.len() as u16);
+    for blob in &spec.contents {
+        check_limit("container item", blob.len(), MAX_ITEM_BLOB_BYTES)?;
+        require(blob.len() >= MIN_EXTRA_DATA_BYTES, "container item header")?;
+        check_limit(
+            "container bytes",
+            w.len() + 8 + blob.len() + 5,
+            MAX_ITEM_BLOB_BYTES,
+        )?;
+        w.write_u32_be(1);
+        w.write_u32_be(blob.len() as u32);
+        w.write_bytes(blob);
+    }
     w.write_u8(0); // has_been_looted
     w.write_i32_be(capacity);
     Ok(())
@@ -958,7 +1196,9 @@ fn write_map_trailer(w: &mut PacketWriter, spec: &ItemWireSpec) -> Result<(), Pr
 mod tests {
     use super::*;
     use crate::PacketReader;
-    use crate::packets::{AddInventoryItemToContainerPacket, ContainerId, InventoryItem};
+    use crate::packets::{
+        AddInventoryItemToContainerPacket, ContainerId, InventoryItem, PacketDecode,
+    };
 
     fn non_animal_classes() -> [WireItemClass; 15] {
         [
@@ -1254,6 +1494,98 @@ mod tests {
         assert_eq!(r.read_u8().unwrap(), 0x02);
         assert_eq!(r.read_pz_string_i16().unwrap(), "Cross");
         r.ensure_eof().unwrap();
+    }
+
+    #[test]
+    fn extra_data_applies_known_binding_to_nested_references() {
+        // A base item with a 2-byte opaque byteData field and one ingredient of its own type.
+        let raw = crate::tests::hex("0003ff000000014000000030000000020003000000010003");
+        let blob = encode_inventory_item(&ItemWireSpec {
+            item_id: 9,
+            registry_id: 7,
+            extra_data: Some(raw),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            blob,
+            crate::tests::hex("0007ff000000094000000030000000020003000000010007")
+        );
+        // Old weapon saves can append parts as dictionary IDs alone.
+        let legacy = crate::tests::hex("0001ff000000070002000000010002");
+        let migrated = remap_item_registry(&legacy, |id| match id {
+            1 => Some((10, WireItemClass::Weapon)),
+            2 => Some((20, WireItemClass::WeaponPart)),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            migrated,
+            crate::tests::hex("000aff000000070002000000010014")
+        );
+    }
+
+    #[test]
+    fn dictionary_remap_traverses_bags_ingredients_and_unframed_parts() {
+        use WireItemClass::*;
+        let weapon = crate::tests::hex(
+            "0002ff0000001140000000200000000200030004000004013f800000020005ff00000012000006ff000000130407",
+        );
+        let mut bag = crate::tests::hex("0001ff0000001000000000070000000a000362616701000100000002");
+        bag.extend((weapon.len() as i32).to_be_bytes());
+        bag.extend(&weapon);
+        bag.extend(crate::tests::hex("000000220000000014"));
+        let resolve = |old| {
+            Some((
+                old + 20,
+                match old {
+                    1 => Container,
+                    2 => Weapon,
+                    3 | 4 => Food,
+                    5 | 6 => WeaponPart,
+                    _ => return None,
+                },
+            ))
+        };
+        let result = remap_item_registry(&bag, resolve).unwrap();
+        let mut expected = bag.clone();
+        for i in [1, 33, 49, 51, 62, 70] {
+            expected[i] += 20;
+        }
+        assert_eq!(result, expected);
+        for n in 0..bag.len() {
+            assert!(
+                remap_item_registry(&bag[..n], resolve).is_err(),
+                "prefix {n}"
+            );
+        }
+        assert!(remap_item_registry(&bag, |id| if id == 6 { None } else { resolve(id) }).is_err());
+        assert!(
+            remap_item_registry(&bag, |id| if id == 6 {
+                Some((9, Food))
+            } else {
+                resolve(id)
+            })
+            .is_err()
+        );
+        assert!(
+            encode_inventory_item(&ItemWireSpec {
+                registry_id: 21,
+                class: Container,
+                extra_data: Some(bag.clone()),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        for _ in 0..9 {
+            let mut outer =
+                crate::tests::hex("0001ff0000001000000000070000000a000362616701000100000001");
+            outer.extend((bag.len() as i32).to_be_bytes());
+            outer.extend(bag);
+            outer.extend([0; 5]);
+            bag = outer;
+        }
+        assert!(remap_item_registry(&bag, resolve).is_err());
     }
 
     #[test]

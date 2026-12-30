@@ -13,6 +13,9 @@ use tokio::time::{self, Interval, MissedTickBehavior};
 use crate::config::DEFAULT_WORLD_SEED;
 
 mod character;
+mod damage;
+mod transfers;
+pub(crate) use damage::CorpseRecord;
 pub(crate) mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -117,15 +120,31 @@ impl PartialOrd for DoorKey {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DoorState {
     pub object_index: u8,
+    pub health: i32,
     pub is_open: bool,
     pub is_locked: bool,
     pub revision: u64,
     pub last_actor: Option<OnlineId>,
     pub double_door_index: Option<u8>,
     pub garage_door_index: Option<u8>,
+}
+
+impl Default for DoorState {
+    fn default() -> Self {
+        Self {
+            object_index: 0,
+            health: 500,
+            is_open: false,
+            is_locked: false,
+            revision: 0,
+            last_actor: None,
+            double_door_index: None,
+            garage_door_index: None,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -218,6 +237,15 @@ impl Default for WindowState {
     }
 }
 
+impl WindowState {
+    fn destroy(&mut self) {
+        self.destroyed = true;
+        self.health = 0;
+        self.is_open = false;
+        self.is_locked = false;
+    }
+}
+
 /// Placement metadata for a live `IsoWorldInventoryObject` lying on a ground square (`0x0081`/`0x0084`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GroundObjectMeta {
@@ -239,6 +267,17 @@ pub enum ContainerKey {
         index: u16,
     },
     GroundSquare(SquareCoord),
+    Bag(ItemId),
+    VehiclePart {
+        square: SquareCoord,
+        vehicle_id: i16,
+        part_index: i16,
+    },
+    /// `0x01`: index in the square's static moving objects, independent of body ID.
+    DeadBody {
+        square: SquareCoord,
+        index: i16,
+    },
     /// Local profile slot. Snapshots always encode the username instead.
     OfflinePlayer(usize),
 }
@@ -248,10 +287,23 @@ impl Ord for ContainerKey {
         let key = |container: Self| match container {
             Self::PlayerInventory(id) => (0, i32::from(id.0), 0, 0, 0),
             Self::WorldContainer { square, index } => {
-                (1, square.x, square.y, square.z, usize::from(index))
+                (1, square.x, square.y, square.z, u64::from(index))
             }
             Self::GroundSquare(square) => (2, square.x, square.y, square.z, 0),
-            Self::OfflinePlayer(slot) => (3, 0, 0, 0, slot),
+            Self::OfflinePlayer(slot) => (3, 0, 0, 0, slot as u64),
+            Self::DeadBody { square, index } => (4, square.x, square.y, square.z, index as u64),
+            Self::Bag(id) => (5, 0, 0, 0, id.0),
+            Self::VehiclePart {
+                square,
+                vehicle_id,
+                part_index,
+            } => (
+                6,
+                square.x,
+                square.y,
+                square.z,
+                (u64::from(vehicle_id as u16) << 16) | u64::from(part_index as u16),
+            ),
         };
         key(*self).cmp(&key(*other))
     }
@@ -269,24 +321,6 @@ impl ContainerKey {
         Self::WorldContainer {
             square,
             index: u16::from_le_bytes([object, slot]),
-        }
-    }
-
-    fn validate_destination(
-        self,
-        players: &HashMap<OnlineId, PlayerEntity>,
-    ) -> Result<(), WorldError> {
-        match self {
-            Self::PlayerInventory(id) if !players.contains_key(&id) => {
-                Err(WorldError::UnknownPlayer(id))
-            }
-            Self::OfflinePlayer(_) => Err(WorldError::InventoryUnavailable),
-            Self::GroundSquare(square) | Self::WorldContainer { square, .. }
-                if !SquareCoord::is_valid_z(square.z) =>
-            {
-                Err(WorldError::InvalidSquare(square))
-            }
-            _ => Ok(()),
         }
     }
 }
@@ -338,6 +372,7 @@ pub struct CharacterSnapshot {
 pub struct PlayerProfile {
     pub username: String,
     pub last_pos: WorldPos,
+    pub health: f32,
     pub inventory_items: BTreeSet<ItemId>,
     pub character: Option<CharacterSnapshot>,
     pub(crate) offline_key: ContainerKey,
@@ -355,6 +390,8 @@ pub enum WorldError {
     InvalidItemType,
     #[error("invalid saved character")]
     InvalidCharacter,
+    #[error("invalid damage or target")]
+    InvalidDamage,
     #[error("invalid food fraction")]
     InvalidFoodFraction,
     #[error("zero or duplicate item ID: {0:?}")]
@@ -398,6 +435,9 @@ pub struct WorldState {
     profiles: BTreeMap<String, PlayerProfile>,
     profile_names: Vec<String>,
     items: BTreeMap<ItemId, ItemRecord>,
+    ammo: BTreeMap<ItemId, u16>,
+    corpses: Vec<Option<CorpseRecord>>,
+    corpse_ids: HashMap<SquareCoord, Vec<i16>>,
     container_index: BTreeMap<ContainerKey, BTreeSet<ItemId>>,
 }
 
@@ -425,6 +465,9 @@ impl Default for WorldState {
             profiles: BTreeMap::new(),
             profile_names: Vec::new(),
             items: BTreeMap::new(),
+            ammo: BTreeMap::new(),
+            corpses: Vec::new(),
+            corpse_ids: HashMap::new(),
             container_index: BTreeMap::new(),
         }
     }
@@ -546,6 +589,7 @@ impl WorldState {
         username: String,
         last_pos: WorldPos,
         character: Option<CharacterSnapshot>,
+        health: f32,
     ) {
         let offline_key = ContainerKey::OfflinePlayer(self.profile_names.len());
         self.profile_names.push(username.clone());
@@ -554,6 +598,7 @@ impl WorldState {
             PlayerProfile {
                 username,
                 last_pos,
+                health,
                 inventory_items: BTreeSet::new(),
                 character,
                 offline_key,
@@ -579,15 +624,16 @@ impl WorldState {
         {
             return false;
         }
-        let pos = if let Some(profile) = self.profile(&username) {
+        let pos = if let Some(profile) = self.profiles.get_mut(&username) {
+            if profile.health == 0.0 {
+                profile.health = 100.0;
+            }
             let pos = profile.last_pos;
-            self.rebind_inventory(
-                profile.offline_key,
-                ContainerKey::PlayerInventory(online_id),
-            );
+            let offline_key = profile.offline_key;
+            self.rebind_inventory(offline_key, ContainerKey::PlayerInventory(online_id));
             pos
         } else {
-            self.add_profile(username.clone(), pos, None);
+            self.add_profile(username.clone(), pos, None, 100.0);
             self.changed();
             pos
         };
@@ -967,6 +1013,9 @@ impl WorldState {
     }
 
     pub(crate) fn known_container(&self, key: ContainerKey) -> bool {
+        if let ContainerKey::DeadBody { square, index } = key {
+            return self.corpse_at(square, index).is_some();
+        }
         // Synthetic and pre-map saves can already contain items in a world container.
         self.containers.contains_key(&key) || self.container_index.contains_key(&key)
     }
@@ -1272,10 +1321,7 @@ impl WorldState {
             .ok_or(WorldError::InvalidSquare(key.square))?;
         advance_revision(&mut win.revision)?;
         if destroyed {
-            win.destroyed = true;
-            win.is_open = false;
-            win.is_locked = false;
-            win.health = 0;
+            win.destroy();
         }
         if win.destroyed {
             if glass_removed {
@@ -1310,11 +1356,7 @@ impl WorldState {
         if remove_glass {
             win.glass_removed = true;
         } else {
-            win.destroyed = true;
-            win.is_open = false;
-            win.is_locked = false;
-            win.glass_removed = false;
-            win.health = 0;
+            win.destroy();
         }
         let snapshot = *win;
         self.changed();
@@ -1334,6 +1376,9 @@ impl WorldState {
         }
         let existing = self.door_state(key).copied();
         if let Some(door) = existing {
+            if door.health <= 0 {
+                return Err(WorldError::InvalidSquare(key.square));
+            }
             if let Some(seg) = door.double_door_index {
                 return self.toggle_double_door(key, door, seg, actor);
             }
@@ -1382,7 +1427,7 @@ impl WorldState {
             };
             if self
                 .door_state(member_key)
-                .is_some_and(|d| d.double_door_index.is_some())
+                .is_some_and(|d| d.health > 0 && d.double_door_index.is_some())
             {
                 members.push((idx, member_key));
             }
@@ -1463,6 +1508,7 @@ impl WorldState {
             };
             let Some(cand_seg) = self
                 .door_state(cand)
+                .filter(|d| d.health > 0)
                 .and_then(|d| d.garage_door_index)
                 .map(|s| ((s.saturating_sub(1)) % 3) + 1)
             else {
@@ -1490,6 +1536,7 @@ impl WorldState {
             };
             let Some(cand_seg) = self
                 .door_state(cand)
+                .filter(|d| d.health > 0)
                 .and_then(|d| d.garage_door_index)
                 .map(|s| ((s.saturating_sub(1)) % 3) + 1)
             else {
@@ -1592,38 +1639,20 @@ impl WorldState {
         expected_container: ContainerKey,
         actor: OnlineId,
     ) -> Result<ItemRecord, WorldError> {
-        self.player(actor).ok_or(WorldError::UnknownPlayer(actor))?;
-        let actual = self
-            .items
-            .get(&item_id)
-            .ok_or(WorldError::ItemNotFound(item_id))?
-            .location;
-        if actual != expected_container {
-            return Err(WorldError::ItemLocationMismatch {
-                item_id,
-                expected: expected_container,
-                actual,
-            });
-        }
-        if matches!(actual, ContainerKey::OfflinePlayer(_))
-            || matches!(actual, ContainerKey::PlayerInventory(id) if id != actor)
+        self.validate_destination(ContainerKey::PlayerInventory(actor))?;
+        self.validate_source(item_id, expected_container, actor)?;
+        if self
+            .container_index
+            .contains_key(&ContainerKey::Bag(item_id))
         {
             return Err(WorldError::InventoryUnavailable);
         }
-        if let Some(ids) = self.container_index.get_mut(&actual) {
-            ids.remove(&item_id);
-            if ids.is_empty() {
-                self.container_index.remove(&actual);
-            }
-        }
-        if let Some(profile) = self.inventory_profile_mut(actual) {
-            profile.remove_item(item_id);
-        }
-        self.detach_ground_object(item_id);
         let removed = self
             .items
             .remove(&item_id)
             .ok_or(WorldError::ItemNotFound(item_id))?;
+        self.unindex_item(item_id, expected_container);
+        self.ammo.remove(&item_id);
         self.changed();
         Ok(removed)
     }
@@ -1652,6 +1681,7 @@ impl WorldState {
             return Err(WorldError::InvalidSquare(key.square));
         }
         let mut door = match self.door_state(key) {
+            Some(door) if door.health <= 0 => return Err(WorldError::InvalidSquare(key.square)),
             Some(door) => *door,
             None if !self.object_slot_available(ObjectKey {
                 square: key.square,
@@ -1733,12 +1763,18 @@ impl WorldState {
 
     fn index_item(&mut self, id: ItemId, location: ContainerKey) {
         self.container_index.entry(location).or_default().insert(id);
+        if let Some(body) = self.corpse_mut(location) {
+            body.container_items.push(id);
+        }
         if let Some(profile) = self.inventory_profile_mut(location) {
             profile.inventory_items.insert(id);
         }
     }
 
     fn insert_item(&mut self, item: ItemRecord) -> Result<(), WorldError> {
+        if matches!(item.location, ContainerKey::DeadBody { .. }) {
+            self.validate_destination(item.location)?;
+        }
         if !(0.0 < item.food_fraction && item.food_fraction <= 1.0) {
             return Err(WorldError::InvalidFoodFraction);
         }
@@ -1762,7 +1798,7 @@ impl WorldState {
         condition: u16,
         location: ContainerKey,
     ) -> Result<ItemId, WorldError> {
-        location.validate_destination(&self.players)?;
+        self.validate_destination(location)?;
         let id = ItemId(self.next_item_id);
         let next = id.0.checked_add(1).ok_or(WorldError::CounterExhausted)?;
         self.insert_item(ItemRecord {
@@ -1784,58 +1820,10 @@ impl WorldState {
         to: ContainerKey,
         actor: OnlineId,
     ) -> Result<ItemTransferResult, WorldError> {
-        self.player(actor).ok_or(WorldError::UnknownPlayer(actor))?;
-        let item = self
-            .items
-            .get_mut(&item_id)
-            .ok_or(WorldError::ItemNotFound(item_id))?;
-        let actual = item.location;
-        if actual != expected_from {
-            return Err(WorldError::ItemLocationMismatch {
-                item_id,
-                expected: expected_from,
-                actual,
-            });
-        }
-        if actual == to {
-            return Err(WorldError::SameContainer);
-        }
-        if matches!(actual, ContainerKey::OfflinePlayer(_))
-            || matches!(actual, ContainerKey::PlayerInventory(id) if id != actor)
-        {
-            return Err(WorldError::InventoryUnavailable);
-        }
-        to.validate_destination(&self.players)?;
-        if self.world_revision == u64::MAX {
-            return Err(WorldError::CounterExhausted);
-        }
-
-        // The exclusive world borrow covers the location check and both index updates.
-        let ids = self
-            .container_index
-            .get_mut(&actual)
-            .ok_or(WorldError::ItemNotFound(item_id))?;
-        if !ids.remove(&item_id) {
-            return Err(WorldError::ItemNotFound(item_id));
-        }
-        if ids.is_empty() {
-            self.container_index.remove(&actual);
-        }
-        item.location = to;
-        if matches!(actual, ContainerKey::GroundSquare(_)) {
-            self.detach_ground_object(item_id);
-        }
-        if let ContainerKey::GroundSquare(square) = to {
-            self.attach_ground_object(item_id, square);
-        }
-        if let Some(profile) = self.inventory_profile_mut(actual) {
-            profile.remove_item(item_id);
-        }
-        self.index_item(item_id, to);
-        self.changed();
+        self.transfer_batch(&[(item_id, expected_from, to)], actor)?;
         Ok(ItemTransferResult {
             item_id,
-            from: actual,
+            from: expected_from,
             to,
             world_revision: self.world_revision,
         })
@@ -1861,6 +1849,14 @@ impl WorldState {
             }
         }
         assert_eq!(seen.len(), self.items().len());
+        for corpse in self.corpses.iter().flatten() {
+            let items = self
+                .container_items(corpse.key())
+                .map(|i| i.id)
+                .collect::<BTreeSet<_>>();
+            assert_eq!(items.len(), corpse.container_items.len());
+            assert_eq!(items, corpse.container_items.iter().copied().collect());
+        }
         for (name, profile) in &self.profiles {
             assert_eq!(name, &profile.username);
             for id in &profile.inventory_items {

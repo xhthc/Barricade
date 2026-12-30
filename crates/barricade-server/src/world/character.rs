@@ -4,13 +4,15 @@ use barricade_core::OnlineId;
 
 use super::{CharacterSnapshot, ItemId, ItemRecord, PlayerProfile, WorldError, WorldState};
 
+const MAX_FOOD_TIMER: f32 = 11_000.0;
+
 impl Default for CharacterSnapshot {
     fn default() -> Self {
         Self {
             primary_hand: None,
             secondary_hand: None,
             worn_items: BTreeMap::new(),
-            hunger: 0.2,
+            hunger: 0.0,
             thirst: 0.1,
             calories: 1600.0,
             proteins: 0.0,
@@ -28,6 +30,13 @@ impl Default for CharacterSnapshot {
 }
 
 impl CharacterSnapshot {
+    pub(crate) fn die(&mut self) {
+        self.dead = true;
+        self.primary_hand = None;
+        self.secondary_hand = None;
+        self.worn_items.clear();
+    }
+
     pub(crate) fn detach_item(&mut self, item: ItemId) {
         for hand in [&mut self.primary_hand, &mut self.secondary_hand] {
             if *hand == Some(item) {
@@ -37,13 +46,50 @@ impl CharacterSnapshot {
         self.worn_items.retain(|_, (id, _)| *id != item);
     }
 
-    pub(crate) fn advance_metabolism(&mut self, seconds: f32) -> bool {
+    /// Awake, resting character with default appetite and StatsDecrease.
+    pub(crate) fn advance_metabolism_for_day(
+        &mut self,
+        seconds: f32,
+        day_length_seconds: u32,
+    ) -> bool {
+        if self.dead || !seconds.is_finite() || seconds <= 0.0 || day_length_seconds == 0 {
+            return false;
+        }
         let before = (self.hunger, self.health_from_food_timer);
-        // Server policy: one hour from satiated to starving; timers use 60 units per second.
-        self.hunger = (self.hunger + seconds / 3600.0).clamp(0.0, 1.0);
-        self.health_from_food_timer =
-            (self.health_from_food_timer - seconds * 60.0).clamp(0.0, 4800.0);
+        // GameTime.getMultiplier: 60 updates/s × 0.8. Only hunger scales with day length.
+        let elapsed = seconds * 48.0;
+        let hungry = (elapsed - self.health_from_food_timer).max(0.0);
+        self.health_from_food_timer = (self.health_from_food_timer - elapsed).max(0.0);
+        if self.hunger < 1.0 {
+            let rate = 0.000_009_6 * (1.0 - self.hunger) * (1800.0 / day_length_seconds as f32);
+            self.hunger = (self.hunger + hungry * rate).min(1.0);
+        }
         before != (self.hunger, self.health_from_food_timer)
+    }
+
+    /// Applies the signed hunger change of the eaten fraction, in normalized stat units.
+    pub(crate) fn eat(&mut self, hunger_delta: f32) {
+        if self.dead || !hunger_delta.is_finite() {
+            return;
+        }
+        self.hunger = (self.hunger + hunger_delta).clamp(0.0, 1.0);
+        if self.hunger == 0.0 && hunger_delta < 0.0 {
+            // BodyDamage.JustAteFood truncates the sum before applying the cap.
+            self.health_from_food_timer = (self.health_from_food_timer - hunger_delta * 13_000.0)
+                .trunc()
+                .min(MAX_FOOD_TIMER);
+        }
+    }
+
+    /// Hungry and FoodEaten levels, in that order. Vanilla uses strict thresholds.
+    pub(crate) fn food_moodles(&self) -> (u8, u8) {
+        if self.dead {
+            return (0, 0);
+        }
+        let hunger = [0.15, 0.25, 0.45, 0.70].partition_point(|&v| self.hunger > v);
+        let food =
+            [0.0, 1600.0, 3200.0, 4800.0].partition_point(|&v| self.health_from_food_timer > v);
+        (hunger as u8, food as u8)
     }
 
     /// Full 0x0004 frame: header, existence, slot, XYZ, version, death, name and blob lengths.
@@ -61,7 +107,7 @@ impl CharacterSnapshot {
             || !(0.0..=1.0).contains(&self.hunger)
             || !(0.0..=1.0).contains(&self.thirst)
             || !(-2200.0..=3700.0).contains(&self.calories)
-            || !(0.0..=4800.0).contains(&self.health_from_food_timer)
+            || !(0.0..=MAX_FOOD_TIMER).contains(&self.health_from_food_timer)
             || !(0.0..=100.0).contains(&self.unhappiness)
             || !(0.0..=100.0).contains(&self.boredom)
             || [self.proteins, self.lipids, self.carbohydrates]

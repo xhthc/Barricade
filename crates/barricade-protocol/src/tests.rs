@@ -1,8 +1,16 @@
 use super::*;
 use bytes::Bytes;
 
+mod combat;
 mod phase1;
 mod replication;
+
+pub(crate) fn hex(text: &str) -> Vec<u8> {
+    text.as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
 
 #[test]
 fn primitives_round_trip_and_reject_every_truncation() {

@@ -5,31 +5,20 @@ mod common;
 mod zombies;
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use barricade_core::{ChannelId, ChunkCoord, OnlineId, SquareCoord};
+use barricade_core::{ChunkCoord, OnlineId, SquareCoord};
 use barricade_formats::{
     ExtractedContainer, ExtractedDoor, ExtractedLightSwitch, ExtractedRoom, ExtractedStove,
     ExtractedWindow, ItemCatalog, LootEntry, LootTables, ProceduralTable, RoomContainerLoot,
 };
 use barricade_protocol::packets::*;
-use barricade_protocol::{
-    GamePacketFrame, PacketId, PacketReader, PacketWriter, WireEnvelope, packet_id,
-};
-use barricade_raknet::ack::{AckRange, encode_ack};
-use barricade_raknet::datagram::{
-    DATAGRAM_FLAG_DATA_DEFAULT, DataDatagram, EncapsulatedFrame, SplitHeader, U24, WireReliability,
-};
-use barricade_raknet::wire::{
-    ConnectedControlPacket as Control, DEFAULT_PROTOCOL_VERSION, OfflinePacket,
-    OpenConnectionRequest1, OpenConnectionRequest2, default_internal_addresses,
-};
-use barricade_raknet::{DecodedDatagram, DecodedMessage, PassiveRakNetDecoder};
+use barricade_protocol::{GamePacketFrame, PacketId, PacketReader, PacketWriter, packet_id};
+use barricade_raknet::datagram::{EncapsulatedFrame, WireReliability};
+use barricade_raknet::wire::ConnectedControlPacket as Control;
 use barricade_server::chunks::{ChunkProvider, FlatWorldChunkProvider, LoadedChunk};
 use barricade_server::config::ServerConfig;
-use barricade_server::engine::EngineSummary;
 use barricade_server::item_factory::ItemFactory;
 use barricade_server::storage::WorldStore;
 use barricade_server::transport::build_raknet_config;
@@ -39,725 +28,14 @@ use barricade_server::world::{
 };
 use barricade_server::{BoundServer, ServerError};
 use tokio::net::UdpSocket;
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-const LOCAL: &str = "127.0.0.1:0";
-const DEADLINE: Duration = Duration::from_secs(3);
-const MTU: u16 = 1200;
 const SMALL: PacketId = PacketId(0xfe01);
 const LARGE: PacketId = PacketId(0xfe02);
-const SPAWN: SquareCoord = SquareCoord {
-    x: 10695,
-    y: 9383,
-    z: 0,
-};
 
-struct TestServer {
-    dir: common::TestDir,
-    addr: SocketAddr,
-    shutdown: watch::Sender<bool>,
-    task: JoinHandle<EngineSummary>,
-}
-
-impl TestServer {
-    async fn start(config: ServerConfig) -> Self {
-        Self::start_in(config, common::TestDir::new()).await
-    }
-
-    async fn start_in(mut config: ServerConfig, dir: common::TestDir) -> Self {
-        config.save_dir = dir.0.clone();
-        config.bind_addr = LOCAL.parse().unwrap();
-        let server = BoundServer::bind(config).await.unwrap();
-        Self::launch(server, dir)
-    }
-
-    fn launch(server: BoundServer, dir: common::TestDir) -> Self {
-        let addr = server.local_addr();
-        assert_ne!(addr.port(), 0);
-        let (shutdown, rx) = watch::channel(false);
-        let task = tokio::spawn(server.run(rx));
-        Self {
-            dir,
-            addr,
-            shutdown,
-            task,
-        }
-    }
-
-    async fn connect(&self) -> Client {
-        let socket = UdpSocket::bind(LOCAL).await.unwrap();
-        Client::handshake(socket, self.addr).await
-    }
-
-    async fn stop(self) -> EngineSummary {
-        self.shutdown_and_save().await.0
-    }
-
-    async fn shutdown_and_save(self) -> (EngineSummary, common::TestDir) {
-        self.shutdown.send(true).unwrap();
-        let summary = timeout(DEADLINE, self.task).await.unwrap().unwrap();
-        assert_eq!(summary.unsent_commands, 0);
-        assert!(summary.save_error.is_none());
-        assert_eq!(summary.stats.malformed_packets, 0);
-        (summary, self.dir)
-    }
-}
-
-struct Client {
-    socket: UdpSocket,
-    server_addr: SocketAddr,
-    decoder: PassiveRakNetDecoder,
-    sequence: U24,
-    order: U24,
-}
-
-impl Client {
-    async fn handshake(socket: UdpSocket, server_address: SocketAddr) -> Self {
-        let client_address = socket.local_addr().unwrap();
-        let client_guid = u64::from(client_address.port());
-        let mut client = Self {
-            socket,
-            server_addr: server_address,
-            decoder: PassiveRakNetDecoder::default(),
-            sequence: U24::ZERO,
-            order: U24::ZERO,
-        };
-        let request = OfflinePacket::OpenConnectionRequest1(OpenConnectionRequest1 {
-            protocol_version: DEFAULT_PROTOCOL_VERSION,
-            mtu_size: MTU,
-        });
-        let DecodedDatagram::Offline(OfflinePacket::OpenConnectionReply1(first)) =
-            client.offline(request).await
-        else {
-            panic!("expected OpenConnectionReply1");
-        };
-        assert_ne!(first.server_guid, 0);
-        assert_eq!(first.mtu_size, MTU);
-
-        let request = OfflinePacket::OpenConnectionRequest2(OpenConnectionRequest2 {
-            server_address,
-            mtu_size: first.mtu_size,
-            client_guid,
-        });
-        let DecodedDatagram::Offline(OfflinePacket::OpenConnectionReply2(second)) =
-            client.offline(request).await
-        else {
-            panic!("expected OpenConnectionReply2");
-        };
-        assert_eq!(second.server_guid, first.server_guid);
-        assert_eq!(second.client_address, client_address);
-        assert_eq!(second.mtu_size, MTU);
-
-        client
-            .send_control(Control::ConnectionRequest {
-                client_guid,
-                request_time: 123,
-                use_security: false,
-            })
-            .await;
-        let Control::ConnectionRequestAccepted {
-            request_time: 123,
-            reply_time,
-            ..
-        } = client.recv_control().await
-        else {
-            panic!("expected ConnectionRequestAccepted");
-        };
-        client
-            .send_control(Control::NewIncomingConnection {
-                server_address,
-                internal_addresses: default_internal_addresses(),
-                request_time: 123,
-                reply_time,
-            })
-            .await;
-        client.wait_ack().await;
-        client
-    }
-
-    async fn offline(&mut self, packet: OfflinePacket) -> DecodedDatagram {
-        self.socket
-            .send_to(&packet.encode().unwrap(), self.server_addr)
-            .await
-            .unwrap();
-        self.recv().await
-    }
-
-    async fn recv(&mut self) -> DecodedDatagram {
-        let mut buf = [0; 1500];
-        let deadline = Instant::now() + DEADLINE;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match timeout(remaining, self.socket.recv_from(&mut buf))
-                .await
-                .unwrap()
-            {
-                Ok((n, src)) if src == self.server_addr => {
-                    return self.decoder.decode(&buf[..n]).unwrap();
-                }
-                Ok(_) => continue,
-                // ICMP Port Unreachable after server shutdown surfaces as ConnectionReset
-                // on Windows (and ConnectionRefused on connected sockets on Linux).
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused
-                    ) =>
-                {
-                    continue;
-                }
-                Err(err) => panic!("UDP recv_from failed: {err}"),
-            }
-        }
-    }
-
-    async fn wait_ack(&mut self) {
-        let last = self.sequence.wrapping_sub(1);
-        loop {
-            let DecodedDatagram::Ack { ranges, .. } = self.recv().await else {
-                panic!("expected ACK for datagram {last}");
-            };
-            if ranges.iter().any(|r| r.contains(last)) {
-                return;
-            }
-        }
-    }
-
-    async fn recv_control(&mut self) -> Control {
-        loop {
-            match self.recv().await {
-                DecodedDatagram::Ack { .. } => continue,
-                DecodedDatagram::Data {
-                    sequence, frames, ..
-                } => {
-                    let ack = encode_ack(&[AckRange::single(sequence)]).unwrap();
-                    self.socket.send_to(&ack, self.server_addr).await.unwrap();
-                    let DecodedMessage::Control(packet) =
-                        frames.into_iter().next().unwrap().message
-                    else {
-                        panic!("expected control packet");
-                    };
-                    return packet;
-                }
-                other => panic!("unexpected datagram: {other:?}"),
-            }
-        }
-    }
-
-    async fn datagram(&mut self, frames: Vec<EncapsulatedFrame>) {
-        let data = DataDatagram {
-            flags: DATAGRAM_FLAG_DATA_DEFAULT,
-            sequence: self.sequence,
-            frames,
-        }
-        .encode()
-        .unwrap();
-        assert!(data.len() <= usize::from(MTU));
-        self.socket.send_to(&data, self.server_addr).await.unwrap();
-        self.sequence = self.sequence.next();
-    }
-
-    async fn send(&mut self, payload: &[u8]) {
-        if let [0x86, 0, id @ (0x0e | 0x2e | 0x74), ..] = payload {
-            let sequenced = *id == 0x0e;
-            self.datagram(vec![EncapsulatedFrame {
-                reliability: if sequenced {
-                    WireReliability::UnreliableSequenced
-                } else {
-                    WireReliability::Unreliable
-                },
-                reliable_index: None,
-                sequencing_index: sequenced.then_some(self.sequence),
-                ordering_index: sequenced.then_some(U24::ZERO),
-                ordering_channel: sequenced.then_some(ChannelId(5)),
-                split: None,
-                payload: payload.to_vec().into(),
-            }])
-            .await;
-            return;
-        }
-        let chunks = payload.chunks(1000);
-        let count = chunks.len() as u32;
-        for (index, chunk) in chunks.enumerate() {
-            self.datagram(vec![EncapsulatedFrame {
-                reliability: WireReliability::ReliableOrdered,
-                reliable_index: Some(self.sequence),
-                sequencing_index: None,
-                ordering_index: Some(self.order),
-                ordering_channel: Some(ChannelId(0)),
-                split: (count > 1).then_some(SplitHeader {
-                    count,
-                    id: self.order.value() as u16,
-                    index: index as u32,
-                }),
-                payload: chunk.to_vec().into(),
-            }])
-            .await;
-        }
-        self.order = self.order.next();
-    }
-
-    async fn send_control(&mut self, packet: Control) {
-        self.send(&packet.encode().unwrap()).await;
-    }
-
-    async fn receive_app(&mut self) -> WireEnvelope {
-        loop {
-            match self.recv().await {
-                DecodedDatagram::Ack { .. } => continue,
-                DecodedDatagram::Data {
-                    sequence, frames, ..
-                } => {
-                    self.socket
-                        .send_to(
-                            &encode_ack(&[AckRange::single(sequence)]).unwrap(),
-                            self.server_addr,
-                        )
-                        .await
-                        .unwrap();
-                    let Some(frame) = frames.first() else {
-                        continue;
-                    };
-                    assert_eq!(frames.len(), 1);
-                    let DecodedMessage::Application(bytes) = &frame.message else {
-                        panic!("expected app frame")
-                    };
-                    let envelope = WireEnvelope::decode(bytes.clone()).unwrap();
-                    match &envelope {
-                        WireEnvelope::Game(GamePacketFrame {
-                            id:
-                                PacketId(
-                                    40 | 43 | 49 | 50 | 54 | 55 | 56 | 100 | 102 | 105 | 106 | 108
-                                    | 115 | 117 | 218 | 271 | 294,
-                                ),
-                            ..
-                        }) => assert_eq!(frame.reliability, WireReliability::Reliable),
-                        WireEnvelope::Game(GamePacketFrame {
-                            id: PacketId(45 | 48 | 116),
-                            ..
-                        }) => assert_eq!(frame.reliability, WireReliability::Unreliable),
-                        WireEnvelope::Game(GamePacketFrame {
-                            id: PacketId(14), ..
-                        }) => {
-                            assert_eq!(frame.reliability, WireReliability::UnreliableSequenced);
-                            assert_eq!(frame.ordering_channel, Some(ChannelId(5)));
-                        }
-                        WireEnvelope::Game(GamePacketFrame {
-                            id: PacketId(168), ..
-                        }) => {
-                            assert_eq!(frame.reliability, WireReliability::ReliableOrdered);
-                            assert_eq!(frame.ordering_channel, Some(ChannelId(12)));
-                        }
-                        _ => {
-                            assert_eq!(frame.reliability, WireReliability::ReliableOrdered);
-                            assert_eq!(frame.ordering_channel, Some(ChannelId(0)));
-                        }
-                    }
-                    return envelope;
-                }
-                other => panic!("unexpected datagram: {other:?}"),
-            }
-        }
-    }
-
-    async fn game_reply(&mut self, id: PacketId) -> GamePacketFrame {
-        let WireEnvelope::Game(frame) = self.receive_app().await else {
-            panic!("expected game packet")
-        };
-        assert_eq!(frame.id, id);
-        frame
-    }
-
-    async fn game_reply_skip_heartbeat(&mut self, id: PacketId) -> GamePacketFrame {
-        loop {
-            let WireEnvelope::Game(frame) = self.receive_app().await else {
-                panic!("expected game packet")
-            };
-            if frame.id == packet_id::PLAYER_UPDATE_RELIABLE
-                && id != packet_id::PLAYER_UPDATE_RELIABLE
-            {
-                continue;
-            }
-            assert_eq!(frame.id, id);
-            return frame;
-        }
-    }
-
-    async fn begin_login(&mut self, username: &str, pipelined: bool) {
-        self.send(&[44, 0, 0, 0, 0]).await;
-        let login = LoginRequest {
-            username: username.into(),
-            password: "x".repeat(60),
-            client_version: "42.23.0".into(),
-            auth_type: 1,
-        }
-        .encode()
-        .unwrap()
-        .encode();
-        if pipelined {
-            self.send(&login).await;
-        }
-        assert_eq!(
-            self.receive_app().await,
-            ZNetServerConfig::default().encode().unwrap()
-        );
-        if !pipelined {
-            self.send(&login).await;
-        }
-    }
-
-    async fn receive_resource(&mut self, section: DataSection) -> Vec<u8> {
-        let mut parts = Vec::new();
-        let mut received = 0;
-        loop {
-            let frame = self.game_reply(packet_id::REQUEST_DATA).await;
-            let part = WorldDataChunk::decode(&frame.payload).unwrap();
-            assert_eq!(part.section, section);
-            received += part.data.len();
-            let total = part.total_size;
-            parts.push(part);
-            if received >= total {
-                break;
-            }
-        }
-        WorldDataChunk::reassemble(&parts).unwrap().to_vec()
-    }
-
-    async fn phase_one(&mut self, username: &str, pipelined: bool) -> Option<Vec<u8>> {
-        self.begin_login(username, pipelined).await;
-        for expected in ServerBootstrapChunk::vanilla() {
-            let reply = self.game_reply(packet_id::SPAWN_REGION).await;
-            assert_eq!(
-                ServerBootstrapChunk::decode(&reply.payload).unwrap(),
-                expected
-            );
-        }
-        let details = self.receive_resource(DataSection::ConnectionDetails).await;
-        assert!(details.len() > 1024 && details.ends_with(b"DICTIONARY_PACKET_END"));
-        self.send(&[134, 0, 43, 3, 0]).await;
-        let clock = self.game_reply(packet_id::SYNC_CLOCK).await;
-        assert_eq!(
-            GameTimePacket::decode(&clock.payload).unwrap().time_of_day,
-            9.0
-        );
-        self.send(
-            &LoadPlayerProfileRequest { slot: 0 }
-                .encode()
-                .unwrap()
-                .encode(),
-        )
-        .await;
-        let profile = self.game_reply(packet_id::LOAD_PLAYER_PROFILE).await;
-        let saved = match profile.payload.as_ref() {
-            [0, 0] => None,
-            [1, 0, body @ ..] => {
-                let mut r = PacketReader::new(body);
-                let pos = [
-                    r.read_f32_be().unwrap(),
-                    r.read_f32_be().unwrap(),
-                    r.read_f32_be().unwrap(),
-                ];
-                assert_eq!(r.read_i32_be().unwrap(), 253);
-                assert!(!r.read_bool().unwrap());
-                assert_eq!(r.read_pz_string_i16().unwrap(), username);
-                let blob = r.read_bytes_u32_be().unwrap();
-                r.ensure_eof().unwrap();
-                assert_eq!(&blob[..2], &[1, 1]);
-                for (bytes, value) in blob[10..22].as_chunks::<4>().0.iter().zip(pos) {
-                    assert_eq!(*bytes, value.to_be_bytes());
-                }
-                self.send(&[134, 0, 4, 1]).await;
-                assert_eq!(
-                    &self
-                        .game_reply(packet_id::LOAD_PLAYER_PROFILE)
-                        .await
-                        .payload[..],
-                    &[0, 1]
-                );
-                Some(blob.to_vec())
-            }
-            _ => panic!("invalid slot-zero profile"),
-        };
-        self.send(&[134, 0, 2]).await;
-        assert_eq!(
-            &self
-                .game_reply(packet_id::LOGIN_QUEUE_REQUEST)
-                .await
-                .payload[..],
-            &[1]
-        );
-        for id in 1..=5 {
-            if id == 5 {
-                self.send(&[134, 0, 194]).await;
-                self.game_reply(PacketId(193)).await;
-                self.game_reply(PacketId(144)).await;
-                self.send(&[134, 1, 38]).await;
-                let radio = self.game_reply(packet_id::RADIO_SERVER_DATA).await;
-                assert_eq!(
-                    RadioServerData::decode(&radio.payload).unwrap(),
-                    RadioServerData::Reply(vec![])
-                );
-                self.send(&[134, 0, 218]).await;
-                let fishing = self.game_reply(packet_id::FISHING_DATA).await;
-                assert!(matches!(
-                    FishingData::decode(&fishing.payload),
-                    Ok(FishingData::Reply(_))
-                ));
-            }
-            self.send(&[134, 0, 43, 1, id]).await;
-            let data = self.receive_resource(id.try_into().unwrap()).await;
-            match id {
-                1 => {
-                    assert_eq!(data.len(), 4010);
-                    assert_eq!(&data[..4], b"PSTZ");
-                }
-                2 => assert_eq!(data, [0; 2]),
-                3 => assert_eq!(data, [0; 4]),
-                4 => assert_eq!(data, [0; 5]),
-                5 => {
-                    assert_eq!(data.len(), 3921);
-                    assert_eq!(&data[..4], &4016016i32.to_be_bytes());
-                    assert_eq!(&data[4..8], &3913i32.to_be_bytes());
-                }
-                _ => unreachable!(),
-            }
-        }
-        saved
-    }
-
-    async fn finish_loading(&mut self) {
-        self.send(&[134, 0, 3, 0, 0, 0, 0, 0, 0, 39, 94]).await;
-        assert_eq!(
-            &self.game_reply(packet_id::LOGIN_QUEUE_DONE).await.payload[..],
-            &[0; 8]
-        );
-        let request = SyncClockPacket {
-            client_ns: 12345,
-            server_ns: 0,
-        };
-        self.send(&request.encode().unwrap().encode()).await;
-        let clock = self.game_reply(packet_id::TIME_SYNC).await;
-        let reply = SyncClockPacket::decode(&clock.payload).unwrap();
-        assert_eq!(reply.client_ns, request.client_ns);
-        assert!(reply.server_ns > 0);
-    }
-
-    async fn stream_chunks(&mut self, count: i32) {
-        self.request_chunks(0, count).await;
-        self.receive_chunks(count).await;
-    }
-
-    async fn request_chunks(&mut self, start: i32, count: i32) {
-        let center = SPAWN.chunk_coord();
-        let radius = if count == 1 { 0 } else { 6 };
-        let mut batch = PacketWriter::new();
-        batch.write_bytes(&[134, 0, 41]);
-        batch.write_i32_be(count);
-        for i in 0..count {
-            batch.write_i32_be(start + i);
-            batch.write_i32_be(center.x - radius + i % 13);
-            batch.write_i32_be(center.y - radius + i / 13);
-            batch.write_i64_be(0);
-        }
-        self.send(batch.as_slice()).await;
-    }
-
-    async fn receive_chunks(&mut self, count: i32) {
-        let mut parts = std::collections::BTreeSet::new();
-        let mut complete = 0;
-        while complete < count {
-            let frame = self.game_reply(packet_id::SENT_CHUNK).await;
-            let mut r = frame.reader();
-            let serial = r.read_i32_be().unwrap();
-            let total = r.read_i32_be().unwrap();
-            let part = r.read_i32_be().unwrap();
-            let size = r.read_i32_be().unwrap();
-            let offset = r.read_i32_be().unwrap();
-            let len = r.read_i32_be().unwrap();
-            assert!((0..count).contains(&serial) && (0..total).contains(&part));
-            assert_eq!(offset, part * 1000);
-            assert_eq!(len, (size - offset).min(1000));
-            assert_eq!(r.remaining(), len as usize);
-            if part == 0 {
-                assert_eq!(r.read_u8().unwrap(), 0x78);
-            }
-            if parts.insert((serial, part))
-                && parts.range((serial, 0)..=(serial, total)).count() == total as usize
-            {
-                complete += 1;
-            }
-        }
-    }
-
-    async fn enter_world(&mut self, name: &str, x: f32, chunks: i32) -> i16 {
-        let saved = self.phase_one(name, true).await;
-        self.stream_chunks(chunks).await;
-        if saved.is_none() {
-            let mut create = PacketWriter::new();
-            create.write_bytes(&[134, 0, 5, 0]);
-            create.write_pz_string_i16("Muldraugh, KY").unwrap();
-            create.write_i32_be(1);
-            for field in [name, "Test", "Kate"] {
-                create.write_pz_string_i16(field).unwrap();
-            }
-            create.write_i32_be(1);
-            create.write_pz_string_i16("base:unemployed").unwrap();
-            create.write_i32_be(0);
-            create.write_i32_be(0);
-            create.write_pz_string_i16("VoiceFemale").unwrap();
-            create.write_f32_be(0.0);
-            create.write_i32_be(0);
-            create.write_i16_be(2);
-            for (slot, item, texture) in [
-                ("base:belt", "Belt2", "Item_Belt"),
-                ("base:pants", "Trousers_Denim", "Item_TrousersDenimBlue"),
-            ] {
-                for field in [slot, item, texture] {
-                    create.write_pz_string_i16(field).unwrap();
-                }
-                for _ in 0..4 {
-                    create.write_f32_be(1.0);
-                }
-                create.write_i32_be(0);
-                create.write_i32_be(-1);
-                for _ in 0..4 {
-                    create.write_f32_be(1.0);
-                }
-            }
-            create.write_bytes(&[0; 11]); // Minimal HumanVisual
-            create.write_i16_be(0);
-            self.send(create.as_slice()).await;
-            let spawn = self.game_reply(packet_id::CREATE_PLAYER).await;
-            assert_eq!(&spawn.payload[11..15], &x.to_be_bytes());
-            assert_eq!(&spawn.payload[15..19], &9383.5f32.to_be_bytes());
-            for (slot, index) in [("base:belt", 0i16), ("base:pants", 1)] {
-                let reference = [slot.as_bytes(), &index.to_be_bytes()].concat();
-                assert!(
-                    spawn
-                        .payload
-                        .windows(reference.len())
-                        .any(|w| w == reference)
-                );
-            }
-            for (id, len) in [
-                (packet_id::SERVER_MAP, 26),
-                (packet_id::META_DATA, 19),
-                (packet_id::CLIMATE_MANAGER, 152),
-            ] {
-                assert_eq!(self.game_reply(id).await.payload.len() + 3, len);
-            }
-        }
-        self.finish_loading().await;
-        // Reliable bootstrap requests can overtake ReliableOrdered PlayerConnect.
-        self.request_items(ContainerId::ObjectContainer {
-            square: SPAWN,
-            object_index: 3,
-            container_index: 1,
-        })
-        .await;
-        self.send(&[134, 0, 187]).await;
-        self.send(&[134, 0, 209, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
-            .await;
-        self.game_reply(packet_id::SCOREBOARD_UPDATE).await;
-        self.send(&[134, 0, 6, 0, 13]).await;
-        self.game_reply(PacketId(269)).await;
-        for kind in [0i32, 2, 6, 3, 8] {
-            let join = self.game_reply(PacketId(270)).await;
-            assert_eq!(&join.payload[..4], &kind.to_be_bytes());
-            assert_eq!(&self.game_reply(PacketId(275)).await.payload[..], &[0, 0]);
-        }
-        assert!(self.game_reply(PacketId(277)).await.payload.is_empty());
-        let local = self.game_reply(packet_id::CONNECTED_PLAYER).await;
-        assert_eq!(&local.payload[..3], &[255, 255, 0]);
-        let id = i16::from_be_bytes(local.payload[3..5].try_into().unwrap());
-        let role = self.game_reply(packet_id::PLAYER_ROLE).await;
-        assert_eq!(role.payload.len(), 54);
-        assert_eq!(&role.payload[..2], &id.to_be_bytes());
-        self.game_reply(packet_id::CLIMATE_MANAGER).await;
-        if let Some(blob) = saved {
-            let stats = self.game_reply(packet_id::PLAYER_STATS).await;
-            let stats = PlayerStatsPacket::decode(&stats.payload).unwrap();
-            assert_eq!(stats.online_id, OnlineId(id));
-            let player = CreatePlayerResponse::decode_saved(0, &blob, &stats).unwrap();
-            assert_eq!(player.pos.x, x);
-            assert_eq!(player.display_name, name);
-            assert_eq!(player.descriptor.id, i32::from(id) + 1);
-            for (index, item) in player.inventory.iter().enumerate() {
-                assert_eq!(
-                    item.item_id,
-                    STARTER_ITEM_BASE + i32::from(id) * 128 + index as i32 + 1
-                );
-            }
-            assert_eq!(player.descriptor.forename, name);
-            assert_eq!(player.worn.len(), 2);
-        }
-        id
-    }
-
-    async fn expect_remote(&mut self, name: &str, id: i16) {
-        let other = self.game_reply(packet_id::CONNECTED_PLAYER).await;
-        let presence = ConnectedPlayerPacket::decode(&other.payload).unwrap();
-        assert_eq!(presence.online_id.0, id);
-        assert_eq!(presence.username, name);
-        let ConnectedPlayerKind::Remote(appearance) = presence.kind else {
-            panic!("expected remote")
-        };
-        assert_eq!(appearance.items.len(), 2);
-        assert_eq!(appearance.items[0].clothing_item, "Belt");
-    }
-
-    async fn items(&mut self, container: ContainerId) -> Vec<InventoryItem> {
-        let frame = self
-            .game_reply_skip_heartbeat(packet_id::ADD_INVENTORY_ITEM_TO_CONTAINER)
-            .await;
-        let add = AddInventoryItemToContainerPacket::decode(&frame.payload).unwrap();
-        assert_eq!(add.container, Some(container));
-        add.items
-    }
-
-    async fn request_items(&mut self, container: ContainerId) {
-        let request = RequestItemsForContainerPacket {
-            player_id: 0,
-            container,
-        };
-        self.send(&request.encode().unwrap().encode()).await;
-    }
-
-    async fn expect_open_door(&mut self, square: SquareCoord, index: i16) {
-        let frame = self.game_reply(packet_id::SYNC_ISO_OBJECT).await;
-        let door = SyncIsoObjectPacket::decode(&frame.payload).unwrap();
-        assert_eq!((door.square, door.object_index), (square, index));
-        assert!(door.is_open && !door.locked);
-    }
-
-    async fn ping(&mut self) {
-        self.send_control(Control::ConnectedPing { ping_time: 456 })
-            .await;
-        assert!(matches!(
-            self.recv_control().await,
-            Control::ConnectedPong { ping_time: 456, .. }
-        ));
-    }
-
-    async fn expect_disconnect(&mut self) {
-        assert_eq!(
-            self.recv_control().await,
-            Control::DisconnectionNotification
-        );
-    }
-
-    async fn expect_server_quit_and_disconnect(&mut self) {
-        let quit = self.game_reply_skip_heartbeat(packet_id::SERVER_QUIT).await;
-        assert_eq!(quit.encode().as_ref(), &[0x86, 0x00, 0x6c]);
-        assert_eq!(
-            ServerQuitPacket::decode(&quit.payload).unwrap(),
-            ServerQuitPacket
-        );
-        self.expect_disconnect().await;
-    }
-}
+#[path = "common/udp.rs"]
+pub mod udp;
+use udp::*;
 
 fn game(id: PacketId, len: usize) -> GamePacketFrame {
     GamePacketFrame {
@@ -768,14 +46,17 @@ fn game(id: PacketId, len: usize) -> GamePacketFrame {
 
 #[tokio::test]
 async fn late_chunk_acks_do_not_lose_frames_when_raknet_window_fills() {
-    let server = TestServer::start(ServerConfig::default()).await;
+    let server = TestServer::start(ServerConfig {
+        tick_rate_hz: 120,
+        ..Default::default()
+    })
+    .await;
     let mut client = server.connect().await;
     client.phase_one("stream", true).await;
     client.request_chunks(0, 169).await;
     client.request_chunks(169, 169).await;
     // Two batches require 676 reliable frames; the RakNet TX window holds 512.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    client.receive_chunks(338).await;
+    client.receive_chunks_with_delayed_acks(338, 512).await;
     let summary = server.stop().await;
     assert_eq!(summary.stats.rate_limited_drops, 0);
 }
@@ -956,6 +237,7 @@ async fn milestone_shared_world_race_and_restart_over_udp() {
     update.write_f32_be(0.01);
     update.write_bytes(&[0, 255, 255]);
     alice.send(update.as_slice()).await;
+    alice.game_reply(packet_id::SERVER_MAP).await;
     let moved = bob.game_reply(packet_id::PLAYER_UPDATE_RELIABLE).await;
     assert_eq!(&moved.payload[..2], &a.to_be_bytes());
     assert_eq!(&moved.payload[2..], &update.as_slice()[5..]);
@@ -1248,7 +530,7 @@ impl ChunkProvider for SpawnChunk {
             sprite_name: "test_crate".into(),
         };
         Some(LoadedChunk {
-            wire_bytes: self.get_chunk_wire_bytes(coord)?,
+            wire_bytes: self.get_chunk_wire_bytes(coord)?.into(),
             doors: vec![door(false, 128), door(true, 6)],
             containers: vec![
                 chest(SquareCoord { x: 10694, ..SPAWN }),
@@ -1509,7 +791,8 @@ async fn two_udp_clients_handshake_exchange_and_reconnect() {
     }
     let mut reconnected = Client::handshake(a.socket, a.server_addr).await;
     reconnected.ping().await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    reconnected.send(b"\x86\x00\x74\x00\x04host").await;
+    reconnected.game_reply(packet_id::PING).await;
     let summary = server.stop().await;
     reconnected.expect_disconnect().await;
     assert_eq!(summary.stats.admitted_peers, 3);
@@ -1615,7 +898,7 @@ impl ChunkProvider for MultiClassLootChunk {
     }
 
     fn load_chunk(&self, coord: ChunkCoord) -> Option<LoadedChunk> {
-        let wire_bytes = self.get_chunk_wire_bytes(coord)?;
+        let wire_bytes = self.get_chunk_wire_bytes(coord)?.into();
         let center = SPAWN.chunk_coord();
         if coord == center {
             return Some(LoadedChunk {
@@ -2112,23 +1395,25 @@ async fn stationary_player_2s_heartbeat_rebroadcasts_000d_over_udp() {
     update.write_f32_be(0.01);
     update.write_bytes(&[0, 255, 255]);
     alice.send(update.as_slice()).await;
+    alice.game_reply(packet_id::SERVER_MAP).await;
 
     let first = bob.game_reply(packet_id::PLAYER_UPDATE_RELIABLE).await;
     assert_eq!(&first.payload[..2], &a.to_be_bytes());
-    let quiet_since = Instant::now();
+    let heartbeat = {
+        let update = bob.game_reply(packet_id::PLAYER_UPDATE_RELIABLE);
+        tokio::pin!(update);
+        assert!(
+            timeout(Duration::from_millis(1800), &mut update)
+                .await
+                .is_err(),
+            "early heartbeat"
+        );
 
-    // Wait up to 4.5s (well inside stock client's 5s timeoutRemotePlayers cutoff) for keepalive 0x000D.
-    let heartbeat = timeout(
-        Duration::from_millis(4_500),
-        bob.game_reply(packet_id::PLAYER_UPDATE_RELIABLE),
-    )
-    .await
-    .expect("observer must receive silent-player 0x000D heartbeat before 5s cutoff");
-    let elapsed = quiet_since.elapsed();
-    assert!(
-        elapsed >= Duration::from_millis(1_800),
-        "heartbeat fired too early: {elapsed:?}"
-    );
+        // Wait up to 4.5s (well inside stock client's 5s timeoutRemotePlayers cutoff) for keepalive 0x000D.
+        timeout(Duration::from_millis(2_700), update)
+            .await
+            .expect("observer must receive silent-player 0x000D heartbeat before 5s cutoff")
+    };
     let decoded = PlayerUpdateReliable::decode(&heartbeat.payload).unwrap();
     assert_eq!(decoded.player_slot, a);
     assert_eq!(decoded.pos.x, 10696.5);
@@ -2367,7 +1652,6 @@ async fn timed_transfer_anti_dupe_and_mid_animation_cancel_over_udp() {
     };
 
     // 1. Alice starts picking up Base.Axe -> receives Accept with duration_ms > 0 (NOT instant Done!).
-    let started = Instant::now();
     alice.send(&grab_axe(21)).await;
     let accept_frame = alice
         .game_reply_skip_heartbeat(packet_id::ITEM_TRANSACTION)
@@ -2393,9 +1677,17 @@ async fn timed_transfer_anti_dupe_and_mid_animation_cancel_over_udp() {
     );
 
     // 3. After timer elapses, Alice gets 0x007E + 0x007D + Done (and Bob observes 0x007E + 0x007D).
-    let rem = alice
-        .game_reply_skip_heartbeat(packet_id::REMOVE_INVENTORY_ITEM_FROM_CONTAINER)
-        .await;
+    let rem = {
+        let removal =
+            alice.game_reply_skip_heartbeat(packet_id::REMOVE_INVENTORY_ITEM_FROM_CONTAINER);
+        tokio::pin!(removal);
+        let earliest = Duration::from_millis((duration_ms as u64).saturating_sub(100));
+        assert!(
+            timeout(earliest, &mut removal).await.is_err(),
+            "early transfer"
+        );
+        removal.await
+    };
     assert_eq!(
         rem,
         bob.game_reply_skip_heartbeat(packet_id::REMOVE_INVENTORY_ITEM_FROM_CONTAINER)
@@ -2416,11 +1708,6 @@ async fn timed_transfer_anti_dupe_and_mid_animation_cancel_over_udp() {
         ItemTransactionPacket::decode(&done_frame.payload).unwrap(),
         ItemTransactionPacket::Done { .. }
     ));
-    assert!(
-        started.elapsed() >= Duration::from_millis((duration_ms as u64).saturating_sub(100)),
-        "transaction completed too early: {:?} < {duration_ms}ms",
-        started.elapsed()
-    );
 
     // 4. Mid-animation cancel: Alice starts picking up Book, immediately cancels via 0x0078 Reject!
     let grab_book = |tx_id| {
@@ -2451,8 +1738,10 @@ async fn timed_transfer_anti_dupe_and_mid_animation_cancel_over_udp() {
                 .encode(),
         )
         .await;
-    // Wait briefly so cancel is processed, then Bob can immediately claim the unreserved Book!
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    alice.send(&[134, 0, 187]).await;
+    alice
+        .game_reply_skip_heartbeat(packet_id::SCOREBOARD_UPDATE)
+        .await;
     bob.send(&grab_book(24)).await;
     let bob_accept = bob
         .game_reply_skip_heartbeat(packet_id::ITEM_TRANSACTION)
@@ -2494,7 +1783,7 @@ impl ChunkProvider for InteractiveChunk {
     }
 
     fn load_chunk(&self, coord: ChunkCoord) -> Option<LoadedChunk> {
-        let wire_bytes = self.get_chunk_wire_bytes(coord)?;
+        let wire_bytes = self.get_chunk_wire_bytes(coord)?.into();
         if coord != SPAWN.chunk_coord() {
             return Some(LoadedChunk {
                 wire_bytes,
@@ -2927,7 +2216,7 @@ async fn interactive_appliances_equip_wear_eat_and_visual_climb_relays_over_udp(
     assert_eq!(pstats_frame.payload.len(), PlayerStatsPacket::PAYLOAD_LEN);
     let pstats1 = PlayerStatsPacket::decode(&pstats_frame.payload).unwrap();
     assert_eq!(pstats1.online_id, OnlineId(a));
-    assert!(pstats1.stats[7] < 0.2, "eating must reduce hunger");
+    assert_eq!(pstats1.stats[7], 0.0);
     assert!(pstats1.nutrition[0] > 1600.0, "eating must add calories");
     assert!(
         pstats1.health_from_food_timer > 0.0,
@@ -2962,10 +2251,7 @@ async fn interactive_appliances_equip_wear_eat_and_visual_climb_relays_over_udp(
         .await;
     assert_eq!(pstats2_frame.payload.len(), PlayerStatsPacket::PAYLOAD_LEN);
     let pstats2 = PlayerStatsPacket::decode(&pstats2_frame.payload).unwrap();
-    assert!(
-        pstats2.stats[7] < pstats1.stats[7],
-        "finishing food must move hunger further toward 0.0"
-    );
+    assert_eq!(pstats2.stats[7], 0.0);
     assert!(
         pstats2.health_from_food_timer > pstats1.health_from_food_timer,
         "finishing food must extend healthFromFoodTimer"
@@ -3131,6 +2417,7 @@ async fn live_chat_general_say_shout_and_whisper_pm_lifecycle_over_udp() {
     }
     move_bob.write_bytes(&[0, 64, 0, 0, 0, 255, 255]);
     bob.send(move_bob.as_slice()).await;
+    bob.game_reply(packet_id::SERVER_MAP).await;
     alice.game_reply(packet_id::PLAYER_UPDATE_RELIABLE).await;
 
     // Say should NOT reach Bob, whereas Shout (chat_id = 2) DOES reach Bob!
@@ -3518,7 +2805,7 @@ async fn sync_iso_object_stove_dial_and_window_smash_broken_glass_over_udp() {
         z: 0,
     };
 
-    // 1. Inbound C->S 0x00C5 Stove Settings dialog clamps maxTemperature (0..=500) & secondsTimer (>=0).
+    // 1. ISOvenUI:ChangeKnob sync (the OK button uses ClientCommand).
     let stove_dial = SyncIsoObject::Stove {
         square: stove_sq,
         object_index: 2,

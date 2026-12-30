@@ -23,7 +23,7 @@ use crate::map::{
     MAX_CHUNK_BIN_BYTES, cell_lotheader_path, cell_lotpack_path, parse_chunk_bin_header,
     save_chunk_path,
 };
-use crate::tiles::{JUMBO_TREE_SYNTHETIC_ID, JUMBO_TREE_SYNTHETIC_NAME, TileDefinitions};
+use crate::tiles::{JUMBO_TREE_SYNTHETIC_NAME, TileDefinitions, TileSpriteDef};
 use crate::zlib::{crc32_ieee, encode_zlib_stored};
 
 /// Project Zomboid Build `42.23.0` world serialization version (`0x000000FD`).
@@ -134,7 +134,62 @@ enum SerializedObjectKind {
     },
     Tree {
         logs: u8,
+        erosion: Option<ErosionTree>,
     },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ErosionTree {
+    species: u8,
+    name: &'static str,
+    stage: u8,
+}
+
+// NatureTrees.init: stage selects the trunk; summer foliage is a separate child sprite.
+fn seasonal_tree<'a>(
+    defs: &'a TileDefinitions,
+    tile: &TileSpriteDef,
+) -> Option<(&'a TileSpriteDef, Option<i32>, ErosionTree)> {
+    let (sheet, index) = tile.name.rsplit_once("_1_")?;
+    let index = index.parse::<u8>().ok()?;
+    let (species, stage, base, stride) = if let Some(s) = sheet.strip_suffix("JUMBOXXL") {
+        (s, 7, 0, 1)
+    } else if let Some(s) = sheet.strip_suffix("JUMBOXL") {
+        (s, 6, 0, 1)
+    } else if let Some(s) = sheet.strip_suffix("JUMBO") {
+        (s, 4 + index % 2, index % 2, 2)
+    } else {
+        (sheet, index % 4, index % 4, 4)
+    };
+    let (species, name) = match species {
+        "e_americanholly" => (0, "American Holly"),
+        "e_canadianhemlock" => (1, "Canadian Hemlock"),
+        "e_virginiapine" => (2, "Virginia Pine"),
+        "e_riverbirch" => (3, "Riverbirch"),
+        "e_cockspurhawthorn" => (4, "Cockspur Hawthorn"),
+        "e_dogwood" => (5, "Dogwood"),
+        "e_carolinasilverbell" => (6, "Carolina Silverbell"),
+        "e_yellowwood" => (7, "Yellowwood"),
+        "e_easternredbud" => (8, "Eastern Redbud"),
+        "e_redmaple" => (9, "Redmaple"),
+        "e_americanlinden" => (10, "American Linden"),
+        _ => return None,
+    };
+    let trunk = defs.get_by_name(&format!("{sheet}_1_{base}"))?;
+    let foliage = if species < 3 {
+        None // evergreens
+    } else {
+        defs.sprite_id_by_name(&format!("{sheet}_1_{}", base + 3 * stride))
+    };
+    Some((
+        trunk,
+        foliage,
+        ErosionTree {
+            species,
+            name,
+            stage,
+        },
+    ))
 }
 
 struct ExtractedChunkObjects {
@@ -363,17 +418,40 @@ pub fn synthesize_chunk_42_23_with_tiles(
             if let Some(defs) = tile_defs
                 && let Some(raw_def) = defs.get_by_name(name)
             {
-                // Replace raw `.lotheader` jumbo_tree_01_0 placeholders with a deterministic
-                // vanilla seasonal IsoTree sprite (real Build 42.23.0 server-ref chunks never emit
-                // the invisible synthetic 0x001C1800 placeholder).
-                let def = if raw_def.sprite_id == JUMBO_TREE_SYNTHETIC_ID
-                    || raw_def.name == JUMBO_TREE_SYNTHETIC_NAME
-                {
-                    defs.resolve_seasonal_tree(world_x, world_y)
-                        .unwrap_or(raw_def)
-                } else {
-                    raw_def
-                };
+                let mut def = raw_def;
+                let mut erosion = None;
+                let mut attachments = Vec::new();
+                if def.tree_logs.is_some() {
+                    let vegetation = name.starts_with("vegetation_trees_");
+                    let natural = objects
+                        .iter()
+                        .find(|o| o.is_solid_floor)
+                        .is_some_and(|o| o.sprite_name.starts_with("blends_natural"));
+                    if vegetation && !natural {
+                        continue;
+                    }
+                    if (vegetation || name == JUMBO_TREE_SYNTHETIC_NAME)
+                        && let Some(jumbo) = defs.resolve_seasonal_tree(world_x, world_y)
+                    {
+                        def = jumbo;
+                        // shortcut: use stage 2 until server-side erosion noise selects stage 2 or 3.
+                        if vegetation
+                            && let Some((species, _)) = jumbo.name.split_once("JUMBO")
+                            && let Some(regular) = defs.get_by_name(&format!("{species}_1_2"))
+                        {
+                            def = regular;
+                        }
+                    }
+                    if sq.z == 0
+                        && natural
+                        && let Some((trunk, foliage, tree)) = seasonal_tree(defs, def)
+                    {
+                        def = trunk;
+                        attachments.extend(foliage);
+                        erosion = Some(tree);
+                    }
+                    objects.retain(|o| !matches!(o.kind, SerializedObjectKind::Tree { .. }));
+                }
                 if def.is_floor_overlay {
                     if let Some(parent) = objects.iter_mut().find(|o| o.is_solid_floor)
                         && parent.attachments.len() < usize::from(u8::MAX)
@@ -464,7 +542,7 @@ pub fn synthesize_chunk_42_23_with_tiles(
                         }
                     }
                 } else if let Some(logs) = def.tree_logs {
-                    SerializedObjectKind::Tree { logs }
+                    SerializedObjectKind::Tree { logs, erosion }
                 } else {
                     SerializedObjectKind::Static
                 };
@@ -479,7 +557,7 @@ pub fn synthesize_chunk_42_23_with_tiles(
                     sprite_id: def.sprite_id,
                     sprite_name: def.name.clone(),
                     kind,
-                    attachments: Vec::new(),
+                    attachments,
                     containers: slots,
                     is_solid_floor: def.is_solid_floor,
                     is_block_rain: def.is_block_rain,
@@ -645,15 +723,16 @@ fn encode_iso_chunk_v253(
     raw.extend_from_slice(&0i64.to_be_bytes()); // crc32 placeholder [9..17]
 
     // 2. 19-byte IsoChunk WorldVersion 253 header [17..36].
-    raw.push(0x00); // chunk flags
-    raw.push(0x0F); // 4-neighbor blend directions (N|S|W|E)
-    raw.push(0x00); // extra blending/room entry count = 0
+    raw.push(0x00); // blendingDoneFull
+    raw.push(0x0F); // blendingModified (N|S|W|E)
+    raw.push(0x00); // blendingDonePartial
     raw.extend_from_slice(&[0x01, 0x1F, 0x00, 0x00]); // verified Build 42.23.0 header constants
     raw.extend_from_slice(&max_level.to_be_bytes());
     raw.extend_from_slice(&min_level.to_be_bytes());
     raw.extend_from_slice(&0i32.to_be_bytes()); // floor blood splat count = 0
 
     // 3. 64 columns in X-major, Y-minor order (matching Build 42.23.0 IsoChunk & LotPack order).
+    let mut needs_erosion = false;
     for row in columns {
         for level_map in row {
             let mut z_mask = 0u64;
@@ -675,8 +754,30 @@ fn encode_iso_chunk_v253(
                 if objs.is_empty() || !SquareCoord::is_valid_z(z) {
                     continue;
                 }
-                // Square erosion flag: 0x00 = uninitialized (1 byte, zero extra fields).
-                raw.push(0x00);
+                // Uninitialized NatureTrees are removed during client-side spawn validation.
+                if let Some(tree) = objs.iter().find_map(|o| match o.kind {
+                    SerializedObjectKind::Tree { erosion, .. } => erosion,
+                    _ => None,
+                }) {
+                    // shortcut: neutral noise/soil/magic and summer 2 until the server models seasons.
+                    raw.extend_from_slice(&[0x05, 0, 0, 0, 0, 0, 2]);
+                    match tree.stage {
+                        0 => raw.push(2),
+                        1..=4 => raw.push(2 | (4 << tree.stage)),
+                        stage => raw.extend_from_slice(&[0x82, stage]),
+                    }
+                    let max_stage = if tree.stage == 4 { 5 } else { tree.stage };
+                    raw.extend_from_slice(&[tree.species, max_stage, 0, 0]);
+                } else {
+                    raw.push(0);
+                    if z == 0 && !needs_erosion {
+                        needs_erosion = objs.iter().any(|o| {
+                            o.sprite_name.starts_with("vegetation_foliage_")
+                                || o.sprite_name.starts_with("vegetation_groundcover_01_")
+                                || o.sprite_name.starts_with("blends_grassoverlays_01_")
+                        });
+                    }
+                }
 
                 // IsoGridSquare BitHeader object count + overlayDone (0x10) + haveRoof (0x20).
                 let roof_flag = if highest_rain_blocker.is_some_and(|top| z < top) {
@@ -710,13 +811,15 @@ fn encode_iso_chunk_v253(
         }
     }
 
-    // 4. 28-byte IsoChunk WorldVersion 253 trailer.
-    raw.push(0x01); // erosion.init = true
-    raw.extend_from_slice(&0i32.to_be_bytes()); // eTickStamp
-    raw.extend_from_slice(&0i32.to_be_bytes()); // epoch
-    raw.extend_from_slice(&0.5f32.to_be_bytes()); // moisture
-    raw.extend_from_slice(&0.5f32.to_be_bytes()); // minerals
-    raw.push(0x00); // soil
+    // Let ErosionMain.initChunk compute soil and start at tick -1 for authored vegetation.
+    raw.push(u8::from(!needs_erosion));
+    if !needs_erosion {
+        raw.extend_from_slice(&0i32.to_be_bytes()); // eTickStamp
+        raw.extend_from_slice(&0i32.to_be_bytes()); // epoch
+        raw.extend_from_slice(&0.5f32.to_be_bytes()); // moisture
+        raw.extend_from_slice(&0.5f32.to_be_bytes()); // minerals
+        raw.push(0x00); // soil
+    }
     raw.extend_from_slice(&0i16.to_be_bytes()); // generator count = 0
     raw.extend_from_slice(&0i16.to_be_bytes()); // vehicle count = 0
     raw.extend_from_slice(&(-1i32).to_be_bytes()); // lootRespawnHour = -1
@@ -793,6 +896,16 @@ fn write_iso_object_v253(
     if matches!(obj.kind, SerializedObjectKind::Door { .. }) {
         bit_header |= OBJ_BH_OUTLINE;
     }
+    let tree_name = match obj.kind {
+        SerializedObjectKind::Tree {
+            erosion: Some(tree),
+            ..
+        } => {
+            bit_header |= 0x14; // name and doNotSync
+            Some(tree.name)
+        }
+        _ => None,
+    };
     if !obj.containers.is_empty() {
         bit_header |= OBJ_BH_OUTLINE | OBJ_BH_EXTENDED;
     }
@@ -810,6 +923,12 @@ fn write_iso_object_v253(
     for &att_sprite in &obj.attachments {
         raw.extend_from_slice(&att_sprite.to_be_bytes());
         raw.push(ATTACH_COPY_TARGET_ALPHA);
+    }
+
+    if let Some(name) = tree_name {
+        raw.push(0x08); // literal object name: no object IDs in the bootstrap dictionary
+        raw.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        raw.extend_from_slice(name.as_bytes());
     }
 
     if !obj.containers.is_empty() {
@@ -921,7 +1040,7 @@ fn write_iso_object_v253(
             raw.extend_from_slice(&(-1i64).to_be_bytes()); // lastMinuteStamp
             raw.extend_from_slice(&(-1i32).to_be_bytes()); // bulbBurnMinutes
         }
-        SerializedObjectKind::Tree { logs } => {
+        SerializedObjectKind::Tree { logs, .. } => {
             raw.push(logs);
             raw.push(logs.saturating_sub(1).saturating_mul(8).max(4));
         }
@@ -1175,7 +1294,6 @@ impl NativeMapLoader {
 
     /// Returns the `.lotheader` zombie population intensity byte (`0..=255`) for `coord`, or
     /// `Ok(None)` if the enclosing cell files do not exist.
-    // korsai-ignore[unwired-code]: additive M3 public API exported for Sprint 9 zombie population spawner
     pub fn chunk_zombie_intensity(&mut self, coord: ChunkCoord) -> Result<Option<u8>, FormatError> {
         let cell = coord.cell_coord();
         self.ensure_cell_cached(cell)?;
@@ -1201,6 +1319,18 @@ impl NativeMapLoader {
         &mut self,
         coord: ChunkCoord,
     ) -> Result<Option<SynthesizedChunk>, FormatError> {
+        self.with_chunk_tiles(coord, |tiles, header, defs| {
+            synthesize_chunk_42_23_with_tiles(coord, header, tiles, defs)
+        })?
+        .transpose()
+    }
+
+    /// Read tile stacks against their own cached cell dictionary, including at cell boundaries.
+    pub fn with_chunk_tiles<T>(
+        &mut self,
+        coord: ChunkCoord,
+        visit: impl FnOnce(&LotChunkTiles, &LotHeaderFull, Option<&TileDefinitions>) -> T,
+    ) -> Result<Option<T>, FormatError> {
         let cell = coord.cell_coord();
         self.ensure_cell_cached(cell)?;
         let Some((_, entry)) = self.cache.back() else {
@@ -1223,13 +1353,7 @@ impl NativeMapLoader {
             local_cy,
         )?;
 
-        let synthesized = synthesize_chunk_42_23_with_tiles(
-            coord,
-            &loaded.header,
-            &tiles,
-            self.tile_defs.as_ref(),
-        )?;
-        Ok(Some(synthesized))
+        Ok(Some(visit(&tiles, &loaded.header, self.tile_defs.as_ref())))
     }
 
     /// Extracts room metadata (`room_id`, name, `z`, `square_count`) intersecting the Build
@@ -1484,7 +1608,7 @@ mod tests {
     use super::*;
     use crate::lotpack::{LOTPACK_CHUNK_COUNT, LOTPACK_CHUNKS_PER_CELL, LotSquareTiles};
     use crate::map::{LOTHEADER_MAGIC, LOTPACK_MAGIC};
-    use crate::tiles::TILES_MAGIC;
+    use crate::tiles::{JUMBO_TREE_SYNTHETIC_ID, TILES_MAGIC};
     use crate::zlib::decode_zlib_stored;
 
     type SyntheticTileProps<'a> = &'a [(&'a str, &'a str)];
@@ -1812,6 +1936,88 @@ mod tests {
         ));
     }
 
+    fn vegetation_chunk(names: &[&str], defs: Option<&TileDefinitions>) -> Vec<u8> {
+        let header = LotHeaderFull {
+            magic: LOTHEADER_MAGIC,
+            version: 1,
+            min_level: 0,
+            max_level: 0,
+            width: 8,
+            height: 8,
+            tile_names: names.iter().map(|&name| name.to_owned()).collect(),
+            rooms: Vec::new(),
+            buildings: Vec::new(),
+            zombie_intensity: Vec::new(),
+        };
+        let tiles = LotChunkTiles {
+            local_cx: 0,
+            local_cy: 0,
+            squares: vec![LotSquareTiles {
+                local_x: 0,
+                local_y: 0,
+                z: 0,
+                room_id: None,
+                tile_indices: (0..names.len()).collect(),
+            }],
+            doors: Vec::new(),
+            containers: Vec::new(),
+        };
+        synthesize_chunk_42_23_with_tiles(ChunkCoord { x: 1333, y: 1175 }, &header, &tiles, defs)
+            .unwrap()
+            .raw_iso_chunk
+    }
+
+    #[test]
+    fn serializes_spawned_tree_with_trunk_foliage_and_literal_species() {
+        // 42.23 server-ref 1333/1175, (10667,9406): erosion at 1114, tree at 1141.
+        let mut defs = TileDefinitions::parse_tiles_bytes(&build_synthetic_tiles(&[(
+            "blends_natural_01",
+            1,
+            1,
+            125,
+            &[&[("solidfloor", "")]],
+        )]))
+        .unwrap();
+        defs.merge_tiles_bytes(
+            &build_synthetic_tiles(&[(
+                "e_carolinasilverbellJUMBOXXL_1",
+                4,
+                1,
+                12,
+                &[[("tree", "8")].as_slice(); 4],
+            )]),
+            6,
+        )
+        .unwrap();
+        let floor = "blends_natural_01_0";
+        let leaves = "e_carolinasilverbellJUMBOXXL_1_3";
+        let raw = vegetation_chunk(&[floor, leaves], Some(&defs));
+        assert_eq!(verify_iso_chunk_42_23(&raw).unwrap().tree_count, 1);
+        assert_eq!(raw[44], 0x05);
+        assert_eq!(&raw[48..58], &[0, 0, 2, 0x82, 7, 6, 7, 0, 0, 0x13]);
+        let tree = &raw[66..]; // after the 8-byte floor
+        assert_eq!(&tree[..8], &[0, 1, 0x1c, 0, 0x20, 0x16, 0, 0x17]);
+        assert_eq!(&tree[8..13], &[0, 0x20, 0x16, 3, 8]);
+        // The server sends no object dictionary, so use the literal form of ID 6.
+        assert_eq!(&tree[13..35], b"\x08\x00\x13Carolina Silverbell");
+        assert_eq!(&tree[35..38], &[8, 56, 0]); // yield, damage/10, visibility
+        assert_eq!(vegetation_chunk(&[floor, leaves, leaves], Some(&defs)), raw);
+    }
+
+    #[test]
+    fn fresh_roadside_vegetation_requires_first_erosion_update() {
+        // 1329/1175 (10637,9400): map groundcover 0x10c12 becomes NaturePlants, not a texture.
+        for marker in [
+            "vegetation_groundcover_01_18",
+            "blends_grassoverlays_01_43",
+            "vegetation_foliage_01_11",
+        ] {
+            let raw = vegetation_chunk(&["blends_natural_01_53", marker], None);
+            assert_eq!(verify_iso_chunk_42_23(&raw).unwrap().trailer_len, 11);
+            assert_eq!(raw[raw.len() - 11], 0); // ErosionMain.initChunk computes soil and stamps -1
+        }
+    }
+
     #[test]
     fn replaces_jumbo_tree_placeholder_with_deterministic_seasonal_iso_tree() {
         let unique = SystemTime::now()
@@ -1826,8 +2032,16 @@ mod tests {
         let td = root.join("media").join("tile_definitions");
         fs::create_dir_all(&td).unwrap();
 
-        let base =
-            build_synthetic_tiles(&[("blends_natural_01", 1, 1, 125, &[&[("solidfloor", "")]])]);
+        let base = build_synthetic_tiles(&[
+            ("blends_natural_01", 1, 1, 125, &[&[("solidfloor", "")]]),
+            (
+                "vegetation_trees_01",
+                10,
+                1,
+                71,
+                &[[("tree", "2")].as_slice(); 10],
+            ),
+        ]);
         let jumbo = build_synthetic_tiles(&[
             (
                 "e_riverbirchJUMBO_1",
@@ -1853,42 +2067,11 @@ mod tests {
             Some(JUMBO_TREE_SYNTHETIC_ID)
         );
 
-        let header = LotHeaderFull {
-            magic: LOTHEADER_MAGIC,
-            version: 1,
-            min_level: 0,
-            max_level: 0,
-            width: 8,
-            height: 8,
-            tile_names: vec![
-                "blends_natural_01_0".to_owned(),
-                JUMBO_TREE_SYNTHETIC_NAME.to_owned(),
-            ],
-            rooms: Vec::new(),
-            buildings: Vec::new(),
-            zombie_intensity: Vec::new(),
-        };
-        let tiles = LotChunkTiles {
-            local_cx: 0,
-            local_cy: 0,
-            squares: vec![LotSquareTiles {
-                local_x: 3,
-                local_y: 4,
-                z: 0,
-                room_id: None,
-                tile_indices: vec![0, 1],
-            }],
-            doors: Vec::new(),
-            containers: Vec::new(),
-        };
-        let coord = ChunkCoord { x: 1336, y: 1172 };
-        let chunk_a =
-            synthesize_chunk_42_23_with_tiles(coord, &header, &tiles, Some(&defs)).unwrap();
-        let chunk_b =
-            synthesize_chunk_42_23_with_tiles(coord, &header, &tiles, Some(&defs)).unwrap();
-        assert_eq!(chunk_a.raw_iso_chunk, chunk_b.raw_iso_chunk);
-
-        let stats = verify_iso_chunk_42_23(&chunk_a.raw_iso_chunk).unwrap();
+        let floor = "blends_natural_01_0";
+        let stack = [floor, JUMBO_TREE_SYNTHETIC_NAME];
+        let raw = vegetation_chunk(&stack, Some(&defs));
+        assert_eq!(vegetation_chunk(&stack, Some(&defs)), raw);
+        let stats = verify_iso_chunk_42_23(&raw).unwrap();
         assert_eq!(stats.tree_count, 1);
 
         let placeholder_bytes = JUMBO_TREE_SYNTHETIC_ID.to_be_bytes();
@@ -1898,25 +2081,46 @@ mod tests {
         tree_marker[2] = ISO_CLASS_TREE;
         tree_marker[3..7].copy_from_slice(&placeholder_bytes);
         assert!(
-            !chunk_a
-                .raw_iso_chunk
-                .windows(tree_marker.len())
-                .any(|w| w == tree_marker),
+            !raw.windows(tree_marker.len()).any(|w| w == tree_marker),
             "synthesized IsoTree must never emit jumbo_tree_01_0 placeholder sprite"
         );
 
-        let expected_def = defs
-            .resolve_seasonal_tree(1336 * 8 + 3, 1172 * 8 + 4)
-            .unwrap();
+        let expected_def = defs.resolve_seasonal_tree(1333 * 8, 1175 * 8).unwrap();
         tree_marker[3..7].copy_from_slice(&expected_def.sprite_id.to_be_bytes());
         assert!(
-            chunk_a
-                .raw_iso_chunk
-                .windows(tree_marker.len())
-                .any(|w| w == tree_marker),
+            raw.windows(tree_marker.len()).any(|w| w == tree_marker),
             "synthesized IsoTree must emit resolved seasonal sprite {}",
             expected_def.name
         );
+
+        // 1342/1166 (10736,9334): map ID 0x11809 has no texture in the 42.23 packs.
+        let vegetation = [floor, "vegetation_trees_01_9"];
+        assert_eq!(vegetation_chunk(&vegetation, Some(&defs)), raw);
+
+        // 1322/1179 @362: ordinary stage 2 red maple uses leaves 12 sprites after the trunk.
+        let mut defs = defs;
+        let regular = build_synthetic_tiles(&[
+            ("e_redmaple_1", 15, 1, 18, &[[("tree", "3")].as_slice(); 15]),
+            (
+                "e_riverbirch_1",
+                15,
+                1,
+                19,
+                &[[("tree", "3")].as_slice(); 15],
+            ),
+        ]);
+        defs.merge_tiles_bytes(&regular, 2).unwrap();
+        let ordinary = vegetation_chunk(&vegetation, Some(&defs));
+        assert_eq!(ordinary[51], 0x12);
+        let raw = vegetation_chunk(&[floor, "e_redmaple_1_2"], Some(&defs));
+        assert_eq!(&raw[48..57], &[0, 0, 2, 0x12, 9, 2, 0, 0, 0x13]);
+        assert_eq!(
+            &raw[65..78],
+            &[0, 1, 0x1c, 0, 0x10, 0x22, 2, 0x17, 0, 0x10, 0x22, 14, 8]
+        );
+        assert_eq!(&raw[89..92], &[2, 8, 0]);
+        let no_floor = vegetation_chunk(&["vegetation_trees_01_9"], Some(&defs));
+        assert_eq!(verify_iso_chunk_42_23(&no_floor).unwrap().tree_count, 0);
 
         let _ = fs::remove_dir_all(&root);
     }

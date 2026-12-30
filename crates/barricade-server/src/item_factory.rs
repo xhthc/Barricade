@@ -12,8 +12,8 @@ use barricade_protocol::packets::{
 use crate::ServerError;
 use crate::config::ConfigError;
 use crate::world::{
-    ItemRecord, WORLD_DICT_FLAG_OBSOLETE, WORLD_DICT_FLAG_REMOVED, WORLD_DICT_FLAG_VANILLA,
-    WorldDictEntry,
+    ContainerKey, ItemId, ItemRecord, WORLD_DICT_FLAG_OBSOLETE, WORLD_DICT_FLAG_REMOVED,
+    WORLD_DICT_FLAG_VANILLA, WorldDictEntry, WorldState,
 };
 
 /// Maps all catalog items to persisted `WorldDictionary` short IDs and Build `42.23.0` wire specs.
@@ -115,6 +115,19 @@ module Base {
         ItemType = base:weapon,
         Weight = 3.0,
         ConditionMax = 100,
+        MaxRange = 1.2,
+        MaxDamage = 2.0,
+        DoorDamage = 35,
+    }
+    item Pistol {
+        ItemType = base:weapon,
+        Weight = 1.5,
+        ConditionMax = 10,
+        ClipSize = 15,
+        MaxAmmo = 15,
+        MaxDamage = 1.0,
+        MaxRange = 15.0,
+        IsAimedFirearm = true,
     }
     item Bag_DuffelBag {
         ItemType = base:container,
@@ -367,8 +380,9 @@ module Base {
     pub fn encode_wire_item_blob(
         &self,
         record: &ItemRecord,
+        world: &WorldState,
     ) -> Result<Option<Vec<u8>>, ProtocolError> {
-        let Some(item) = self.encode_wire_item(record)? else {
+        let Some(item) = self.encode_wire_item(record, world)? else {
             return Ok(None);
         };
         Ok(Some(item.to_raw_blob()?.to_vec()))
@@ -446,6 +460,7 @@ module Base {
             max_sight_range: stats.max_sight_range,
             capacity: stats.capacity,
             weight_reduction: stats.weight_reduction,
+            contents: Vec::new(),
             num_pages: stats.num_pages,
             can_be_write: stats.can_be_write,
             learned_recipes: Vec::new(),
@@ -468,7 +483,22 @@ module Base {
     pub fn encode_wire_item(
         &self,
         record: &ItemRecord,
+        world: &WorldState,
     ) -> Result<Option<InventoryItem>, ProtocolError> {
+        self.encode_projected(record, world, &[], 0)
+    }
+
+    /// Validate the resulting bag before a transfer commits, including all enclosing bags.
+    pub(crate) fn encode_projected(
+        &self,
+        record: &ItemRecord,
+        world: &WorldState,
+        moves: &[(ItemId, ContainerKey, ContainerKey)],
+        depth: usize,
+    ) -> Result<Option<InventoryItem>, ProtocolError> {
+        if depth > 8 {
+            return Err(ProtocolError::InvalidField("inventory depth"));
+        }
         let Ok(id) = i32::try_from(record.id.0) else {
             return Ok(None);
         };
@@ -478,6 +508,31 @@ module Base {
         let Some(mut spec) = self.build_wire_spec(&record.full_type, id, record.condition) else {
             return Ok(None);
         };
+        if spec.class == WireItemClass::Weapon {
+            spec.current_ammo = i32::from(world.ammo(record.id));
+        }
+        if spec.class == WireItemClass::Container {
+            let key = ContainerKey::Bag(record.id);
+            let retained = world
+                .container_items(key)
+                .filter(|child| !moves.iter().any(|m| m.0 == child.id));
+            let incoming = moves
+                .iter()
+                .filter(|m| m.2 == key)
+                .filter_map(|m| world.get_item(m.0));
+            let mut size = 0;
+            for child in retained.chain(incoming) {
+                let blob = self
+                    .encode_projected(child, world, moves, depth + 1)?
+                    .ok_or(ProtocolError::InvalidField("bag item"))?
+                    .to_raw_blob()?;
+                size += blob.len() + 8;
+                if size > barricade_protocol::packets::MAX_ITEM_BLOB_BYTES {
+                    return Err(ProtocolError::InvalidField("bag size"));
+                }
+                spec.contents.push(blob.to_vec());
+            }
+        }
         if spec.class == WireItemClass::Food && record.food_fraction != 1.0 {
             let remaining = record.food_fraction;
             if !(0.0 < remaining && remaining <= 1.0) {
@@ -546,10 +601,11 @@ fn get_non_empty_prop_ci(def: &ItemDef, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use barricade_core::OnlineId;
-    use barricade_protocol::packets::{AddInventoryItemToContainerPacket, ContainerId};
+    use barricade_protocol::packets::{
+        AddInventoryItemToContainerPacket, ContainerId, PacketDecode,
+    };
 
     use super::*;
-    use crate::world::{ContainerKey, ItemId};
 
     #[test]
     fn encodes_synthetic_items_covering_every_vanilla_item_class_and_excludes_animal_from_minting()
@@ -599,10 +655,17 @@ module Base {
                 location: ContainerKey::PlayerInventory(OnlineId(0)),
             };
             if def.typed_stats().class == ItemClass::Animal {
-                assert!(factory.encode_wire_item(&record).is_err());
+                assert!(
+                    factory
+                        .encode_wire_item(&record, &WorldState::default())
+                        .is_err()
+                );
                 continue;
             }
-            let wire = factory.encode_wire_item(&record).unwrap().unwrap();
+            let wire = factory
+                .encode_wire_item(&record, &WorldState::default())
+                .unwrap()
+                .unwrap();
             let packet = AddInventoryItemToContainerPacket {
                 container: Some(ContainerId::PlayerInventory(0)),
                 items: vec![wire],

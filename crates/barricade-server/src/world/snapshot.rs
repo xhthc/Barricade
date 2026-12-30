@@ -22,6 +22,8 @@ const ALLOWED_WORLD_DICT_FLAGS: u8 = WORLD_DICT_FLAG_MODDED
 pub(crate) const STOVE_BYTES: usize = 18 + 1 + 4 + 4;
 pub(crate) const LIGHT_SWITCH_BYTES: usize = 18 + 2 + 8;
 pub(crate) const WINDOW_BYTES: usize = 18 + 6 + 4;
+// Outside the valid v5 door-count range. Unmodified worlds retain the original layout.
+const COMBAT_TAG: &[u8; 4] = b"CMB1";
 pub(crate) const LIMITS: PacketLimits = PacketLimits {
     max_bytes_len: 64 * 1024 * 1024,
     max_string_bytes: u16::MAX as usize,
@@ -133,6 +135,21 @@ pub(crate) fn encode(world: &WorldState, world_name: &str) -> Result<PacketWrite
     {
         return Err(StorageError::InvalidLength);
     }
+    let combat = world.has_combat_state();
+    if combat {
+        w.write_bytes(COMBAT_TAG);
+        w.write_u32_be(world.corpse_slots().len() as u32);
+        // Preserve tombstones: creation order determines both body ID and square index.
+        for body in world.corpse_slots() {
+            w.write_bool(body.is_some());
+            let Some(body) = body else { continue };
+            w.write_f32_be(body.pos.x);
+            w.write_f32_be(body.pos.y);
+            w.write_i8(body.pos.z);
+            w.write_i16_be(body.former_online_id);
+            w.write_bool(body.was_zombie);
+        }
+    }
     w.write_u32_be(world.doors().len() as u32);
     for (key, door) in world.doors() {
         write_square(&mut w, key.square);
@@ -141,6 +158,9 @@ pub(crate) fn encode(world: &WorldState, world_name: &str) -> Result<PacketWrite
         w.write_bool(door.is_locked);
         w.write_u64_be(door.revision);
         w.write_u8(door.object_index);
+        if combat {
+            w.write_i32_be(door.health);
+        }
     }
     world.validate_characters()?;
     w.write_u32_be(world.profiles().len() as u32);
@@ -149,6 +169,9 @@ pub(crate) fn encode(world: &WorldState, world_name: &str) -> Result<PacketWrite
         w.write_f32_be(profile.last_pos.x);
         w.write_f32_be(profile.last_pos.y);
         w.write_i8(profile.last_pos.z);
+        if combat {
+            w.write_f32_be(profile.health);
+        }
         w.write_bool(profile.character.is_some());
         if let Some(character) = &profile.character {
             write_character(&mut w, character)?;
@@ -179,8 +202,32 @@ pub(crate) fn encode(world: &WorldState, world_name: &str) -> Result<PacketWrite
                 w.write_u8(2);
                 write_square(&mut w, square);
             }
+            ContainerKey::DeadBody { square, index } => {
+                let body = world
+                    .corpse_at(square, index)
+                    .ok_or(StorageError::InvalidData("unknown corpse"))?;
+                w.write_u8(3);
+                w.write_i16_be(body.body_id);
+            }
+            ContainerKey::Bag(parent) => {
+                w.write_u8(4);
+                w.write_u64_be(parent.0);
+            }
+            ContainerKey::VehiclePart {
+                square,
+                vehicle_id,
+                part_index,
+            } => {
+                w.write_u8(5);
+                write_square(&mut w, square);
+                w.write_i16_be(vehicle_id);
+                w.write_i16_be(part_index);
+            }
         }
         w.write_f32_be(item.food_fraction);
+        if combat {
+            w.write_u16_be(world.ammo(item.id));
+        }
         if w.len() > LIMITS.max_bytes_len {
             return Err(StorageError::InvalidLength);
         }
@@ -404,6 +451,29 @@ pub(crate) fn decode(payload: &[u8], version: u16) -> Result<LoadedWorld, Storag
     if next_item_id == 0 {
         return Err(StorageError::InvalidData("zero next item ID"));
     }
+    let combat = version >= 5
+        && payload
+            .get(r.position()..)
+            .is_some_and(|tail| tail.starts_with(COMBAT_TAG));
+    if combat {
+        r.read_bytes_exact(COMBAT_TAG.len())?;
+        let slots = count(&mut r, 1)?;
+        if slots > i16::MAX as usize + 1 {
+            return Err(StorageError::InvalidLength);
+        }
+        for _ in 0..slots {
+            if !r.read_bool()? {
+                world.restore_corpse(None)?;
+                continue;
+            }
+            let pos = WorldPos {
+                x: r.read_f32_be()?,
+                y: r.read_f32_be()?,
+                z: r.read_i8()?,
+            };
+            world.restore_corpse(Some((pos, r.read_i16_be()?, r.read_bool()?)))?;
+        }
+    }
     for _ in 0..count(&mut r, 20)? {
         let key = DoorKey {
             square: read_square(&mut r)?,
@@ -418,11 +488,17 @@ pub(crate) fn decode(payload: &[u8], version: u16) -> Result<LoadedWorld, Storag
             } else {
                 r.read_u8()?
             },
-            last_actor: None,
-            double_door_index: None,
-            garage_door_index: None,
+            health: if combat {
+                r.read_i32_be()?
+            } else {
+                DoorState::default().health
+            },
+            ..DoorState::default()
         };
-        if !world.restore_door(key, door) {
+        if !(0..=DoorState::default().health).contains(&door.health)
+            || (door.health == 0 && (door.is_locked || !door.is_open))
+            || !world.restore_door(key, door)
+        {
             return Err(StorageError::InvalidData("invalid or duplicate door"));
         }
     }
@@ -438,12 +514,16 @@ pub(crate) fn decode(payload: &[u8], version: u16) -> Result<LoadedWorld, Storag
                 "invalid or duplicate player profile",
             ));
         }
+        let health = if combat { r.read_f32_be()? } else { 100.0 };
+        if !(0.0..=100.0).contains(&health) {
+            return Err(StorageError::InvalidData("invalid player health"));
+        }
         let character = if version >= 5 && r.read_bool()? {
             Some(read_character(&mut r)?)
         } else {
             None
         };
-        world.add_profile(name, pos, character);
+        world.add_profile(name, pos, character, health);
     }
     for _ in 0..count(&mut r, 17)? {
         let id = ItemId(r.read_u64_be()?);
@@ -466,6 +546,16 @@ pub(crate) fn decode(payload: &[u8], version: u16) -> Result<LoadedWorld, Storag
                 index: r.read_u16_be()?,
             },
             2 => ContainerKey::GroundSquare(read_square(&mut r)?),
+            3 if combat => world
+                .corpse(r.read_i16_be()?)
+                .ok_or(StorageError::InvalidData("unknown corpse"))?
+                .key(),
+            4 if version >= 5 => ContainerKey::Bag(ItemId(r.read_u64_be()?)),
+            5 if version >= 5 => ContainerKey::VehiclePart {
+                square: read_square(&mut r)?,
+                vehicle_id: r.read_i16_be()?,
+                part_index: r.read_i16_be()?,
+            },
             _ => return Err(StorageError::InvalidData("unknown location tag")),
         };
         world.insert_item(ItemRecord {
@@ -475,10 +565,19 @@ pub(crate) fn decode(payload: &[u8], version: u16) -> Result<LoadedWorld, Storag
             location,
             food_fraction: if version >= 5 { r.read_f32_be()? } else { 1.0 },
         })?;
+        if combat {
+            world.set_ammo(id, r.read_u16_be()?)?;
+        }
         if version < 3
             && let ContainerKey::WorldContainer { square, .. } = location
         {
             world.mark_loot_chunk_seeded(square.chunk_coord());
+        }
+    }
+    // Children may precede their bag in item ID order.
+    for key in world.occupied_containers() {
+        if matches!(key, ContainerKey::Bag(_) | ContainerKey::VehiclePart { .. }) {
+            world.validate_destination(key)?;
         }
     }
     let mut seed = world.world_seed();

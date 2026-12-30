@@ -1,0 +1,213 @@
+use std::collections::HashSet;
+
+use barricade_core::{OnlineId, SquareCoord};
+
+use super::{ContainerKey, ItemId, WorldError, WorldState};
+
+impl WorldState {
+    /// The stock bag reference names an item, never a path supplied by a client.
+    pub(crate) fn container_root(&self, mut key: ContainerKey) -> Option<ContainerKey> {
+        for _ in 0..8 {
+            let ContainerKey::Bag(id) = key else {
+                return Some(key);
+            };
+            key = self.get_item(id)?.location;
+        }
+        (!matches!(key, ContainerKey::Bag(_))).then_some(key)
+    }
+
+    pub(super) fn validate_destination(&self, key: ContainerKey) -> Result<(), WorldError> {
+        match key {
+            ContainerKey::Bag(_) if self.container_root(key).is_none() => {
+                Err(WorldError::InventoryUnavailable)
+            }
+            ContainerKey::VehiclePart {
+                square,
+                vehicle_id,
+                part_index,
+            } if vehicle_id < 0 || part_index < 0 || !SquareCoord::is_valid_z(square.z) => {
+                Err(WorldError::InventoryUnavailable)
+            }
+            ContainerKey::PlayerInventory(id) if self.player(id).is_none() => {
+                Err(WorldError::UnknownPlayer(id))
+            }
+            ContainerKey::PlayerInventory(id)
+                if self.player_health(id).is_none_or(|hp| hp <= 0.0) =>
+            {
+                Err(WorldError::InventoryUnavailable)
+            }
+            ContainerKey::DeadBody { square, index } if self.corpse_at(square, index).is_none() => {
+                Err(WorldError::InventoryUnavailable)
+            }
+            ContainerKey::OfflinePlayer(_) => Err(WorldError::InventoryUnavailable),
+            ContainerKey::GroundSquare(square) | ContainerKey::WorldContainer { square, .. }
+                if !SquareCoord::is_valid_z(square.z) =>
+            {
+                Err(WorldError::InvalidSquare(square))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn validate_source(
+        &self,
+        item_id: ItemId,
+        expected: ContainerKey,
+        actor: OnlineId,
+    ) -> Result<(), WorldError> {
+        let actual = self
+            .get_item(item_id)
+            .ok_or(WorldError::ItemNotFound(item_id))?
+            .location;
+        if actual != expected {
+            return Err(WorldError::ItemLocationMismatch {
+                item_id,
+                expected,
+                actual,
+            });
+        }
+        let indexed = match actual {
+            ContainerKey::OfflinePlayer(_) => return Err(WorldError::InventoryUnavailable),
+            ContainerKey::PlayerInventory(id) if id != actor => {
+                return Err(WorldError::InventoryUnavailable);
+            }
+            ContainerKey::PlayerInventory(_) => self
+                .inventory_owner(actual)
+                .and_then(|name| self.profile(name))
+                .is_some_and(|profile| profile.inventory_items.contains(&item_id)),
+            ContainerKey::GroundSquare(square) => self
+                .ground_object(item_id)
+                .is_some_and(|m| m.square == square),
+            ContainerKey::DeadBody { square, index } => self
+                .corpse_at(square, index)
+                .is_some_and(|body| body.container_items.contains(&item_id)),
+            ContainerKey::Bag(_) => {
+                matches!(self.container_root(actual),Some(ContainerKey::PlayerInventory(id)) if actor == id)
+                    || matches!(
+                        self.container_root(actual),
+                        Some(ContainerKey::VehiclePart { .. })
+                    )
+            }
+            ContainerKey::WorldContainer { .. } | ContainerKey::VehiclePart { .. } => true,
+        };
+        if !indexed
+            || !self
+                .container_index
+                .get(&actual)
+                .is_some_and(|ids| ids.contains(&item_id))
+        {
+            return Err(WorldError::ItemNotFound(item_id));
+        }
+        Ok(())
+    }
+
+    pub(super) fn unindex_item(&mut self, item_id: ItemId, from: ContainerKey) {
+        if let Some(ids) = self.container_index.get_mut(&from) {
+            ids.remove(&item_id);
+            if ids.is_empty() {
+                self.container_index.remove(&from);
+            }
+        }
+        if let Some(body) = self.corpse_mut(from) {
+            body.container_items.retain(|&id| id != item_id);
+        }
+        if matches!(from, ContainerKey::GroundSquare(_)) {
+            self.detach_ground_object(item_id);
+        }
+        if let Some(profile) = self.inventory_profile_mut(from) {
+            profile.remove_item(item_id);
+        }
+    }
+
+    /// Validate the complete transaction against a single world revision, then commit in order.
+    pub(crate) fn transfer_batch(
+        &mut self,
+        moves: &[(ItemId, ContainerKey, ContainerKey)],
+        actor: OnlineId,
+    ) -> Result<(), WorldError> {
+        self.validate_batch(moves, actor)?;
+        for &(id, from, to) in moves {
+            self.move_item(id, from, to);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_batch(
+        &self,
+        moves: &[(ItemId, ContainerKey, ContainerKey)],
+        actor: OnlineId,
+    ) -> Result<(), WorldError> {
+        self.validate_destination(ContainerKey::PlayerInventory(actor))?;
+        self.world_revision
+            .checked_add(moves.len() as u64)
+            .ok_or(WorldError::CounterExhausted)?;
+        let mut seen = HashSet::new();
+        for &(id, from, to) in moves {
+            if moves.len() > 1 && !seen.insert(id) {
+                return Err(WorldError::InvalidItemId(id));
+            }
+            self.validate_source(id, from, actor)?;
+            if from == to {
+                return Err(WorldError::SameContainer);
+            }
+            self.validate_destination(to)?;
+            // Loot only. A retired slot may be occupied by another body before a deposit commits.
+            if matches!(to, ContainerKey::DeadBody { .. })
+                || matches!(
+                    to,
+                    ContainerKey::WorldContainer { .. } | ContainerKey::VehiclePart { .. }
+                ) && !self.known_container(to)
+                || self
+                    .container_index
+                    .get(&to)
+                    .is_some_and(|ids| ids.contains(&id))
+            {
+                return Err(WorldError::InventoryUnavailable);
+            }
+            self.validate_bag_move(moves, from, to, actor)?;
+        }
+        Ok(())
+    }
+
+    // Never move an ancestor in the same transaction that uses it as an endpoint.
+    fn validate_bag_move(
+        &self,
+        moves: &[(ItemId, ContainerKey, ContainerKey)],
+        from: ContainerKey,
+        to: ContainerKey,
+        actor: OnlineId,
+    ) -> Result<(), WorldError> {
+        for mut key in [from, to] {
+            if !matches!(key, ContainerKey::Bag(_)) {
+                continue;
+            }
+            match self.container_root(key) {
+                Some(ContainerKey::PlayerInventory(owner)) if owner == actor => (),
+                Some(ContainerKey::VehiclePart { .. }) => (),
+                _ => return Err(WorldError::InventoryUnavailable),
+            }
+            while let ContainerKey::Bag(id) = key {
+                if moves.iter().any(|m| m.0 == id) {
+                    return Err(WorldError::InventoryUnavailable);
+                }
+                key = self
+                    .get_item(id)
+                    .ok_or(WorldError::ItemNotFound(id))?
+                    .location;
+            }
+        }
+        Ok(())
+    }
+
+    fn move_item(&mut self, id: ItemId, from: ContainerKey, to: ContainerKey) {
+        self.unindex_item(id, from);
+        if let Some(item) = self.items.get_mut(&id) {
+            item.location = to;
+        }
+        if let ContainerKey::GroundSquare(square) = to {
+            self.attach_ground_object(id, square);
+        }
+        self.index_item(id, to);
+        self.changed();
+    }
+}

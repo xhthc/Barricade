@@ -22,9 +22,10 @@ struct View {
     refreshed: Duration,
 }
 
-#[derive(Default)]
 pub(super) struct Replication {
     authority: ZombieAuthorityManager,
+    last_hit: HashMap<ZombieId, u64>,
+    capacity: usize,
     combat: Option<mpsc::Receiver<ZombieEvent>>,
     seeded: HashSet<ChunkCoord>,
     views: HashMap<PeerId, View>,
@@ -65,17 +66,59 @@ fn sync(
 }
 
 impl Replication {
+    pub(super) fn new(capacity: usize) -> Self {
+        Self {
+            authority: ZombieAuthorityManager::default(),
+            last_hit: HashMap::new(),
+            capacity,
+            combat: None,
+            seeded: HashSet::new(),
+            views: HashMap::new(),
+        }
+    }
+
     pub(super) fn combat_channel(&mut self) -> mpsc::Sender<ZombieEvent> {
         let (tx, rx) = mpsc::channel(300);
         self.combat = Some(rx);
         tx
     }
 
+    pub(super) fn attacker(&self, id: ZombieId, now: u64) -> Option<ZombieEntity> {
+        if self
+            .last_hit
+            .get(&id)
+            .is_some_and(|last| now.saturating_sub(*last) < 400)
+        {
+            return None;
+        }
+        self.authority.snapshot(id)
+    }
+
+    pub(super) fn record_hit(&mut self, id: ZombieId, now: u64) {
+        self.last_hit.insert(id, now);
+    }
+
+    pub(super) fn target(&self, peer: PeerId, id: ZombieId) -> Option<ZombieEntity> {
+        self.authority
+            .snapshot(id)
+            .filter(|z| self.authority.relevant(peer, z.pos))
+    }
+
+    pub(super) fn damage(&mut self, id: ZombieId, amount: f32) -> Option<ZombieEntity> {
+        let mut zombie = self.authority.snapshot(id)?;
+        if crate::combat::damage_zombie(&mut zombie, amount)? {
+            self.last_hit.remove(&id);
+        }
+        self.authority.set_health(id, zombie.health);
+        Some(zombie)
+    }
+
     pub(super) fn load_chunk(&mut self, coord: ChunkCoord, provider: &dyn ChunkProvider) {
-        if self.seeded.contains(&coord) {
+        let remaining = self.capacity.saturating_sub(self.authority.active_count());
+        if remaining == 0 || self.seeded.contains(&coord) {
             return;
         }
-        for (pos, outfit) in provider.zombie_spawns(coord) {
+        for (pos, outfit) in provider.zombie_spawns(coord).into_iter().take(remaining) {
             if self.authority.spawn_zombie(pos, outfit).is_none() {
                 tracing::warn!(?coord, "cannot place zombie");
                 break;
@@ -93,24 +136,50 @@ impl Replication {
         &mut self,
         elapsed: Duration,
         sessions: &SessionManager,
-        world: &WorldState,
+        world: &mut WorldState,
         out: &mut Vec<ServerCommand>,
     ) -> Result<(), ProtocolError> {
-        let peers = sessions.in_world().filter_map(|s| {
-            Some(ZombiePeer {
-                peer_id: s.peer_id,
-                online_id: s.online_id,
-                pos: world.player(s.online_id)?.pos,
-                relevant_range: super::CHUNK_GRID_WIDTH / 2 + 2,
-            })
-        });
+        let peers = sessions
+            .in_world()
+            .filter(|s| !s.character.dead)
+            .filter_map(|s| {
+                Some(ZombiePeer {
+                    peer_id: s.peer_id,
+                    online_id: s.online_id,
+                    pos: world.player(s.online_id)?.pos,
+                    relevant_range: super::CHUNK_GRID_WIDTH / 2 + 2,
+                })
+            });
         self.authority
             .update_authority(elapsed.as_millis() as u64, peers);
         if let Some(events) = &mut self.combat {
             for _ in 0..events.len() {
                 let Ok(event) = events.try_recv() else { break };
                 match event {
-                    ZombieEvent::Died(id) => self.authority.died(id),
+                    ZombieEvent::RemoveCorpse(body_id) => {
+                        let Some(body) = world.corpse(body_id) else {
+                            continue;
+                        };
+                        let pos = body.pos;
+                        let character = if body.was_zombie {
+                            CharacterId::Zombie(body.former_online_id)
+                        } else {
+                            CharacterId::Player(body.former_online_id)
+                        };
+                        let packet = RemoveCorpseFromMapPacket { body_id, character }.encode()?;
+                        if world.remove_empty_corpse(body_id) {
+                            for viewer in sessions
+                                .in_world()
+                                .filter(|s| self.authority.relevant(s.peer_id, pos))
+                            {
+                                out.push(game(viewer.peer_id, packet.clone()));
+                            }
+                        }
+                    }
+                    ZombieEvent::Died(id) => {
+                        self.authority.died(id);
+                        self.last_hit.remove(&id);
+                    }
                     ZombieEvent::Slow {
                         source,
                         target,

@@ -2,16 +2,6 @@
   "version": 1,
   "findings": [
     {
-      "rule": "blocking-in-async",
-      "key": "barricade_proxy::relay::run_capture_writer",
-      "fingerprint": "aae440a1a96b14f2"
-    },
-    {
-      "rule": "blocking-in-async",
-      "key": "barricade_proxy::relay::start_relay",
-      "fingerprint": "afd16aa589ece45a"
-    },
-    {
       "rule": "bool-literal-argument",
       "key": "barricade_formats::item_schema::parse_bool_prop(default)",
       "fingerprint": "172caabb4668fcc8"
@@ -72,36 +62,6 @@
       "fingerprint": "967cd94b1796ecba"
     },
     {
-      "rule": "duplicate-body",
-      "key": "barricade_formats::chunk::read_exact_arr,barricade_formats::tiles::read_exact_array",
-      "fingerprint": "ab3f6ddee0b12fe9"
-    },
-    {
-      "rule": "duplicate-body",
-      "key": "barricade_formats::chunk::read_u8_be,barricade_formats::lotpack::read_u8,barricade_formats::map::read_u8",
-      "fingerprint": "d3cb9b6390ca5ea6"
-    },
-    {
-      "rule": "duplicate-body",
-      "key": "barricade_formats::lotpack::format_magic,barricade_formats::map::format_magic",
-      "fingerprint": "766e616389a2e6a3"
-    },
-    {
-      "rule": "duplicate-body",
-      "key": "barricade_formats::lotpack::read_exact_array,barricade_formats::map::read_exact_array",
-      "fingerprint": "f0d0ddb2f9c84789"
-    },
-    {
-      "rule": "error-source-erasure",
-      "key": "barricade_proxy::relay::RunningRelay::finish tokio::task::JoinError",
-      "fingerprint": "db5a7b4ce1bcf86a"
-    },
-    {
-      "rule": "module-cycle",
-      "key": "barricade_formats::catalog,barricade_formats::item_schema",
-      "fingerprint": "1a0e2b8494b191a0"
-    },
-    {
       "rule": "module-cycle",
       "key": "barricade_proxy::audit,barricade_proxy::inspect",
       "fingerprint": "291da27a4e8afc37"
@@ -120,11 +80,6 @@
       "rule": "panic-reachable-from-pub",
       "key": "barricade_formats::chunk::encode_iso_chunk_v253",
       "fingerprint": "214845fe30961d7f"
-    },
-    {
-      "rule": "panic-reachable-from-pub",
-      "key": "barricade_formats::chunk::read_exact_arr",
-      "fingerprint": "c7f6bfe46a70a570"
     },
     {
       "rule": "panic-reachable-from-pub",
@@ -153,21 +108,6 @@
     },
     {
       "rule": "panic-reachable-from-pub",
-      "key": "barricade_formats::tiles::TileDefinitions::resolve_seasonal_tree",
-      "fingerprint": "95742d5a20b39408"
-    },
-    {
-      "rule": "panic-reachable-from-pub",
-      "key": "barricade_formats::tiles::read_bounded_line",
-      "fingerprint": "e97cf4e3a6bed2e5"
-    },
-    {
-      "rule": "panic-reachable-from-pub",
-      "key": "barricade_formats::tiles::read_exact_array",
-      "fingerprint": "8cb03adc8b08f522"
-    },
-    {
-      "rule": "panic-reachable-from-pub",
       "key": "barricade_protocol::codec::PacketReader::array",
       "fingerprint": "3065e427a9a8b80b"
     },
@@ -180,11 +120,6 @@
       "rule": "panic-reachable-from-pub",
       "key": "barricade_protocol::codec::PacketReader::take",
       "fingerprint": "0863701751e07141"
-    },
-    {
-      "rule": "panic-reachable-from-pub",
-      "key": "barricade_protocol::packets::item_codec::encode_inventory_item",
-      "fingerprint": "f9b09c85d530fe95"
     },
     {
       "rule": "panic-reachable-from-pub",
@@ -380,11 +315,6 @@
       "rule": "pub-without-workspace-user",
       "key": "barricade_formats::lotpack::parse_lotpack_chunk_indexed",
       "fingerprint": "4cc0455ff3f9d503"
-    },
-    {
-      "rule": "pub-without-workspace-user",
-      "key": "barricade_formats::lotpack::room_index_for_square",
-      "fingerprint": "6d2efeb94bbf9fb7"
     },
     {
       "rule": "pub-without-workspace-user",
@@ -608,21 +538,6 @@
     },
     {
       "rule": "pub-without-workspace-user",
-      "key": "barricade_formats::tiles::WALL_EDGE_NORTH",
-      "fingerprint": "0f05a1328901a638"
-    },
-    {
-      "rule": "pub-without-workspace-user",
-      "key": "barricade_formats::tiles::WALL_EDGE_SE",
-      "fingerprint": "10e46780498b9501"
-    },
-    {
-      "rule": "pub-without-workspace-user",
-      "key": "barricade_formats::tiles::WALL_EDGE_WEST",
-      "fingerprint": "2d9a2ffb3720d7da"
-    },
-    {
-      "rule": "pub-without-workspace-user",
       "key": "barricade_formats::zlib::MAX_DEFLATE_STORED_BLOCK",
       "fingerprint": "9c1b82188fe87700"
     },
@@ -638,28 +553,13 @@
     },
     {
       "rule": "pub-without-workspace-user",
-      "key": "barricade_formats::zlib::crc32_ieee",
-      "fingerprint": "2fe2a10c5ee97c82"
-    },
-    {
-      "rule": "pub-without-workspace-user",
       "key": "barricade_protocol::codec::PacketReader::is_empty",
       "fingerprint": "895b60cb2f7484b0"
     },
     {
       "rule": "pub-without-workspace-user",
-      "key": "barricade_protocol::codec::PacketReader::position",
-      "fingerprint": "8e69af317978a005"
-    },
-    {
-      "rule": "pub-without-workspace-user",
       "key": "barricade_protocol::codec::PacketReader::read_remaining",
       "fingerprint": "de62f16e7f4d44c1"
-    },
-    {
-      "rule": "pub-without-workspace-user",
-      "key": "barricade_protocol::frame::GamePacketFrame::decode",
-      "fingerprint": "72b2d65ecf0a3afb"
     },
     {
       "rule": "pub-without-workspace-user",
@@ -713,11 +613,6 @@
     },
     {
       "rule": "pub-without-workspace-user",
-      "key": "barricade_protocol::packets::ids::packet_id::CLIENT_COMMAND",
-      "fingerprint": "875c72a879976de1"
-    },
-    {
-      "rule": "pub-without-workspace-user",
       "key": "barricade_protocol::packets::ids::packet_id::GET_MOD_DATA",
       "fingerprint": "c05f5afecfa762a8"
     },
@@ -725,11 +620,6 @@
       "rule": "pub-without-workspace-user",
       "key": "barricade_protocol::packets::ids::packet_id::INIT_PLAYER_CHAT",
       "fingerprint": "11f1f9a55004e50d"
-    },
-    {
-      "rule": "pub-without-workspace-user",
-      "key": "barricade_protocol::packets::ids::packet_id::ISO_REGION_SERVER",
-      "fingerprint": "8b8015e8f25d427c"
     },
     {
       "rule": "pub-without-workspace-user",
@@ -785,11 +675,6 @@
       "rule": "pub-without-workspace-user",
       "key": "barricade_protocol::packets::item_codec::MANDATORY_ITEM_BH2",
       "fingerprint": "74450f9b9d37183c"
-    },
-    {
-      "rule": "pub-without-workspace-user",
-      "key": "barricade_protocol::packets::item_codec::MAX_ITEM_BLOB_BYTES",
-      "fingerprint": "221a6166e4d5bc8a"
     },
     {
       "rule": "pub-without-workspace-user",
@@ -1003,11 +888,6 @@
     },
     {
       "rule": "pub-without-workspace-user",
-      "key": "barricade_raknet::ack::encode_nack",
-      "fingerprint": "531dfd87592b3d13"
-    },
-    {
-      "rule": "pub-without-workspace-user",
       "key": "barricade_raknet::datagram::DATAGRAM_FLAG_ACK",
       "fingerprint": "237af3001adc6f8d"
     },
@@ -1020,11 +900,6 @@
       "rule": "pub-without-workspace-user",
       "key": "barricade_raknet::datagram::DATAGRAM_FLAG_VALID",
       "fingerprint": "a1caed0350e45576"
-    },
-    {
-      "rule": "pub-without-workspace-user",
-      "key": "barricade_raknet::datagram::DataDatagram::decode",
-      "fingerprint": "c272f9f93a79a492"
     },
     {
       "rule": "pub-without-workspace-user",
@@ -1573,11 +1448,6 @@
     },
     {
       "rule": "repeated-logic",
-      "key": "barricade_protocol::packets::items::RemoveInventoryItemFromContainerPacket::decode,barricade_protocol::packets::player_sync::SyncItemDeletePacket::decode",
-      "fingerprint": "e2c7c08674ed740a"
-    },
-    {
-      "rule": "repeated-logic",
       "key": "barricade_proxy::diff::format_u16_list,barricade_proxy::diff::format_u8_list",
       "fingerprint": "a1ff3c550ff84f55"
     },
@@ -1605,36 +1475,6 @@
       "rule": "silent-error",
       "key": "barricade_formats::item_schema::parse_i32_prop",
       "fingerprint": "0b72d72844350fe8"
-    },
-    {
-      "rule": "silent-error",
-      "key": "barricade_proxy::relay::RunningRelay::finish",
-      "fingerprint": "148393e18ddb409f"
-    },
-    {
-      "rule": "silent-error",
-      "key": "barricade_proxy::relay::run_port_relay",
-      "fingerprint": "5a41786b3b8d531b"
-    },
-    {
-      "rule": "silent-error",
-      "key": "barricade_raknet::server::ServerRuntime::handle_connected_control",
-      "fingerprint": "c69c426ee2981f6c"
-    },
-    {
-      "rule": "silent-error",
-      "key": "barricade_raknet::server::ServerRuntime::handle_data",
-      "fingerprint": "50c8e4df50befa5b"
-    },
-    {
-      "rule": "silent-error",
-      "key": "barricade_raknet::server::ServerRuntime::handle_datagram",
-      "fingerprint": "71874a40d70c416c"
-    },
-    {
-      "rule": "silent-error",
-      "key": "barricade_raknet::server::ServerRuntime::handle_tick",
-      "fingerprint": "c1f0ee5b4f9eeb6a"
     },
     {
       "rule": "single-instantiation-generic",
@@ -1670,26 +1510,6 @@
       "rule": "time-in-test",
       "key": "barricade_proxy::relay_inspect_markdown_report_and_redaction_via_cli",
       "fingerprint": "3d38c8488110250a"
-    },
-    {
-      "rule": "time-in-test",
-      "key": "barricade_server::test:udp_e2e::late_chunk_acks_do_not_lose_frames_when_raknet_window_fills",
-      "fingerprint": "680f0da0e437bdf9"
-    },
-    {
-      "rule": "time-in-test",
-      "key": "barricade_server::test:udp_e2e::stationary_player_2s_heartbeat_rebroadcasts_000d_over_udp",
-      "fingerprint": "0568e1c9ac0852fb"
-    },
-    {
-      "rule": "time-in-test",
-      "key": "barricade_server::test:udp_e2e::timed_transfer_anti_dupe_and_mid_animation_cancel_over_udp",
-      "fingerprint": "aa07c4e009b5b03f"
-    },
-    {
-      "rule": "time-in-test",
-      "key": "barricade_server::test:udp_e2e::two_udp_clients_handshake_exchange_and_reconnect",
-      "fingerprint": "d4f6850733e733b7"
     },
     {
       "rule": "time-in-test",
@@ -1730,11 +1550,6 @@
       "rule": "unwired-code",
       "key": "barricade_formats::chunk::NativeMapLoader::cached_cells",
       "fingerprint": "4a67c2f6a9e9718e"
-    },
-    {
-      "rule": "unwired-code",
-      "key": "barricade_formats::chunk::NativeMapLoader::load_save_chunk_blob",
-      "fingerprint": "32a8981bd5d772ae"
     },
     {
       "rule": "unwired-code",
@@ -1803,23 +1618,8 @@
     },
     {
       "rule": "unwired-code",
-      "key": "barricade_formats::tiles::TileDefinitions::sprite_id_by_name",
-      "fingerprint": "f2f6c0c5fa4a4101"
-    },
-    {
-      "rule": "unwired-code",
       "key": "barricade_formats::tiles::TileSpriteDef::is_single_door",
       "fingerprint": "596d176e9f468238"
-    },
-    {
-      "rule": "unwired-code",
-      "key": "barricade_formats::zlib::decode_zlib_stored",
-      "fingerprint": "2b60b7f664cb7544"
-    },
-    {
-      "rule": "unwired-code",
-      "key": "barricade_protocol::codec::PacketReader::read_bytes_u16_be",
-      "fingerprint": "62dd6385cefb35e5"
     },
     {
       "rule": "unwired-code",
@@ -1925,11 +1725,6 @@
       "rule": "unwired-code",
       "key": "barricade_protocol::packets::items::InventoryItem::hand_weapon",
       "fingerprint": "77f7f5bf09e6be37"
-    },
-    {
-      "rule": "unwired-code",
-      "key": "barricade_protocol::packets::items::RemoveInventoryItemFromContainerPacket::decode",
-      "fingerprint": "e528c46fed3b4090"
     },
     {
       "rule": "unwired-code",

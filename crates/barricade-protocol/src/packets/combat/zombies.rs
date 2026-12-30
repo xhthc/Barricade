@@ -2,8 +2,8 @@
 
 use barricade_core::SquareCoord;
 
-use super::{PacketDecode, PacketEncode, frame, packet_id, read_xyz, require, write_xyz};
 use crate::codec::check_limit;
+use crate::packets::{PacketDecode, PacketEncode, frame, packet_id, read_xyz, require, write_xyz};
 use crate::{GamePacketFrame, PacketId, PacketReader, PacketWriter, ProtocolError};
 
 // The normal queue drains 300, but extra updates and requested snapshots can share a batch.

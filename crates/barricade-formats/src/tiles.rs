@@ -553,8 +553,12 @@ impl TileDefinitions {
 
         let len = SEASONAL_JUMBO_TREE_SPRITES.len();
         let start = (h as usize) % len;
-        for offset in 0..len {
-            let name = SEASONAL_JUMBO_TREE_SPRITES[(start + offset) % len];
+        for &name in SEASONAL_JUMBO_TREE_SPRITES
+            .iter()
+            .cycle()
+            .skip(start)
+            .take(len)
+        {
             if let Some(def) = self.sprites_by_name.get(name)
                 && def.tree_logs.is_some()
             {
@@ -568,6 +572,7 @@ impl TileDefinitions {
                 def.tree_logs.is_some()
                     && def.sprite_id != JUMBO_TREE_SYNTHETIC_ID
                     && def.name != JUMBO_TREE_SYNTHETIC_NAME
+                    && !def.name.starts_with("vegetation_trees_")
             })
             .min_by_key(|def| def.sprite_id)
     }
@@ -882,9 +887,11 @@ fn read_bounded_line(
         needed: 1,
         remaining: 0,
     })?;
-    let scan_limit = remaining.len().min(max_len.saturating_add(2));
-    let window = &remaining[..scan_limit];
-    let Some(rel_nl) = window.iter().position(|&b| b == b'\n') else {
+    let window = remaining
+        .get(..max_len.saturating_add(2))
+        .unwrap_or(remaining);
+    let mut parts = window.splitn(2, |&b| b == b'\n');
+    let (Some(raw_line), Some(_)) = (parts.next(), parts.next()) else {
         if remaining.len() > max_len {
             return Err(FormatError::LimitExceeded {
                 kind: context,
@@ -899,7 +906,6 @@ fn read_bounded_line(
         });
     };
 
-    let raw_line = &remaining[..rel_nl];
     let trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
     if trimmed.len() > max_len {
         return Err(FormatError::LimitExceeded {
@@ -912,7 +918,7 @@ fn read_bounded_line(
     let text = std::str::from_utf8(trimmed)
         .map_err(|_| FormatError::InvalidUtf8 { context })?
         .to_owned();
-    *cursor = cursor.saturating_add(rel_nl + 1);
+    *cursor = cursor.saturating_add(raw_line.len() + 1);
     Ok(text)
 }
 
@@ -1125,6 +1131,21 @@ mod tests {
 
     #[test]
     fn rejects_corrupt_truncated_wrong_magic_and_oversized_tiles_without_panicking() {
+        let mut cursor = 0;
+        assert_eq!(
+            read_bounded_line(b"abc\r\nxyz", &mut cursor, 3, "name").unwrap(),
+            "abc"
+        );
+        assert_eq!(cursor, 5);
+        assert!(matches!(
+            read_bounded_line(b"abc\r\nxyz", &mut cursor, 3, "name"),
+            Err(FormatError::UnexpectedEof { .. })
+        ));
+        assert!(matches!(
+            read_bounded_line(b"abc\r\nxyzz\n", &mut cursor, 3, "name"),
+            Err(FormatError::LimitExceeded { .. })
+        ));
+        assert_eq!(cursor, 5);
         assert!(matches!(
             TileDefinitions::parse_tiles_bytes(b"NOPE\x01\0\0\0\0\0\0\0"),
             Err(FormatError::InvalidMagic {

@@ -65,7 +65,8 @@ impl PacketRegistry {
         use crate::packet_id::*;
         use crate::packets::{
             LoginRequest, MAX_REGION_BYTES, MAX_ZOMBIE_BATCH_BYTES, PingProbePacket,
-            ZombieDeleteOnClientPacket, ZombieListPacket, ZombieRequestPacket,
+            PlayerHealthPacket, PlayerStatsPacket, ZombieDeleteOnClientPacket, ZombieListPacket,
+            ZombieRequestPacket,
         };
         use AuthPolicy::{AuthenticatedOnly, InWorldOnly, PreAuthAllowed};
         use DirectionPolicy::{Bidirectional, ClientToServerOnly, ServerToClientOnly};
@@ -318,7 +319,20 @@ impl PacketRegistry {
                 4,
             ),
             (ITEM_STATS, "ItemStats", Bidirectional, 4096, 2),
-            (PLAYER_STATS, "PlayerStats", ServerToClientOnly, 256, 1),
+            (
+                PLAYER_STATS,
+                "PlayerStats",
+                ServerToClientOnly,
+                PlayerStatsPacket::PAYLOAD_LEN,
+                1,
+            ),
+            (
+                PLAYER_HEALTH,
+                "PlayerHealth",
+                ServerToClientOnly,
+                PlayerHealthPacket::PAYLOAD_LEN,
+                1,
+            ),
             (SYNC_PERKS, "SyncPerks", Bidirectional, 13, 1),
             (
                 SYNC_EQUIPPED_RADIO_FREQ,
@@ -382,6 +396,45 @@ impl PacketRegistry {
                 4,
             ),
             (ZOMBIE_STAGGER, "ZombieStagger", Bidirectional, 18, 2),
+            (PLAYER_DEATH, "PlayerDeath", ServerToClientOnly, 65536, 1),
+            (ZOMBIE_DEATH, "ZombieDeath", ServerToClientOnly, 65536, 1),
+            (
+                ADD_CORPSE_TO_MAP,
+                "AddCorpseToMap",
+                ServerToClientOnly,
+                65536,
+                1,
+            ),
+            (
+                REMOVE_CORPSE_FROM_MAP,
+                "RemoveCorpseFromMap",
+                Bidirectional,
+                6,
+                4,
+            ),
+            (PLAYER_HIT, "PlayerHit", Bidirectional, 65536, 8),
+            (
+                ZOMBIE_HIT_PLAYER,
+                "ZombieHitPlayer",
+                Bidirectional,
+                32768,
+                8,
+            ),
+            (
+                ZOMBIE_HIT_THUMPABLE,
+                "ZombieHitThumpable",
+                Bidirectional,
+                1802,
+                8,
+            ),
+            (
+                ATTACK_COLLISION_CHECK,
+                "AttackCollisionCheckPacket",
+                ClientToServerOnly,
+                12,
+                4,
+            ),
+            (PLAYER_EMPTY_SHOT, "PlayerEmptyShot", Bidirectional, 2, 2),
             (SLOW_FACTOR, "SlowFactor", ServerToClientOnly, 10, 1),
             (ZOMBIE_CONTROL, "ZombieControl", ServerToClientOnly, 4, 1),
             (THUMP, "Thump", Bidirectional, 15, 2),

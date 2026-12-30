@@ -5,8 +5,9 @@ use crate::codec::check_limit;
 use crate::{GamePacketFrame, PacketReader, PacketWriter, ProtocolError};
 
 const PART: usize = 1024;
-// Keep each generated resource within one RequestDataManager send window.
-pub const TRANSFER_LIMIT: usize = 200 * PART;
+const TRANSFER_WINDOW_BYTES: usize = 200 * PART;
+/// RequestDataPacket.allocateLargeFileBB's stock buffer size.
+pub const TRANSFER_LIMIT: usize = 50 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -38,17 +39,23 @@ impl TryFrom<u8> for DataSection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorldDataRequest {
     Request(DataSection),
+    /// Legacy name for the five-byte section-zero echo. Never advances a transfer.
     Ack(DataSection),
+    WindowAck(DataSection),
 }
 
 impl WorldDataRequest {
     pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
         match *payload {
             [1, id @ 1..=5] => Ok(Self::Request(id.try_into()?)),
-            // The client uses PartData with no body, including for section zero.
-            [3, id] => Ok(Self::Ack(id.try_into()?)),
+            [3, 0] => Ok(Self::Ack(DataSection::ConnectionDetails)),
+            [4, id] => Ok(Self::WindowAck(id.try_into()?)),
             _ => Err(ProtocolError::InvalidField("RequestData request/ack")),
         }
+    }
+
+    pub fn is_window_ack(self, section: DataSection) -> bool {
+        self == Self::WindowAck(section)
     }
 
     pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
@@ -61,7 +68,9 @@ impl WorldDataRequest {
                 )?;
                 w.write_bytes(&[1, *id as u8]);
             }
-            Self::Ack(id) => w.write_bytes(&[3, *id as u8]),
+            Self::Ack(DataSection::ConnectionDetails) => w.write_bytes(&[3, 0]),
+            Self::Ack(_) => return Err(ProtocolError::InvalidField("RequestData echo")),
+            Self::WindowAck(id) => w.write_bytes(&[4, *id as u8]),
         }
         Ok(frame(packet_id::REQUEST_DATA, w))
     }
@@ -124,10 +133,27 @@ impl WorldDataChunk {
     }
 
     pub fn split(section: DataSection, data: Bytes) -> Result<Vec<Self>, ProtocolError> {
+        let mut parts = Self::split_window(section, &data, 0)?;
+        for offset in (TRANSFER_WINDOW_BYTES..data.len()).step_by(TRANSFER_WINDOW_BYTES) {
+            parts.extend(Self::split_window(section, &data, offset)?);
+        }
+        Ok(parts)
+    }
+
+    /// One send window, addressed in bytes, retaining absolute offsets and total size.
+    pub(crate) fn split_window(
+        section: DataSection,
+        data: &Bytes,
+        offset: usize,
+    ) -> Result<Vec<Self>, ProtocolError> {
+        require(
+            offset.is_multiple_of(TRANSFER_WINDOW_BYTES),
+            "RequestData window alignment",
+        )?;
         let total_size = data.len();
         check_limit("RequestData", total_size, TRANSFER_LIMIT)?;
-        require(total_size > 0, "empty RequestData")?;
-        Ok((0..total_size)
+        require(offset < total_size, "empty RequestData")?;
+        Ok((offset..(offset + TRANSFER_WINDOW_BYTES).min(total_size))
             .step_by(PART)
             .map(|offset| Self {
                 section,
@@ -136,6 +162,12 @@ impl WorldDataChunk {
                 data: data.slice(offset..(offset + PART).min(total_size)),
             })
             .collect())
+    }
+
+    /// The client also sends a final ACK when the last window is exactly full.
+    pub fn ends_window(&self) -> bool {
+        self.data.len() == PART
+            && self.offset % TRANSFER_WINDOW_BYTES == TRANSFER_WINDOW_BYTES - PART
     }
 
     pub fn reassemble(parts: &[Self]) -> Result<Bytes, ProtocolError> {

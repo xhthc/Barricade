@@ -3,6 +3,7 @@
 mod bootstrap;
 mod chat;
 mod chunks;
+mod combat;
 mod doors;
 mod ids;
 mod item_codec;
@@ -14,12 +15,12 @@ mod player_sync;
 mod spawn;
 mod transfer;
 mod znet;
-mod zombies;
 
 pub use crate::frame::ZNET_CLIENT_HELLO;
 pub use bootstrap::*;
 pub use chat::*;
 pub use chunks::*;
+pub use combat::*;
 pub use doors::*;
 pub use ids::packet_id;
 pub use item_codec::*;
@@ -31,9 +32,8 @@ pub use player_sync::*;
 pub use spawn::*;
 pub use transfer::*;
 pub use znet::*;
-pub use zombies::*;
 
-use barricade_core::{MAX_Z_LEVEL, MIN_Z_LEVEL};
+use barricade_core::{MAX_Z_LEVEL, MIN_Z_LEVEL, SquareCoord};
 
 use crate::{GamePacketFrame, PacketId, PacketReader, PacketWriter, ProtocolError};
 
@@ -65,6 +65,24 @@ fn read_xyz(r: &mut PacketReader<'_>) -> Result<[f32; 3], ProtocolError> {
     let xyz = [r.read_f32_be()?, r.read_f32_be()?, r.read_f32_be()?];
     validate_xyz(xyz)?;
     Ok(xyz)
+}
+
+fn read_tile(r: &mut PacketReader<'_>) -> Result<SquareCoord, ProtocolError> {
+    let square = SquareCoord {
+        x: r.read_i32_be()?,
+        y: r.read_i32_be()?,
+        z: r.read_i8()?,
+    };
+    require(SquareCoord::is_valid_z(square.z), "tile z")?;
+    Ok(square)
+}
+
+fn write_tile(w: &mut PacketWriter, square: SquareCoord) -> Result<(), ProtocolError> {
+    require(SquareCoord::is_valid_z(square.z), "tile z")?;
+    w.write_i32_be(square.x);
+    w.write_i32_be(square.y);
+    w.write_i8(square.z);
+    Ok(())
 }
 
 fn write_xyz(w: &mut PacketWriter, xyz: [f32; 3]) -> Result<(), ProtocolError> {

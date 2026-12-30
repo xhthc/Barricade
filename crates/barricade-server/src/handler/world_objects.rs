@@ -1,6 +1,6 @@
-use barricade_core::{OnlineId, PeerId};
-use barricade_protocol::ProtocolError;
+use barricade_core::{OnlineId, PeerId, SquareCoord};
 use barricade_protocol::packets::*;
+use barricade_protocol::{PacketReader, ProtocolError};
 use tracing::debug;
 
 use super::{DispatchError, ProtocolHandler, ServerCommand, can_access, game, within_reach};
@@ -8,6 +8,63 @@ use crate::session::SessionManager;
 use crate::world::{ContainerKey, DoorKey, DoorState, ObjectKey, WorldState};
 
 impl ProtocolHandler {
+    pub(super) fn handle_client_command(
+        &self,
+        sessions: &SessionManager,
+        world: &mut WorldState,
+        actor: OnlineId,
+        body: &[u8],
+    ) -> Result<Vec<ServerCommand>, DispatchError> {
+        let mut r = PacketReader::new(body);
+        if !matches!(r.read_i8()?, -1 | 0)
+            || r.read_bytes_u16_be()? != b"stove"
+            || r.read_bytes_u16_be()? != b"setOvenParamsAndToggle"
+        {
+            return Ok(Vec::new());
+        }
+        let (square, seconds_timer, max_temperature) = stove_args(r)?;
+        if !can_access(world, actor, ContainerKey::GroundSquare(square))
+            || !world.player(actor).is_some_and(|p| {
+                p.pos.z == square.z
+                    && (p.pos.x - square.x as f32).hypot(p.pos.y - square.y as f32) <= 3.0
+            })
+        {
+            return Ok(Vec::new());
+        }
+
+        // ClientCommands.lua:1136-1145 addresses every stove on the square, by type.
+        let mut out = Vec::new();
+        for object_index in 0..=i8::MAX as u8 {
+            let key = ObjectKey {
+                square,
+                object_index,
+            };
+            let Some(stove) = world.stove_state(key) else {
+                continue;
+            };
+            let Ok((stove, notify)) =
+                world.sync_stove(key, actor, !stove.activated, seconds_timer, max_temperature)
+            else {
+                continue;
+            };
+            let frame = SyncIsoObject::Stove {
+                square,
+                object_index: object_index.into(),
+                activated: stove.activated,
+                seconds_timer: stove.seconds_timer,
+                max_temperature: stove.max_temperature,
+            }
+            .encode()?;
+            for session in sessions
+                .in_world()
+                .filter(|s| notify.binary_search(&s.online_id).is_ok())
+            {
+                out.push(game(session.peer_id, frame.clone()));
+            }
+        }
+        Ok(out)
+    }
+
     pub(super) fn handle_sync_iso_object(
         &self,
         sessions: &SessionManager,
@@ -218,6 +275,53 @@ impl ProtocolHandler {
             .collect())
     }
 }
+
+// ISOvenUI.lua:167-169 sends exactly five TableNetworkUtils string -> double pairs.
+fn stove_args(mut r: PacketReader<'_>) -> Result<(SquareCoord, i32, f32), ProtocolError> {
+    let invalid = || ProtocolError::InvalidField("stove arguments");
+    if !r.read_bool()? || r.read_i32_be()? != 5 {
+        return Err(invalid());
+    }
+    let mut args = [None; 5];
+    for _ in 0..5 {
+        if r.read_u8()? != 0 {
+            return Err(invalid());
+        }
+        let slot = match r.read_bytes_u16_be()? {
+            b"x" => &mut args[0],
+            b"y" => &mut args[1],
+            b"z" => &mut args[2],
+            b"timer" => &mut args[3],
+            b"maxTemperature" => &mut args[4],
+            _ => return Err(invalid()),
+        };
+        if r.read_u8()? != 1 {
+            return Err(invalid());
+        }
+        let value = r.read_f64_be()?;
+        if !value.is_finite() || slot.replace(value).is_some() {
+            return Err(invalid());
+        }
+    }
+    r.ensure_eof()?;
+    let [Some(x), Some(y), Some(z), Some(timer), Some(temp)] = args else {
+        return Err(invalid());
+    };
+    let integer = |n: f64| {
+        (n == f64::from(n as i32))
+            .then_some(n as i32)
+            .ok_or_else(invalid)
+    };
+    let square = SquareCoord {
+        x: integer(x)?,
+        y: integer(y)?,
+        z: i8::try_from(integer(z)?).map_err(|_| invalid())?,
+    };
+    if !SquareCoord::is_valid_z(square.z) || !(0.0..=500.0).contains(&temp) || timer < 0.0 {
+        return Err(invalid());
+    }
+    Ok((square, integer(timer)?, temp as f32))
+}
 pub(super) fn door_sync(
     key: DoorKey,
     door: &DoorState,
@@ -231,7 +335,7 @@ pub(super) fn door_sync(
         locked_by_key: false,
         was_trying_toggle_locked_door: false,
         was_trying_toggle_barricaded_door: false,
-        health: 500,
+        health: door.health,
         last_player_online_id: door.last_actor.map_or(-1, |id| id.0),
         parts,
     }

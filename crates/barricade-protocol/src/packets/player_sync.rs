@@ -4,7 +4,6 @@
 use barricade_core::{OnlineId, SquareCoord};
 use bytes::Bytes;
 
-use super::items::{read_ids, write_ids};
 use super::{
     ContainerId, HumanVisual, ItemVisual, MAX_ITEM_BLOB_BYTES, MIN_EXTRA_DATA_BYTES, frame,
     packet_id, require,
@@ -17,7 +16,6 @@ const MAX_PATCHES: usize = 18;
 const MAX_TEXT: usize = 256;
 const MAX_STATE_BYTES: usize = 4096;
 const MAX_SYNC_BYTES: usize = 32_768;
-const MAX_DELETE_BYTES: usize = 4096;
 const MAX_P_DEPTH: usize = 16;
 const MAX_P_ENTRIES: usize = 256;
 
@@ -802,45 +800,6 @@ fn skip_p_value(
     Ok(())
 }
 
-/// `0x0080 SyncItemDelete` (S->C): `ContainerId, list16(i32 item_id)` (`05-items-inventory-loot.md`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SyncItemDeletePacket {
-    pub container: ContainerId,
-    pub item_ids: Vec<i32>,
-}
-
-impl SyncItemDeletePacket {
-    pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
-        check_limit("SyncItemDelete", payload.len(), MAX_DELETE_BYTES)?;
-        let mut r = PacketReader::new(payload);
-        let container = ContainerId::read(&mut r)?;
-        let count = usize::from(r.read_u16_be()?);
-        require(
-            count > 0 && count * 4 == r.remaining(),
-            "deleted item count",
-        )?;
-        let item_ids = read_ids(&mut r, count)?;
-        Ok(Self {
-            container,
-            item_ids,
-        })
-    }
-
-    pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
-        let mut w = PacketWriter::new();
-        self.container.write(&mut w)?;
-        require(!self.item_ids.is_empty(), "deleted item count")?;
-        check_limit(
-            "deleted item count",
-            self.item_ids.len(),
-            (MAX_DELETE_BYTES - w.len() - 2) / 4,
-        )?;
-        w.write_u16_be(self.item_ids.len() as u16);
-        write_ids(&mut w, &self.item_ids)?;
-        Ok(frame(packet_id::SYNC_ITEM_DELETE, w))
-    }
-}
-
 /// Food stats sub-record inside `0x0088 ItemStats` (`05-items-inventory-loot.md`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FoodItemStats {
@@ -1108,7 +1067,7 @@ impl ItemStatsPacket {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packets::{InventoryItem, PacketDecode, PlayerStatsPacket};
+    use crate::packets::{InventoryItem, PacketDecode, PlayerStatsPacket, SyncItemDeletePacket};
 
     fn check_truncations<T>(body: &[u8], decode: fn(&[u8]) -> Result<T, ProtocolError>) -> T {
         for n in 0..body.len() {

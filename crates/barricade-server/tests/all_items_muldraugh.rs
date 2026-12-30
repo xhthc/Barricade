@@ -10,7 +10,7 @@ use barricade_core::{ChunkCoord, OnlineId, SquareCoord};
 use barricade_formats::{ItemCatalog, ItemClass};
 use barricade_protocol::PacketReader;
 use barricade_protocol::packets::{
-    AddInventoryItemToContainerPacket, ContainerId, InventoryItem,
+    AddInventoryItemToContainerPacket, ContainerId, InventoryItem, PacketDecode,
     connection_details_with_dictionary, encode_inventory_item,
 };
 use barricade_server::chunks::{ChunkProvider, NativeMapChunkProvider, match_container_room_exact};
@@ -364,7 +364,7 @@ fn all_5093_items_wire_encode_and_muldraugh_169_chunk_loot_seeding() {
         let mut wire_items = Vec::with_capacity(items.len());
         for rec in items {
             assert_ne!(rec.full_type, "Base.Animal");
-            let wire = factory.encode_wire_item(rec).unwrap().unwrap();
+            let wire = factory.encode_wire_item(rec, &world).unwrap().unwrap();
             wire_items.push(wire);
             unique_types.insert(rec.full_type.clone());
             let cls = factory
@@ -473,5 +473,5 @@ fn all_5093_items_wire_encode_and_muldraugh_169_chunk_loot_seeding() {
         condition: 999,
         location: ContainerKey::PlayerInventory(OnlineId(0)),
     };
-    assert!(factory.encode_wire_item(&rec).unwrap().is_some());
+    assert!(factory.encode_wire_item(&rec, &world).unwrap().is_some());
 }

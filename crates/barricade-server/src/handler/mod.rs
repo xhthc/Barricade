@@ -2,13 +2,15 @@ mod actions;
 mod auth;
 mod chat;
 mod chunks;
+mod combat;
+mod delivery;
 mod inventory;
 mod player_sync;
 mod world_objects;
 mod zombies;
 
 use actions::ScheduledActionKind;
-use inventory::container_key;
+pub(crate) use player_sync::player_relevant;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use world_objects::door_sync;
@@ -46,11 +48,9 @@ struct PendingTransfer {
     online_id: OnlineId,
     session_generation: u64,
     transaction_id: u8,
-    item_id: ItemId,
-    from: ContainerKey,
-    to: ContainerKey,
-    transfer: ItemTransfer,
-    duration_ms: i64,
+    moves: Vec<(ItemId, ContainerKey, ContainerKey)>,
+    entries: Vec<ItemTransfer>,
+    done: GamePacketFrame,
     due_at: Instant,
 }
 
@@ -75,8 +75,13 @@ pub(crate) struct ProtocolHandler {
     loot_tables_override: Option<LootTables>,
     spawn: WorldPos,
     max_players: i32,
+    pvp: bool,
+    safety_system: bool,
     started: Instant,
     bootstrap: Vec<GamePacketFrame>,
+    resources: Vec<Vec<Vec<GamePacketFrame>>>,
+    pending_data: HashMap<PeerId, (DataSection, usize)>,
+    pending_chunks: HashMap<PeerId, Vec<ZipRequest>>,
     items: ItemFactory,
     pending_transactions: Vec<PendingTransfer>,
     pending_actions: Vec<PendingTimedAction>,
@@ -143,7 +148,7 @@ impl ProtocolHandler {
             items.next_dict_info_id(),
             items.wire_dict_entries()?,
         )?;
-        let mut bootstrap = ServerBootstrapChunk::vanilla()
+        let bootstrap = ServerBootstrapChunk::vanilla()
             .filter(|region| config.game_dir.is_none() || region.index == 1)
             .map(|mut region| {
                 if config.game_dir.is_some() {
@@ -161,31 +166,48 @@ impl ProtocolHandler {
                 region.encode()
             })
             .collect::<Result<Vec<_>, _>>()?;
-        for part in WorldDataChunk::split(DataSection::ConnectionDetails, details)? {
-            bootstrap.push(part.encode()?);
-        }
-        bootstrap.push(
-            GameTimePacket {
-                fast_forward: false,
-                time_of_day: 9.0,
-                nights_survived: 0,
+        let mut resources = Vec::new();
+        for id in 0..=DataSection::PlayerVisited as u8 {
+            let section = DataSection::try_from(id)?;
+            let bytes = if section == DataSection::ConnectionDetails {
+                details.clone()
+            } else {
+                initial_resource(section)?
+            };
+            let mut windows = Vec::new();
+            let mut frames = Vec::new();
+            for part in WorldDataChunk::split(section, bytes)? {
+                frames.push(part.encode()?);
+                if part.ends_window() {
+                    windows.push(std::mem::take(&mut frames));
+                }
             }
-            .encode()?,
-        );
+            if !frames.is_empty() {
+                windows.push(frames);
+            }
+            resources.push(windows);
+        }
         Ok(Self {
             chunks,
             loot_tables_override: None,
             max_players: config.max_players as i32,
+            pvp: config.pvp,
+            safety_system: config.safety_system,
             spawn,
             started: Instant::now(),
             bootstrap,
+            resources,
+            pending_data: HashMap::new(),
+            pending_chunks: HashMap::new(),
             items,
             pending_transactions: Vec::new(),
             pending_actions: Vec::new(),
             reserved_items: HashSet::new(),
             pm_chats: HashMap::new(),
             next_pm_chat_id: FIRST_PM_CHAT_ID,
-            zombies: config.zombies_enabled.then(zombies::Replication::default),
+            zombies: config
+                .zombies_enabled
+                .then(|| zombies::Replication::new(config.max_active_zombies)),
         })
     }
 
@@ -215,11 +237,15 @@ impl ProtocolHandler {
         if let Some(zombies) = &mut self.zombies {
             zombies.disconnect(peer);
         }
+        self.pending_data.remove(&peer);
+        self.pending_chunks.remove(&peer);
         for tx in self
             .pending_transactions
             .extract_if(.., |tx| tx.peer == peer)
         {
-            self.reserved_items.remove(&tx.item_id);
+            for (id, _, _) in tx.moves {
+                self.reserved_items.remove(&id);
+            }
         }
         for action in self
             .pending_actions
@@ -241,12 +267,16 @@ impl ProtocolHandler {
     ) -> Vec<ServerCommand> {
         let mut out = Vec::new();
 
+        self.flush_chunks(sessions, world, &mut out);
+
         let due_tx: Vec<_> = self
             .pending_transactions
             .extract_if(.., |tx| tx.due_at <= now)
             .collect();
         for pending in due_tx {
-            self.reserved_items.remove(&pending.item_id);
+            for (id, _, _) in &pending.moves {
+                self.reserved_items.remove(id);
+            }
             if let Err(err) = self.commit_transfer(pending, sessions, world, &mut out) {
                 debug!(?err, "failed committing timed item transaction");
             }
@@ -298,7 +328,24 @@ impl ProtocolHandler {
         };
         let body = &frame.payload;
         let online_id = session.online_id;
+        if session.character.dead && !matches!(frame.id, TIME_SYNC | PING | SCOREBOARD_UPDATE) {
+            return Ok(Vec::new());
+        }
         let reply = match frame.id {
+            PLAYER_HIT
+            | ZOMBIE_HIT_PLAYER
+            | ZOMBIE_HIT_THUMPABLE
+            | ATTACK_COLLISION_CHECK
+            | PLAYER_EMPTY_SHOT
+            | REMOVE_CORPSE_FROM_MAP => {
+                return self.handle_combat(
+                    sessions,
+                    world,
+                    peer,
+                    frame,
+                    self.started.elapsed().as_millis() as u64,
+                );
+            }
             ZOMBIE_REQUEST
             | ZOMBIE_SIMULATION_RELIABLE
             | ZOMBIE_SIMULATION_UNRELIABLE
@@ -352,6 +399,9 @@ impl ProtocolHandler {
             NET_TIMED_ACTION => {
                 return self.handle_timed_action(sessions, world, peer, online_id, body);
             }
+            CLIENT_COMMAND => {
+                return self.handle_client_command(sessions, world, online_id, body);
+            }
             SYNC_ISO_OBJECT => {
                 return self.handle_sync_iso_object(sessions, world, peer, online_id, body);
             }
@@ -365,13 +415,21 @@ impl ProtocolHandler {
                 return self.handle_transfer(sessions, world, peer, online_id, body);
             }
             REQUEST_ITEMS_FOR_CONTAINER => {
-                let request = RequestItemsForContainerPacket::decode(body)?;
+                let mut request = RequestItemsForContainerPacket::decode(body)?;
                 debug!(peer_id = peer.0, ?request, "RequestItemsForContainer");
                 let mut out = Vec::new();
                 if request.player_id == 0
-                    && let Some(key) = container_key(&request.container, online_id)
+                    && let Some(key) = self.container_key(world, &request.container, online_id)
                     && can_access(world, online_id, key)
                 {
+                    if let ContainerId::InventoryContainer { player_id, .. } =
+                        &mut request.container
+                    {
+                        if *player_id != 0 {
+                            return Ok(out);
+                        }
+                        *player_id = online_id.0;
+                    }
                     if matches!(key, ContainerKey::GroundSquare(_)) {
                         self.send_ground_items(&mut out, peer, world, key)?;
                     } else {
@@ -425,23 +483,45 @@ fn within_reach(world: &WorldState, actor: OnlineId, key: ContainerKey) -> bool 
     let Some(player) = world.player(actor) else {
         return false;
     };
-    let square = match key {
+    let Some(root) = world.container_root(key) else {
+        return false;
+    };
+    let square = match root {
         ContainerKey::PlayerInventory(_) => return true,
-        ContainerKey::WorldContainer { square, .. } | ContainerKey::GroundSquare(square) => square,
-        ContainerKey::OfflinePlayer(_) => return false,
+        ContainerKey::WorldContainer { square, .. }
+        | ContainerKey::GroundSquare(square)
+        | ContainerKey::DeadBody { square, .. }
+        | ContainerKey::VehiclePart { square, .. } => square,
+        ContainerKey::OfflinePlayer(_) | ContainerKey::Bag(_) => return false,
     };
     let dx = f64::from(player.pos.x) - (f64::from(square.x) + 0.5);
     let dy = f64::from(player.pos.y) - (f64::from(square.y) + 0.5);
-    dx.hypot(dy) <= INTERACTION_REACH_SQUARES
+    square.z == player.pos.z && dx.hypot(dy) <= INTERACTION_REACH_SQUARES
 }
 
 fn can_access(world: &WorldState, id: OnlineId, key: ContainerKey) -> bool {
-    match key {
+    let Some(root) = world.container_root(key) else {
+        return false;
+    };
+    match root {
         ContainerKey::PlayerInventory(owner) => id == owner,
+        ContainerKey::DeadBody { square, .. } => {
+            world.known_container(root)
+                && within_reach(world, id, key)
+                && world
+                    .subscribers_for_chunk(square.chunk_coord())
+                    .is_some_and(|ids| ids.contains(&id))
+        }
         ContainerKey::WorldContainer { square, .. } | ContainerKey::GroundSquare(square) => world
             .subscribers_for_chunk(square.chunk_coord())
             .is_some_and(|ids| ids.contains(&id)),
-        ContainerKey::OfflinePlayer(_) => false,
+        ContainerKey::VehiclePart { square, .. } => {
+            within_reach(world, id, root)
+                && world
+                    .subscribers_for_chunk(square.chunk_coord())
+                    .is_some_and(|ids| ids.contains(&id))
+        }
+        ContainerKey::OfflinePlayer(_) | ContainerKey::Bag(_) => false,
     }
 }
 
@@ -450,36 +530,13 @@ pub(crate) fn game(peer: PeerId, frame: GamePacketFrame) -> ServerCommand {
 }
 
 fn send(peer: PeerId, envelope: WireEnvelope) -> ServerCommand {
-    use packet_id::*;
     let (reliability, channel) = match &envelope {
-        WireEnvelope::Game(frame) => match frame.id {
-            PING | ZOMBIE_LIST | ZOMBIE_SYNCHRONIZATION_UNRELIABLE => (Reliability::Unreliable, 0),
-            PLAYER_UPDATE_UNRELIABLE => (Reliability::UnreliableSequenced, 5),
-            PLAYER_STATS => (Reliability::ReliableOrdered, 12),
-            SPAWN_REGION
-            | SENT_CHUNK
-            | REQUEST_DATA
-            | PLAYER_TIMEOUT
-            | SYNC_CLOCK
-            | SERVER_QUIT
-            | PLAYER_LEAVE_CHAT
-            | RADIO_SERVER_DATA
-            | FISHING_DATA
-            | TIME_SYNC
-            | ACCESS_DENIED
-            | KICKED
-            | ZOMBIE_SYNCHRONIZATION_RELIABLE
-            | ZOMBIE_DELETE_ON_CLIENT
-            | THUMP
-            | ZOMBIE_CONTROL
-            | SLOW_FACTOR => (Reliability::Reliable, 0),
-            _ => (Reliability::ReliableOrdered, 0),
-        },
-        WireEnvelope::ZNetControl { .. } => (Reliability::ReliableOrdered, 0),
+        WireEnvelope::Game(frame) => delivery::packet_delivery_policy(frame.id),
+        WireEnvelope::ZNetControl { .. } => (Reliability::ReliableOrdered, ChannelId(0)),
     };
     ServerCommand::Send(OutboundPacket {
         peer,
-        channel: ChannelId(channel),
+        channel,
         reliability,
         payload: envelope.encode(),
     })
@@ -513,12 +570,21 @@ mod tests {
         };
         let frame = AddInventoryItemToContainerPacket {
             container: Some(ContainerId::PlayerInventory(0)),
-            items: vec![handler.items.encode_wire_item(&record).unwrap().unwrap()],
+            items: vec![
+                handler
+                    .items
+                    .encode_wire_item(&record, &world)
+                    .unwrap()
+                    .unwrap(),
+            ],
         }
         .encode()
         .unwrap();
-        assert_eq!(&frame.payload[9..13], &17u32.to_be_bytes());
-        assert_eq!(&frame.payload[26..30], &[0; 4]);
+        // weapon.txt:10697/10699: range and maximum damage are non-default.
+        assert_eq!(&frame.payload[9..13], &25u32.to_be_bytes());
+        assert_eq!(&frame.payload[26..30], &0x11u32.to_be_bytes());
+        assert_eq!(&frame.payload[30..34], &1.2f32.to_be_bytes());
+        assert_eq!(&frame.payload[34..38], &2.0f32.to_be_bytes());
     }
 
     #[test]
@@ -546,8 +612,7 @@ mod tests {
         let region = ServerBootstrapChunk::decode(&handler.bootstrap[0].payload).unwrap();
         assert_eq!(region.points[0].1, [[43.0, 58.0, 0.0]]);
         assert!(
-            handler
-                .bootstrap
+            handler.resources[0][0]
                 .iter()
                 .any(|frame| frame.payload.windows(13).any(|s| s == b"SyntheticItem"))
         );

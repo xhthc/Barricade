@@ -9,7 +9,7 @@ use barricade_protocol::packets::{CreatePlayerResponse, PlayerStatsPacket};
 use crate::config::{ConfigError, validate_max_players};
 use crate::rate_limit::PeerRateLimiter;
 use crate::storage::StorageError;
-use crate::world::{CharacterSnapshot, WorldState};
+use crate::world::{CharacterSnapshot, WorldError, WorldState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -56,6 +56,8 @@ pub struct PeerSession {
     pub(crate) last_movement_tx: Option<Instant>,
     pub(crate) last_movement_packet: Option<GamePacketFrame>,
     pub(crate) character: CharacterSnapshot,
+    pub(crate) last_attack_ms: Option<u64>,
+    pub(crate) safety_enabled: bool,
     pub(crate) last_stats_tick: ServerTick,
     pub(crate) chat_window_start: Option<Instant>,
     pub(crate) chat_window_count: u8,
@@ -67,6 +69,27 @@ pub struct PeerSession {
 }
 
 impl PeerSession {
+    /// Keep the live equipment and the persisted inventory in sync on lethal damage.
+    pub(crate) fn take_damage(
+        &mut self,
+        world: &mut WorldState,
+        damage: f32,
+    ) -> Result<Option<i16>, WorldError> {
+        if self.state != SessionState::InWorld
+            || self.character.dead
+            || world
+                .player(self.online_id)
+                .is_none_or(|p| p.peer_id != self.peer_id)
+        {
+            return Err(WorldError::InvalidDamage);
+        }
+        let body = world.damage_player(self.online_id, damage)?;
+        if body.is_some() {
+            self.character.die();
+        }
+        Ok(body)
+    }
+
     pub(crate) fn checkpoint(&mut self, world: &mut WorldState) -> Result<(), StorageError> {
         if !self.was_in_world {
             return Ok(());
@@ -159,6 +182,8 @@ impl SessionManager {
             last_movement_tx: None,
             last_movement_packet: None,
             character: CharacterSnapshot::default(),
+            last_attack_ms: None,
+            safety_enabled: true,
             last_stats_tick: tick,
             chat_window_start: None,
             chat_window_count: 0,

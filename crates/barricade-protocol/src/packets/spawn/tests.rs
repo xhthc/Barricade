@@ -51,6 +51,23 @@ fn request() -> CreatePlayerRequest {
 }
 
 #[test]
+fn human_visual_serializes_hair_before_beard_and_texture_before_styles() {
+    let raw = crate::tests::hex("76010203040506000000000153000142000148000000000000060708090a0b0c");
+    let mut r = PacketReader::new(&raw);
+    let visual = HumanVisual::read(&mut r).unwrap();
+    r.ensure_eof().unwrap();
+    assert_eq!(visual.colors, [Some([4, 5, 6]), Some([1, 2, 3]), None]);
+    assert_eq!(
+        visual.styles,
+        [Some("B".into()), Some("H".into()), Some("S".into())]
+    );
+    assert_eq!(visual.natural_colors, [Some([10, 11, 12]), Some([7, 8, 9])]);
+    let mut w = PacketWriter::new();
+    visual.write(&mut w).unwrap();
+    assert_eq!(w.as_slice(), raw);
+}
+
+#[test]
 fn customization_is_variable_length_and_strictly_bounded() {
     let mut req = request();
     let frame = req.encode().unwrap();

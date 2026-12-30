@@ -510,13 +510,55 @@ fn thump_always_includes_the_moving_object_id() {
 }
 
 #[test]
+fn player_stats_m1_main_fields_and_stat_order() {
+    // M1 #1349.
+    let mut raw = super::hex(
+        "000000000000359fa7df000000003f8000003788ab68000000000000000037f8793c3a06ce79000000003f8000000000\
+                              00000000000000000000000000003f80000000000000000000004213fe1237cf10160000000000000000000000000000\
+                              00004447f6a8bc008793bc28e1c4bd02c57a42a0000000000000000000000000000000ffffffff000000000000000000\
+                              00000000bf800000bf80000000000000",
+    );
+    let stats = PlayerStatsPacket::decode(&raw).unwrap();
+    assert_eq!(stats.stats[7].to_bits(), 0x37f8793c);
+    assert_eq!(stats.stats[19].to_bits(), 0x37cf1016);
+    assert_eq!(stats.encode().unwrap().payload.as_ref(), raw);
+    raw[122..126].copy_from_slice(&7.0_f32.to_be_bytes());
+    raw[126] = 1;
+    assert_eq!(
+        PlayerStatsPacket::decode(&raw)
+            .unwrap()
+            .encode()
+            .unwrap()
+            .payload
+            .as_ref(),
+        raw
+    );
+    raw[122..126].copy_from_slice(&f32::INFINITY.to_be_bytes());
+    assert!(PlayerStatsPacket::decode(&raw).is_err());
+}
+
+#[test]
 fn replication_registry_enforces_direction_phase_and_budgets() {
     use AuthPolicy::*;
     use DirectionPolicy::*;
     use IncomingPacketPolicy::*;
     let registry = PacketRegistry::build_42_23_default(false);
-    assert_eq!(registry.len(), 81);
+    assert_eq!(registry.len(), 91);
+    for nested in 0x99..=0x9e {
+        assert!(registry.get(PacketId(nested)).is_none());
+    }
     for (id, direction, auth, limit) in [
+        (0x16, ServerToClientOnly, InWorldOnly, 65_536),
+        (0x35, ServerToClientOnly, InWorldOnly, 65_536),
+        (0x83, ServerToClientOnly, InWorldOnly, 65_536),
+        (0x85, Bidirectional, InWorldOnly, 6),
+        (0x98, Bidirectional, InWorldOnly, 65_536),
+        (0x9f, Bidirectional, InWorldOnly, 32_768),
+        (0xa3, Bidirectional, InWorldOnly, 1802),
+        (0xa8, ServerToClientOnly, InWorldOnly, 160),
+        (0xa9, ServerToClientOnly, InWorldOnly, 70),
+        (0xad, ClientToServerOnly, InWorldOnly, 12),
+        (0xae, Bidirectional, InWorldOnly, 2),
         (0x03, Bidirectional, AuthenticatedOnly, 8),
         (0x04, Bidirectional, AuthenticatedOnly, 1),
         (0x0e, Bidirectional, InWorldOnly, 52),

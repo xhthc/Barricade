@@ -8,6 +8,10 @@ use crate::rate_limit::{PeerRateLimiter, RateLimitVerdict::*};
 use crate::session::{SessionManager, SessionState};
 use crate::world::WorldState;
 
+pub(crate) fn test_limiter() -> PeerRateLimiter {
+    PeerRateLimiter::new(10, 10, 2, None)
+}
+
 #[test]
 fn default_config_round_trips_through_toml() {
     let config = ServerConfig::default();
@@ -19,6 +23,8 @@ fn default_config_round_trips_through_toml() {
     assert_eq!(config.rate_limit_disconnect_strikes, 20);
     assert!(!config.strict_unknown_packets);
     assert!(!config.zombies_enabled);
+    assert_eq!(config.max_active_zombies, 512);
+    assert_eq!(config.day_length_seconds, 3600);
     let encoded = toml::to_string(&config).unwrap();
     assert_eq!(toml::from_str::<ServerConfig>(&encoded).unwrap(), config);
 }
@@ -46,6 +52,9 @@ fn validate_server_bounds() {
     for text in [
         "max_players = 0",
         "max_players = 1025",
+        "max_active_zombies = 0",
+        "max_active_zombies = 16385",
+        "day_length_seconds = 0",
         "tick_rate_hz = 0",
         "tick_rate_hz = 121",
         "max_packets_per_sec = 0",
@@ -106,13 +115,13 @@ fn hunger_and_well_fed_decay_are_bounded_and_quiet_between_updates() {
         ..Default::default()
     };
     let before = vitals.hunger;
-    assert!(vitals.advance_metabolism(1.0));
+    assert!(vitals.advance_metabolism_for_day(1.0, 3600));
     assert!(vitals.hunger > before);
     assert!(vitals.health_from_food_timer < 5.0);
-    assert!(vitals.advance_metabolism(100_000.0));
+    assert!(vitals.advance_metabolism_for_day(100_000.0, 3600));
     assert_eq!(vitals.hunger, 1.0);
     assert_eq!(vitals.health_from_food_timer, 0.0);
-    assert!(!vitals.advance_metabolism(1.0));
+    assert!(!vitals.advance_metabolism_for_day(1.0, 3600));
 }
 
 #[test]
@@ -126,7 +135,7 @@ fn sessions_reject_duplicates_and_recycle_ids_after_removal() {
             peer,
             1400,
             ServerTick(8),
-            PeerRateLimiter::new(10, 10, 2, Instant::now()),
+            test_limiter(),
         )
     };
     assert_eq!(admit(&mut sessions, 1), Some(OnlineId(0)));
@@ -159,7 +168,7 @@ fn sessions_use_fifo_online_id_recycling_and_monotonic_generation_fence() {
             peer,
             1400,
             ServerTick(1),
-            PeerRateLimiter::new(10, 10, 2, Instant::now()),
+            test_limiter(),
         )
     };
     assert_eq!(admit(&mut sessions, 1), Some(OnlineId(0)));

@@ -107,8 +107,11 @@ pub struct SentChunk {
 }
 
 impl SentChunk {
-    pub fn split(req_id: i32, data: impl Into<Bytes>) -> Result<Vec<Self>, ProtocolError> {
-        let data = data.into();
+    pub fn split(
+        req_id: i32,
+        data: impl AsRef<[u8]> + Send + 'static,
+    ) -> Result<Vec<Self>, ProtocolError> {
+        let data = Bytes::from_owner(data);
         let total_bytes = data.len();
         require(
             (1..=MAX_COMPRESSED).contains(&total_bytes),

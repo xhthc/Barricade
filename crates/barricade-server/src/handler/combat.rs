@@ -1,0 +1,519 @@
+use std::collections::HashSet;
+
+use barricade_core::{ChunkCoord, OnlineId, PeerId, SquareCoord, WorldPos};
+use barricade_protocol::packet_id::*;
+use barricade_protocol::packets::*;
+use barricade_protocol::{GamePacketFrame, ProtocolError};
+
+use super::{DispatchError, ProtocolHandler, ServerCommand, door_sync, game, player_relevant};
+use crate::combat::{self, Attack};
+use crate::session::SessionManager;
+use crate::world::{ContainerKey, ItemId, ObjectKey, WorldState};
+use crate::zombies::ZombieId;
+
+fn object_key(object: Thumpable) -> Option<ObjectKey> {
+    let [x, y, z] = object.position;
+    let square = SquareCoord {
+        x: x.floor() as i32,
+        y: y.floor() as i32,
+        z: z.floor() as i8,
+    };
+    (SquareCoord::is_valid_z(square.z) && object.object_index <= i32::from(i8::MAX)).then_some(
+        ObjectKey {
+            square,
+            object_index: u8::try_from(object.object_index).ok()?,
+        },
+    )
+}
+
+fn broadcast(
+    sessions: &SessionManager,
+    world: &WorldState,
+    square: SquareCoord,
+    frame: GamePacketFrame,
+    out: &mut Vec<ServerCommand>,
+) {
+    if let Some(subscribers) = world.subscribers_for_chunk(square.chunk_coord()) {
+        for s in sessions
+            .in_world()
+            .filter(|s| subscribers.contains(&s.online_id))
+        {
+            out.push(game(s.peer_id, frame.clone()));
+        }
+    }
+}
+
+fn object_update(
+    sessions: &SessionManager,
+    world: &WorldState,
+    key: ObjectKey,
+    out: &mut Vec<ServerCommand>,
+) -> Result<(), ProtocolError> {
+    let square = key.square;
+    if let Some(win) = world.window_state(key) {
+        let frame = SyncIsoObject::Window {
+            square,
+            object_index: key.object_index.into(),
+            open: win.is_open,
+            destroyed: win.destroyed,
+            locked: win.is_locked,
+            perma_locked: win.perma_locked,
+            glass_removed: win.glass_removed,
+            health: win.health,
+        }
+        .encode()?;
+        broadcast(sessions, world, square, frame, out);
+        if win.destroyed {
+            broadcast(
+                sessions,
+                world,
+                square,
+                AddBrokenGlassPacket { square }.encode()?,
+                out,
+            );
+        }
+    } else if let Some(k) = world.door_for_object(square, key.object_index)
+        && let Some(door) = world.door_state(k)
+    {
+        broadcast(
+            sessions,
+            world,
+            square,
+            door_sync(k, door, Vec::new()).encode()?,
+            out,
+        );
+    }
+    Ok(())
+}
+
+impl ProtocolHandler {
+    pub(super) fn sync_corpses(
+        &self,
+        out: &mut Vec<ServerCommand>,
+        peer: PeerId,
+        world: &WorldState,
+        visible: impl Fn(ChunkCoord) -> bool,
+    ) -> Result<(), DispatchError> {
+        for body in world.corpse_slots().flatten() {
+            let ContainerKey::DeadBody { square, .. } = body.key() else {
+                continue;
+            };
+            if !visible(square.chunk_coord()) {
+                continue;
+            }
+            if out.len() >= 4096 {
+                return Err(DispatchError::Denied("world update too large"));
+            }
+            let victim = if body.was_zombie {
+                CharacterId::Zombie(body.former_online_id)
+            } else {
+                CharacterId::Player(body.former_online_id)
+            };
+            let (death, inventory, _) =
+                self.death(world, body.body_id, victim, CharacterId::Unknown)?;
+            let mut packet = AddCorpseToMapPacket::from_death(&death, square)?;
+            packet.container = Some((i32::from(body.body_id), inventory));
+            out.push(game(peer, packet.encode()?));
+        }
+        Ok(())
+    }
+
+    pub(super) fn handle_combat(
+        &mut self,
+        sessions: &mut SessionManager,
+        world: &mut WorldState,
+        peer: PeerId,
+        frame: GamePacketFrame,
+        now: u64,
+    ) -> Result<Vec<ServerCommand>, DispatchError> {
+        let Some(sender) = sessions.get(peer) else {
+            return Ok(Vec::new());
+        };
+        let actor = sender.online_id;
+        let mut out = Vec::new();
+        let body = &frame.payload;
+        match frame.id {
+            PLAYER_HIT => {
+                return self.player_hit(sessions, world, peer, PlayerHitPacket::decode(body)?, now);
+            }
+            ZOMBIE_HIT_PLAYER => {
+                let hit = ZombieHitPlayerPacket::decode(body)?;
+                let id = ZombieId(hit.zombie.character.id);
+                let Some(zombies) = &mut self.zombies else {
+                    return Ok(out);
+                };
+                let Some(z) = zombies.attacker(id, now) else {
+                    return Ok(out);
+                };
+                if hit.target.character.id != actor.0 {
+                    return Ok(out);
+                }
+                let Some(target) = sessions.get_mut(peer) else {
+                    return Ok(out);
+                };
+                let defended = hit.bite.flags & 4 != 0;
+                // Server policy until individual wounds and clothing protection are simulated.
+                let Ok(death) = combat::bite(world, target, peer, &z, defended, 25.0) else {
+                    return Ok(out);
+                };
+                zombies.record_hit(id, now);
+                if !defended {
+                    self.player_damage(
+                        sessions,
+                        world,
+                        actor,
+                        CharacterId::Zombie(id.0),
+                        death,
+                        &mut out,
+                    )?;
+                }
+                for other in sessions
+                    .in_world()
+                    .filter(|s| s.peer_id != peer && player_relevant(world, s.online_id, actor))
+                {
+                    out.push(game(other.peer_id, frame.clone()));
+                }
+            }
+            ZOMBIE_HIT_THUMPABLE => {
+                let mut packet = ZombieHitThumpablePacket::decode(body)?;
+                let Some(zombies) = &mut self.zombies else {
+                    return Ok(out);
+                };
+                let mut changed = Vec::new();
+                packet.hits.retain(|hit| {
+                    let id = ZombieId(hit.zombie_id);
+                    let (Some(z), Some(key)) = (zombies.attacker(id, now), object_key(hit.target))
+                    else {
+                        return false;
+                    };
+                    if combat::thump(world, peer, &z, key, 8).is_err() {
+                        return false;
+                    }
+                    zombies.record_hit(id, now);
+                    if !changed.contains(&key) {
+                        changed.push(key);
+                    }
+                    true
+                });
+                if !packet.hits.is_empty() {
+                    for viewer in sessions.in_world() {
+                        let hits = packet
+                            .hits
+                            .iter()
+                            .copied()
+                            .filter(|hit| {
+                                object_key(hit.target).is_some_and(|key| {
+                                    world
+                                        .subscribers_for_chunk(key.square.chunk_coord())
+                                        .is_some_and(|ids| ids.contains(&viewer.online_id))
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        if !hits.is_empty() {
+                            out.push(game(
+                                viewer.peer_id,
+                                ZombieHitThumpablePacket { hits }.encode()?,
+                            ));
+                        }
+                    }
+                    for key in changed {
+                        object_update(sessions, world, key, &mut out)?;
+                    }
+                }
+            }
+            ATTACK_COLLISION_CHECK => {
+                let check = AttackCollisionCheckPacket::decode(body)?;
+                // This is a collision summary, never a second discharge or damage source.
+                if check.player_ref != 0
+                    || sender
+                        .character
+                        .primary_hand
+                        .is_some_and(|id| id.0 != check.weapon_id as u64)
+                {
+                    return Ok(out);
+                }
+                tracing::debug!(
+                    player = actor.0,
+                    count = check.hit_count,
+                    "attack collision"
+                );
+            }
+            PLAYER_EMPTY_SHOT => {
+                let shot = PlayerEmptyShotPacket::decode(body)?;
+                let Some(id) = sender.character.primary_hand else {
+                    return Ok(out);
+                };
+                if shot.player_ref != 0
+                    || world.ammo(id) != 0
+                    || !world.get_item(id).is_some_and(|item| {
+                        item.location == ContainerKey::PlayerInventory(actor)
+                            && self
+                                .items
+                                .typed_stats(&item.full_type)
+                                .is_some_and(|s| s.max_ammo > 0 || s.clip_size > 0)
+                    })
+                {
+                    return Ok(out);
+                }
+                let relay = PlayerEmptyShotPacket {
+                    player_ref: actor.0,
+                }
+                .encode()?;
+                for other in sessions
+                    .in_world()
+                    .filter(|s| s.peer_id != peer && player_relevant(world, s.online_id, actor))
+                {
+                    out.push(game(other.peer_id, relay.clone()));
+                }
+            }
+            REMOVE_CORPSE_FROM_MAP => {
+                // Stock removal requires a debug/admin capability. No login grants one yet.
+                RemoveCorpseFromMapPacket::decode(body)?;
+            }
+            _ => return Err(ProtocolError::InvalidField("combat opcode").into()),
+        }
+        Ok(out)
+    }
+
+    fn player_hit(
+        &mut self,
+        sessions: &mut SessionManager,
+        world: &mut WorldState,
+        peer: PeerId,
+        mut packet: PlayerHitPacket,
+        now: u64,
+    ) -> Result<Vec<ServerCommand>, DispatchError> {
+        let mut out = Vec::new();
+        let Some(sender) = sessions.get(peer) else {
+            return Ok(out);
+        };
+        let actor = sender.online_id;
+        let Some(first) = packet.entries.first() else {
+            return Ok(out);
+        };
+        let bare = first.wielder.attack_flags & 1 != 0;
+        let id = ItemId(packet.weapon_id as u64);
+        if packet.player_ref != 0 || bare && world.get_item(id).is_some() {
+            return Ok(out);
+        }
+        let Some(attack) = Attack::prepare(
+            sender,
+            world,
+            &self.items,
+            actor,
+            (!bare).then_some(id),
+            now,
+        ) else {
+            return Ok(out);
+        };
+        let mut objects = Vec::new();
+        let mut targets = HashSet::new();
+        let mut players = Vec::new();
+        let mut undead = Vec::new();
+        let mut lethal = 0;
+        for entry in &mut packet.entries {
+            if entry.wielder.character.id != actor.0
+                || (entry.wielder.attack_flags & 1 != 0) != bare
+            {
+                return Ok(out);
+            }
+            let mut damage = 0.0_f32;
+            let mut contact = false;
+            for hit in &mut entry.hits {
+                hit.damage = hit.damage.min((attack.damage - damage).max(0.0));
+                if !hit.miss && !hit.ignore_damage {
+                    damage += hit.damage;
+                    contact = true;
+                }
+            }
+            match &mut entry.target {
+                HitTarget::Object(object) => {
+                    let Some(key) = object_key(*object) else {
+                        return Ok(out);
+                    };
+                    let Some(damage) = attack.object_damage(world, key) else {
+                        return Ok(out);
+                    };
+                    if bare || !contact || objects.contains(&(key, damage)) {
+                        return Ok(out);
+                    }
+                    objects.push((key, damage));
+                }
+                HitTarget::Zombie { zombie, .. } => {
+                    let id = ZombieId(zombie.character.id);
+                    let Some(z) = self.zombies.as_ref().and_then(|zs| zs.target(peer, id)) else {
+                        return Ok(out);
+                    };
+                    if !attack.in_range(z.pos) || !targets.insert((true, id.0)) {
+                        return Ok(out);
+                    }
+                    if damage > 0.0 {
+                        lethal += usize::from((damage * 1000.0).round() >= f32::from(z.health));
+                        undead.push((id, damage));
+                    }
+                }
+                HitTarget::Player { player, .. } => {
+                    let victim = OnlineId(player.character.id);
+                    let Some(target) = world.player(victim).and_then(|p| sessions.get(p.peer_id))
+                    else {
+                        return Ok(out);
+                    };
+                    if !attack.can_hit_player(world, target, self.pvp, self.safety_system)
+                        || !targets.insert((false, victim.0))
+                    {
+                        return Ok(out);
+                    }
+                    if damage > 0.0 {
+                        lethal +=
+                            usize::from(world.player_health(victim).is_some_and(|hp| damage >= hp));
+                        players.push((target.peer_id, victim, damage));
+                    }
+                }
+                HitTarget::Square([x, y, z]) => {
+                    if !attack.in_range(WorldPos {
+                        x: *x,
+                        y: *y,
+                        z: z.floor() as i8,
+                    }) {
+                        return Ok(out);
+                    }
+                }
+                _ => return Ok(out),
+            }
+        }
+        if world.corpse_slots().len() + lethal > i16::MAX as usize + 1 {
+            return Ok(out);
+        }
+        packet.player_ref = actor.0;
+        let relay = packet.encode()?;
+        if !sessions
+            .get_mut(peer)
+            .is_some_and(|s| attack.commit(world, s))
+        {
+            return Ok(out);
+        }
+        for session in sessions
+            .in_world()
+            .filter(|s| player_relevant(world, s.online_id, actor))
+        {
+            out.push(game(session.peer_id, relay.clone()));
+        }
+        for (key, damage) in objects {
+            if world.damage_object(key, Some(actor), damage).is_ok() {
+                object_update(sessions, world, key, &mut out)?;
+            }
+        }
+        let killer = CharacterId::Player(actor.0);
+        for (id, damage) in undead {
+            let Some(zombies) = &mut self.zombies else {
+                continue;
+            };
+            let Some(z) = zombies.damage(id, damage) else {
+                continue;
+            };
+            if z.health > 0 {
+                continue;
+            }
+            let body_id = world
+                .create_corpse(z.pos, id.0)
+                .map_err(|_| ProtocolError::InvalidField("corpse capacity"))?;
+            if self.items.is_mintable("Base.Bandage")
+                && let Some(body) = world.corpse(body_id)
+            {
+                world
+                    .mint_item(
+                        "Base.Bandage",
+                        self.items.default_condition("Base.Bandage"),
+                        body.key(),
+                    )
+                    .map_err(|_| ProtocolError::InvalidField("corpse loot"))?;
+            }
+            let (death, inventory, square) =
+                self.death(world, body_id, CharacterId::Zombie(id.0), killer)?;
+            broadcast(
+                sessions,
+                world,
+                square,
+                ZombieDeathPacket { death, inventory }.encode()?,
+                &mut out,
+            );
+        }
+        for (target, victim, damage) in players {
+            if let Some(s) = sessions.get_mut(target)
+                && let Ok(death) = s.take_damage(world, damage)
+            {
+                self.player_damage(sessions, world, victim, killer, death, &mut out)?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn death(
+        &self,
+        world: &WorldState,
+        body_id: i16,
+        victim: CharacterId,
+        killer: CharacterId,
+    ) -> Result<(DeathRecord, CorpseInventory, SquareCoord), ProtocolError> {
+        let body = world
+            .corpse(body_id)
+            .ok_or(ProtocolError::InvalidField("corpse ID"))?;
+        let ContainerKey::DeadBody { square, index } = body.key() else {
+            return Err(ProtocolError::InvalidField("corpse location"));
+        };
+        let death = DeathRecord {
+            position: [body.pos.x, body.pos.y, body.pos.z.into()],
+            body_id,
+            victim,
+            killer,
+            angle: 0.0,
+            fall_on_front: false,
+            reanimate_time: -1.0,
+            index,
+        };
+        let mut inventory = CorpseInventory::default();
+        for item in world.container_items(body.key()) {
+            if let Some(wire) = self.items.encode_wire_item(item, world)? {
+                inventory.items.push(wire);
+            }
+        }
+        Ok((death, inventory, square))
+    }
+
+    fn player_damage(
+        &self,
+        sessions: &SessionManager,
+        world: &WorldState,
+        victim: OnlineId,
+        killer: CharacterId,
+        body: Option<i16>,
+        out: &mut Vec<ServerCommand>,
+    ) -> Result<(), ProtocolError> {
+        let Some(player) = world.player(victim) else {
+            return Ok(());
+        };
+        let health = world
+            .player_health(victim)
+            .ok_or(ProtocolError::InvalidField("victim health"))?;
+        out.push(game(
+            player.peer_id,
+            PlayerHealthPacket {
+                player_ref: victim.0,
+                health: [health; 17],
+            }
+            .encode()?,
+        ));
+        if let Some(body) = body {
+            let (death, inventory, square) =
+                self.death(world, body, CharacterId::Player(victim.0), killer)?;
+            broadcast(
+                sessions,
+                world,
+                square,
+                PlayerDeathPacket { death, inventory }.encode()?,
+                out,
+            );
+        }
+        Ok(())
+    }
+}

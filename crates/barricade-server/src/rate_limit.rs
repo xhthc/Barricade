@@ -15,29 +15,34 @@ pub struct PeerRateLimiter {
     rate: u32,
     capacity: u128,
     balance: u128,
-    last_refill: Instant,
+    last_refill: Option<Instant>,
     disconnect_strikes: u32,
     strikes: u32,
 }
 
 impl PeerRateLimiter {
-    pub fn new(rate: u32, burst: u32, disconnect_strikes: u32, now: Instant) -> Self {
+    pub fn new(
+        rate: u32,
+        burst: u32,
+        disconnect_strikes: u32,
+        now: impl Into<Option<Instant>>,
+    ) -> Self {
         let capacity = u128::from(burst) * TOKEN;
         Self {
             rate,
             capacity,
             balance: capacity,
-            last_refill: now,
+            last_refill: now.into(),
             disconnect_strikes,
             strikes: 0,
         }
     }
 
     pub fn check(&mut self, now: Instant, cost: u32) -> RateLimitVerdict {
-        if let Some(elapsed) = now.checked_duration_since(self.last_refill) {
+        if let Some(elapsed) = now.checked_duration_since(*self.last_refill.get_or_insert(now)) {
             let refill = elapsed.as_nanos() * u128::from(self.rate);
             self.balance = (self.balance + refill).min(self.capacity);
-            self.last_refill = now;
+            self.last_refill = Some(now);
         }
         let charge = u128::from(cost) * TOKEN;
         if self.balance >= charge {

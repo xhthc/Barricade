@@ -132,6 +132,239 @@ fn two_players() -> WorldState {
     world
 }
 
+#[test]
+fn hunger_uses_awake_appetite_and_day_length_but_timer_uses_real_time() {
+    let mut c = CharacterSnapshot::default();
+    assert_eq!(c.hunger, 0.0);
+    assert!(!c.advance_metabolism_for_day(f32::NAN, 3600));
+    assert!(!c.advance_metabolism_for_day(1.0, 0));
+    assert!(c.advance_metabolism_for_day(1.0, 3600));
+    assert!((c.hunger - 0.0002304).abs() < 1e-8);
+    c.hunger = 0.5;
+    c.advance_metabolism_for_day(1.0, 1800);
+    assert!((c.hunger - 0.5002304).abs() < 1e-7);
+    c.health_from_food_timer = 72.0;
+    let before = c.hunger;
+    c.advance_metabolism_for_day(1.0, 7200);
+    assert_eq!((c.hunger, c.health_from_food_timer), (before, 24.0));
+    c.advance_metabolism_for_day(1.0, 3600);
+    assert_eq!(c.health_from_food_timer, 0.0);
+    assert!((c.hunger - before - 0.0000576).abs() < 1e-7);
+    c.hunger = 0.0;
+    for _ in 0..4 {
+        c.advance_metabolism_for_day(0.05, 1);
+    }
+    assert_eq!(c.food_moodles(), (1, 0));
+    c.dead = true;
+    assert!(!c.advance_metabolism_for_day(10.0, 3600));
+}
+
+#[test]
+fn food_bonus_requires_minimum_hunger_and_uses_strict_moodle_thresholds() {
+    let mut c = CharacterSnapshot {
+        hunger: 0.25,
+        ..Default::default()
+    };
+    c.eat(-0.15);
+    assert_eq!(c.health_from_food_timer, 0.0);
+    c.eat(-0.125);
+    assert_eq!((c.hunger, c.health_from_food_timer), (0.0, 1625.0));
+    c.eat(-0.125);
+    assert_eq!(c.health_from_food_timer, 3250.0);
+    c.eat(-1.0);
+    assert_eq!(c.health_from_food_timer, 11_000.0);
+    for (level, threshold) in [0.15, 0.25, 0.45, 0.7].into_iter().enumerate() {
+        c.hunger = threshold;
+        c.health_from_food_timer = level as f32 * 1600.0;
+        assert_eq!(c.food_moodles(), (level as u8, level as u8));
+        c.hunger = c.hunger.next_up();
+        c.health_from_food_timer += 1.0;
+        assert_eq!(c.food_moodles(), (level as u8 + 1, level as u8 + 1));
+    }
+}
+
+#[test]
+fn transfer_batch_preflights_every_move_before_mutating_ownership() {
+    let mut world = two_players();
+    let a = world.mint_item("Base.Axe", 80, A).unwrap();
+    let b = world.mint_item("Base.Saw", 70, GROUND).unwrap();
+    let foreign = world.mint_item("Base.Hat", 50, B).unwrap();
+    let rev = world.world_revision();
+    let first = (a, A, GROUND);
+    for invalid in [
+        (a, A, GROUND),
+        (b, A, GROUND),
+        (b, GROUND, CHEST),
+        (foreign, B, A),
+        (b, GROUND, ContainerKey::OfflinePlayer(0)),
+        (b, GROUND, ContainerKey::PlayerInventory(OnlineId(42))),
+    ] {
+        assert!(world.transfer_batch(&[first, invalid], ALICE).is_err());
+        assert_eq!(world.world_revision(), rev);
+        assert_eq!(world.get_item(a).unwrap().location, A);
+        world.assert_invariants();
+    }
+    let moves = [first, (b, GROUND, A)];
+    world.container_index.remove(&GROUND);
+    assert!(world.transfer_batch(&moves, ALICE).is_err());
+    world.index_item(b, GROUND);
+    world.world_revision = u64::MAX - 1;
+    assert_eq!(
+        world.transfer_batch(&moves, ALICE),
+        Err(WorldError::CounterExhausted)
+    );
+    assert_eq!(world.get_item(a).unwrap().location, A);
+    world.world_revision = rev;
+    world.transfer_batch(&moves, ALICE).unwrap();
+    assert_eq!(world.world_revision(), rev + 2);
+    assert_eq!(world.get_item(b).unwrap().location, A);
+    assert!(world.ground_object(b).is_none());
+    assert!(world.ground_object(a).is_some());
+    world.assert_invariants();
+}
+
+#[test]
+fn death_transfers_inventory_once_and_corpse_loot_survives_restart() {
+    let mut world = two_players();
+    let id = world.mint_item("Base.Axe", 80, A).unwrap();
+    let saved = CharacterSnapshot {
+        character_blob: vec![1],
+        primary_hand: Some(id),
+        secondary_hand: Some(id),
+        worn_items: [("back".into(), (id, "Base.Axe".into()))].into(),
+        ..Default::default()
+    };
+    world.set_character(ALICE, saved).unwrap();
+    world.create_corpse(MOVED, -2).unwrap();
+    let first = world.create_corpse(POS, 47).unwrap();
+    let body_id = world.damage_player(ALICE, 100.0).unwrap().unwrap();
+    let body = world.corpse_at(DOOR.square, 1).unwrap();
+    assert_eq!(
+        (body.body_id, body.former_online_id, body.pos),
+        (body_id, ALICE.0, POS)
+    );
+    assert_eq!(body.container_items, [id]);
+    assert_eq!(world.corpse(first).unwrap().static_moving_index, 0);
+    let key = body.key();
+    assert_ne!(key, GROUND);
+    assert_eq!(world.get_item(id).unwrap().location, key);
+    let profile = world.profile("alice").unwrap();
+    assert!(profile.inventory_items.is_empty());
+    let saved = profile.character.as_ref().unwrap();
+    assert!(saved.dead && saved.worn_items.is_empty());
+    assert_eq!((saved.primary_hand, saved.secondary_hand), (None, None));
+    assert!(world.damage_player(ALICE, 100.0).is_err());
+    assert!(world.corpse_at(DOOR.square, 2).is_none());
+    for index in [-1, 0, 2] {
+        let invalid = ContainerKey::DeadBody {
+            square: DOOR.square,
+            index,
+        };
+        assert!(world.transfer_item(id, invalid, B, BOB).is_err());
+    }
+    assert!(world.transfer_item(id, key, A, ALICE).is_err());
+    world.assert_invariants();
+    let encoded = snapshot::encode(&world, "test").unwrap();
+    for end in 0..encoded.len() {
+        assert!(snapshot::decode(&encoded.as_slice()[..end], 5).is_err());
+    }
+    let mut restored = snapshot::decode(encoded.as_slice(), 5).unwrap().world;
+    assert!(restored.spawn_player(BOB, PeerId(2), "bob".into(), MOVED));
+    assert!(restored.spawn_player(ALICE, PeerId(1), "alice".into(), POS));
+    assert!(restored.items_in_container(A).is_empty());
+    assert_eq!(restored.corpse_at(DOOR.square, 1), world.corpse(body_id));
+    assert_eq!(
+        restored
+            .corpse_slots()
+            .flatten()
+            .map(|b| (b.was_zombie, b.former_online_id))
+            .collect::<Vec<_>>(),
+        [(true, -2), (true, 47), (false, ALICE.0)]
+    );
+    restored.transfer_item(id, key, B, BOB).unwrap();
+    assert!(restored.transfer_item(id, key, A, ALICE).is_err());
+    assert!(restored.corpse(body_id).unwrap().container_items.is_empty());
+    assert_eq!(restored.get_item(id).unwrap().location, B);
+    restored.assert_invariants();
+}
+
+#[test]
+fn removing_empty_corpses_never_rebinds_ids_or_pending_loot() {
+    let mut world = two_players();
+    let first = world.create_corpse(POS, 5).unwrap();
+    let second = world.create_corpse(POS, 6).unwrap();
+    let key = world.corpse(second).unwrap().key();
+    let loot = world.mint_item("Base.Hat", 50, key).unwrap();
+    let rev = world.world_revision();
+    assert!(!world.remove_empty_corpse(-1));
+    assert!(!world.remove_empty_corpse(first));
+    assert!(!world.remove_empty_corpse(second));
+    assert_eq!(world.world_revision(), rev);
+    world.transfer_item(loot, key, B, BOB).unwrap();
+    assert!(world.remove_empty_corpse(second));
+    assert!(!world.remove_empty_corpse(second));
+    assert!(world.corpse_at(DOOR.square, 1).is_none());
+    let payload = snapshot::encode(&world, "test").unwrap();
+    let mut world = snapshot::decode(payload.as_slice(), 5).unwrap().world;
+    let replacement = world.create_corpse(POS, 7).unwrap();
+    assert!(replacement > second);
+    assert!(world.corpse(second).is_none());
+    assert_eq!(
+        world
+            .corpse_slots()
+            .flatten()
+            .map(|body| body.body_id)
+            .collect::<Vec<_>>(),
+        [first, replacement]
+    );
+    assert_eq!(
+        world.corpse_at(DOOR.square, 1).unwrap().body_id,
+        replacement
+    );
+    assert!(world.spawn_player(BOB, PeerId(2), "bob".into(), MOVED));
+    assert!(world.transfer_item(loot, key, B, BOB).is_err());
+    assert!(world.transfer_item(loot, B, key, BOB).is_err());
+    assert_eq!(world.get_item(loot).unwrap().location, B);
+    world.assert_invariants();
+}
+
+#[test]
+fn object_damage_and_combat_state_round_trip_without_repairing_broken_doors() {
+    let mut world = two_players();
+    world.register_door(DOOR, false, true);
+    let key = ObjectKey {
+        square: DOOR.square,
+        object_index: 1,
+    };
+    let window = ObjectKey {
+        object_index: 3,
+        ..key
+    };
+    assert!(world.register_window(window, false, false));
+    world.damage_object(window, None, 1).unwrap();
+    assert_eq!(world.window_state(window).unwrap().health, 49);
+    world.damage_object(window, Some(ALICE), 50).unwrap();
+    let win = world.window_state(window).unwrap();
+    assert!(win.destroyed && !win.is_open && !win.is_locked && win.health == 0);
+    assert!(world.damage_object(window, Some(ALICE), 1).is_err());
+    world.damage_object(key, Some(ALICE), 30).unwrap();
+    let gun = world.mint_item("Base.Pistol", 80, A).unwrap();
+    world.set_ammo(gun, 3).unwrap();
+    assert_eq!(world.damage_player(BOB, 25.0).unwrap(), None);
+    let payload = snapshot::encode(&world, "test").unwrap();
+    let mut world = snapshot::decode(payload.as_slice(), 5).unwrap().world;
+    assert!(world.spawn_player(BOB, PeerId(2), "bob".into(), MOVED));
+    assert_eq!(world.player_health(BOB), Some(75.0));
+    assert_eq!(world.ammo(gun), 3);
+    assert_eq!(world.door_state(DOOR).unwrap().health, 470);
+    world.damage_object(key, None, i32::MAX).unwrap();
+    assert_eq!(world.door_state(DOOR).unwrap().health, 0);
+    assert!(world.toggle_door_group(DOOR, BOB).is_err());
+    assert!(world.damage_object(key, None, 2).is_err());
+    assert!(world.damage_player(BOB, f32::NAN).is_err());
+    assert_eq!(world.player_health(BOB), Some(75.0));
+}
+
 fn play_one_tick() -> WorldState {
     let mut world = two_players();
     world.advance_tick();

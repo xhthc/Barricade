@@ -5,10 +5,46 @@ use std::time::Instant;
 use tracing::{debug, info, warn};
 
 use super::{DispatchError, ProtocolHandler, ServerCommand, actions, game, send};
-use crate::session::{LoadingStage, SessionManager, SessionState};
+use crate::session::{LoadingStage, PeerSession, SessionManager, SessionState};
 use crate::world::WorldState;
 
 impl ProtocolHandler {
+    fn send_window(
+        &mut self,
+        session: &mut PeerSession,
+        section: DataSection,
+        start: usize,
+        out: &mut Vec<ServerCommand>,
+    ) -> Result<(), ProtocolError> {
+        let windows = self
+            .resources
+            .get(section as usize)
+            .ok_or(ProtocolError::InvalidField("resource section"))?;
+        let peer = session.peer_id;
+        let window = windows
+            .get(start)
+            .ok_or(ProtocolError::InvalidField("resource window"))?;
+        out.extend(window.iter().cloned().map(|frame| game(peer, frame)));
+        if start + 1 < windows.len() {
+            self.pending_data.insert(peer, (section, start + 1));
+        } else if section == DataSection::ConnectionDetails {
+            out.push(game(
+                peer,
+                GameTimePacket {
+                    fast_forward: false,
+                    time_of_day: 9.0,
+                    nights_survived: 0,
+                }
+                .encode()?,
+            ));
+        } else if section == DataSection::PlayerVisited {
+            session.loading = LoadingStage::PreSpawn;
+        } else {
+            session.loading = LoadingStage::Request(section as u8 + 1);
+        }
+        Ok(())
+    }
+
     pub(super) fn handle_auth(
         &mut self,
         sessions: &mut SessionManager,
@@ -21,6 +57,14 @@ impl ProtocolHandler {
         let session = sessions.get_mut(peer).ok_or_else(invalid)?;
         let body = &frame.payload;
         let online_id = session.online_id;
+        if let Some(&(section, offset)) = self.pending_data.get(&peer) {
+            let mut out = Vec::new();
+            if frame.id == REQUEST_DATA && WorldDataRequest::decode(body)?.is_window_ack(section) {
+                self.pending_data.remove(&peer);
+                self.send_window(session, section, offset, &mut out)?;
+            }
+            return Ok(out);
+        }
         let reply = match frame.id {
             LOGIN => {
                 // Stock clients with voiceEnable=false omit the RakVoice 0x2c handshake.
@@ -66,12 +110,14 @@ impl ProtocolHandler {
                     peer_id = peer.0, build = %TARGET_BUILD,
                     "login accepted; sending spawn regions and connection details"
                 );
-                return Ok(self
+                let mut out = self
                     .bootstrap
                     .iter()
                     .cloned()
-                    .map(|frame| send(peer, WireEnvelope::Game(frame)))
-                    .collect());
+                    .map(|frame| game(peer, frame))
+                    .collect();
+                self.send_window(session, DataSection::ConnectionDetails, 0, &mut out)?;
+                return Ok(out);
             }
             LOAD_PLAYER_PROFILE => {
                 let slot = LoadPlayerProfileRequest::decode(body)?.slot;
@@ -131,27 +177,16 @@ impl ProtocolHandler {
                 LoginStage02::ConnectionImmediate.encode()?
             }
             REQUEST_DATA => match WorldDataRequest::decode(body)? {
-                WorldDataRequest::Ack(section) => {
-                    debug!(peer_id = peer.0, ?section, "RequestData acknowledged");
-                    return Ok(Vec::new());
-                }
                 WorldDataRequest::Request(section) => {
                     if session.loading != LoadingStage::Request(section as u8) {
                         return Err(invalid().into());
                     }
-                    let parts = WorldDataChunk::split(section, initial_resource(section)?)?;
-                    let mut replies = Vec::with_capacity(parts.len());
-                    for part in parts {
-                        replies.push(send(peer, WireEnvelope::Game(part.encode()?)));
-                    }
-                    session.loading = if section == DataSection::PlayerVisited {
-                        LoadingStage::PreSpawn
-                    } else {
-                        LoadingStage::Request(section as u8 + 1)
-                    };
+                    let mut replies = Vec::new();
+                    self.send_window(session, section, 0, &mut replies)?;
                     debug!(peer_id = peer.0, ?section, "sent requested data");
                     return Ok(replies);
                 }
+                _ => return Ok(Vec::new()), // Echo or stale ACK without an open window.
             },
             CREATE_PLAYER => {
                 if session.loading != LoadingStage::PreSpawn

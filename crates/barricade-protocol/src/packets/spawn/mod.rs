@@ -9,7 +9,7 @@ use super::{frame, packet_id, require};
 mod stats;
 use crate::codec::check_limit;
 use crate::{GamePacketFrame, PacketReader, PacketWriter, ProtocolError};
-pub use stats::PlayerStatsPacket;
+pub use stats::{PlayerHealthPacket, PlayerStatsPacket};
 
 const MAX_LIST: usize = 127;
 const MAX_TEXT: usize = 256;
@@ -78,7 +78,7 @@ pub struct SurvivorDesc {
 }
 
 impl SurvivorDesc {
-    fn read(r: &mut PacketReader<'_>) -> Result<Self, ProtocolError> {
+    pub(super) fn read(r: &mut PacketReader<'_>) -> Result<Self, ProtocolError> {
         let id = r.read_i32_be()?;
         let forename = text(r)?;
         let surname = text(r)?;
@@ -116,7 +116,7 @@ impl SurvivorDesc {
         })
     }
 
-    fn write(&self, w: &mut PacketWriter) -> Result<(), ProtocolError> {
+    pub(super) fn write(&self, w: &mut PacketWriter) -> Result<(), ProtocolError> {
         require(matches!(self.gender, 0 | 1), "descriptor gender")?;
         w.write_i32_be(self.id);
         for s in [&self.forename, &self.surname, &self.torso] {
@@ -304,10 +304,12 @@ impl ItemVisual {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HumanVisual {
+    /// Beard, hair, skin (mask order).
     pub colors: [Option<[u8; 3]>; 3],
     pub body_hair: u8,
     pub skin_index: u8,
     pub rot_stage: u8,
+    /// Beard model, hair model, skin texture (mask order).
     pub styles: [Option<String>; 3],
     pub overlays: [Vec<u8>; 3],
     pub body_visuals: Vec<ItemVisual>,
@@ -320,19 +322,18 @@ impl HumanVisual {
         let mut v = Self::default();
         let flags = r.read_u8()?;
         require(flags & !0x7e == 0, "human visual mask")?;
-        for (i, c) in v.colors.iter_mut().enumerate() {
-            if flags & (2 << i) != 0 {
-                *c = Some(rgb(r)?);
-            }
-        }
+        // HumanVisual.save writes hair before beard, and texture before both models.
+        let hair = (flags & 4 != 0).then(|| rgb(r)).transpose()?;
+        let beard = (flags & 2 != 0).then(|| rgb(r)).transpose()?;
+        let skin = (flags & 8 != 0).then(|| rgb(r)).transpose()?;
+        v.colors = [beard, hair, skin];
         v.body_hair = r.read_u8()?;
         v.skin_index = r.read_u8()?;
         v.rot_stage = r.read_u8()?;
-        for (i, s) in v.styles.iter_mut().enumerate() {
-            if flags & (16 << i) != 0 {
-                *s = Some(text(r)?);
-            }
-        }
+        let texture = (flags & 64 != 0).then(|| text(r)).transpose()?;
+        let beard = (flags & 16 != 0).then(|| text(r)).transpose()?;
+        let hair = (flags & 32 != 0).then(|| text(r)).transpose()?;
+        v.styles = [beard, hair, texture];
         v.overlays = read_overlays(r)?;
         for _ in 0..count(r.read_u8()?.into())? {
             v.body_visuals.push(ItemVisual::read(r)?);
@@ -340,7 +341,7 @@ impl HumanVisual {
         v.unattached_hair = text(r)?;
         let natural = r.read_u8()?;
         require(natural & !6 == 0, "natural color mask")?;
-        for (i, c) in v.natural_colors.iter_mut().enumerate() {
+        for (i, c) in v.natural_colors.iter_mut().enumerate().rev() {
             if natural & (2 << i) != 0 {
                 *c = Some(rgb(r)?);
             }
@@ -350,11 +351,13 @@ impl HumanVisual {
 
     pub(super) fn write(&self, w: &mut PacketWriter) -> Result<(), ProtocolError> {
         w.write_u8((mask(&self.colors) << 1) | (mask(&self.styles) << 4));
-        for color in self.colors.iter().flatten() {
+        let [beard, hair, skin] = &self.colors;
+        for color in [hair, beard, skin].into_iter().flatten() {
             w.write_bytes(color);
         }
         w.write_bytes(&[self.body_hair, self.skin_index, self.rot_stage]);
-        for style in self.styles.iter().flatten() {
+        let [beard, hair, texture] = &self.styles;
+        for style in [texture, beard, hair].into_iter().flatten() {
             write_text(w, style)?;
         }
         write_overlays(w, &self.overlays)?;
@@ -364,7 +367,7 @@ impl HumanVisual {
         }
         write_text(w, &self.unattached_hair)?;
         w.write_u8(mask(&self.natural_colors) << 1);
-        for color in self.natural_colors.iter().flatten() {
+        for color in self.natural_colors.iter().rev().flatten() {
             w.write_bytes(color);
         }
         Ok(())
@@ -933,13 +936,7 @@ fn write_main_and_thermo(
     w: &mut PacketWriter,
     stats: &PlayerStatsPacket,
 ) -> Result<(), ProtocolError> {
-    w.write_bytes(&[0; 9]); // Cold
-    w.write_i32_be(-1); // No scheduled cough
-    w.write_bool(false);
-    floats(w, &[stats.health_from_food_timer, 0.0, 0.0])?;
-    w.write_f32_be(-1.0); // Infection time
-    w.write_f32_be(-1.0); // Mortality duration
-    w.write_f32_be(0.0); // Cold damage
+    stats.write_main(w)?;
     w.write_bool(true); // Thermoregulator
     for v in [37.0, 1.5, 1.5, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0] {
         w.write_f32_be(v);

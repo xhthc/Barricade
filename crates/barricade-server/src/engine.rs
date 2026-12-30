@@ -183,7 +183,7 @@ impl ServerEngine {
                     self.stats.ticks_executed += 1;
                     let now = Instant::now();
                     let mut due = self.protocol.poll_pending(now, &mut self.sessions, &mut self.world);
-                    ProtocolHandler::advance_stats(&mut self.sessions, self.world.tick(), self.config.tick_rate_hz, &mut due);
+                    ProtocolHandler::advance_stats(&mut self.sessions, self.world.tick(), self.config.tick_rate_hz, self.config.day_length_seconds, &mut due);
                     for command in &due {
                         if let ServerCommand::Send(packet) = command
                             && let Some(session) = self.sessions.get_mut(packet.peer)
@@ -456,16 +456,21 @@ impl ServerEngine {
                 continue;
             };
             session.last_movement_tx = Some(now);
-            stale.push((session.peer_id, update));
+            stale.push((session.online_id, update));
         }
         if stale.is_empty() {
             return Vec::new();
         }
-        let recipients: Vec<PeerId> = self.sessions.in_world().map(|s| s.peer_id).collect();
+        let recipients: Vec<_> = self
+            .sessions
+            .in_world()
+            .map(|s| (s.peer_id, s.online_id))
+            .collect();
         let mut commands = Vec::new();
-        for (sender_peer, frame) in stale {
-            for &target_peer in &recipients {
-                if target_peer == sender_peer {
+        for (sender, frame) in stale {
+            for &(target_peer, viewer) in &recipients {
+                if viewer == sender || !crate::handler::player_relevant(&self.world, viewer, sender)
+                {
                     continue;
                 }
                 let cmd = game(target_peer, frame.clone());
@@ -697,11 +702,18 @@ mod tests {
                     &mut engine.sessions,
                     ServerTick(tick),
                     20,
+                    3600,
                     &mut updates,
                 );
             }
             assert!(updates.is_empty());
-            ProtocolHandler::advance_stats(&mut engine.sessions, ServerTick(200), 20, &mut updates);
+            ProtocolHandler::advance_stats(
+                &mut engine.sessions,
+                ServerTick(200),
+                20,
+                3600,
+                &mut updates,
+            );
             if state == SessionState::InWorld {
                 let [ServerCommand::Send(stats)] = updates.as_slice() else {
                     panic!("expected one stats update")
@@ -718,6 +730,7 @@ mod tests {
                         &mut engine.sessions,
                         ServerTick(tick),
                         20,
+                        3600,
                         &mut updates,
                     );
                 }

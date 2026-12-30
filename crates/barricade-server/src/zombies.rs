@@ -22,6 +22,8 @@ pub struct ZombieId(pub i16);
 #[derive(Debug, Clone, Copy)]
 pub enum ZombieEvent {
     Died(ZombieId),
+    /// Trusted cleanup. Network peers do not have the vanilla admin capabilities.
+    RemoveCorpse(i16),
     Slow {
         source: ZombieId,
         target: OnlineId,
@@ -112,6 +114,8 @@ pub(crate) struct ZombieEntity {
     pub target: Option<OnlineId>,
     pub owner_peer: Option<PeerId>,
     pub last_auth_change_ms: u64,
+    pub last_motion_ms: u64,
+    pub motion_credit: f32,
 }
 
 /// Owner-supplied motion and animation. Use real coordinates when present.
@@ -164,6 +168,8 @@ impl ZombieEntity {
         if self.owner_peer != selected {
             self.owner_peer = selected;
             self.last_auth_change_ms = now_ms;
+            self.last_motion_ms = now_ms;
+            self.motion_credit = 4.0;
         }
     }
 }
@@ -180,6 +186,10 @@ pub(crate) struct ZombieAuthorityManager {
 }
 
 impl ZombieAuthorityManager {
+    pub(crate) fn active_count(&self) -> usize {
+        self.entities.len()
+    }
+
     pub(crate) fn relevant_ids(&self, peer_id: PeerId) -> impl Iterator<Item = ZombieId> {
         let peer = self.peers.get(&peer_id);
         self.entities
@@ -246,6 +256,8 @@ impl ZombieAuthorityManager {
             target: None,
             owner_peer: None,
             last_auth_change_ms: self.now_ms,
+            last_motion_ms: self.now_ms,
+            motion_credit: 4.0,
         };
         zombie.update_owner(self.now_ms, &self.peers);
         self.entities.insert(id, zombie);
@@ -307,6 +319,20 @@ impl ZombieAuthorityManager {
         self.entities.get(&id).copied()
     }
 
+    pub(crate) fn set_health(&mut self, id: ZombieId, health: i16) {
+        if health == 0 {
+            self.died(id);
+        } else if let Some(zombie) = self.entities.get_mut(&id) {
+            zombie.health = health;
+            for peer in self.peers.values().filter(|peer| peer.relevant(zombie.pos)) {
+                let pending = self.requests.entry(peer.peer_id).or_default();
+                if pending.len() < MAX_PENDING_IDS {
+                    pending.insert(id);
+                }
+            }
+        }
+    }
+
     /// Applies a current owner's hint, returning only server-approved state for relay.
     pub fn apply_simulation(
         &mut self,
@@ -315,8 +341,15 @@ impl ZombieAuthorityManager {
     ) -> Option<ZombieEntity> {
         let zombie = self.entities.get_mut(&update.id)?;
         let peer = self.peers.get(&peer_id)?;
+        // AntiCheatSpeed.validate @118: 20 tiles/s. Bound accumulated motion to one second.
+        let elapsed_ms = self.now_ms.saturating_sub(zombie.last_motion_ms);
+        let budget = (zombie.motion_credit + elapsed_ms as f32 * 0.02).min(20.0);
+        let distance = (update.pos.x - zombie.pos.x)
+            .hypot(update.pos.y - zombie.pos.y)
+            .hypot(f32::from(update.pos.z.abs_diff(zombie.pos.z)));
         if zombie.owner_peer != Some(peer_id)
             || !valid_pos(update.pos)
+            || distance > budget
             || !peer.relevant(zombie.pos)
             || !peer.relevant(update.pos)
             || !update.facing.is_finite()
@@ -328,6 +361,8 @@ impl ZombieAuthorityManager {
         {
             return None;
         }
+        zombie.motion_credit = budget - distance;
+        zombie.last_motion_ms = self.now_ms;
         zombie.pos = update.pos;
         zombie.facing = update.facing;
         zombie.walk_type = update.walk_type;
@@ -488,6 +523,10 @@ mod tests {
             },
             ZombieSimulation {
                 pos: WorldPos { x: 51.0, ..ORIGIN },
+                ..update
+            },
+            ZombieSimulation {
+                pos: WorldPos { x: 25.0, ..ORIGIN },
                 ..update
             },
             ZombieSimulation {

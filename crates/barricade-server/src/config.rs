@@ -39,8 +39,13 @@ pub struct ServerConfig {
     /// Zero disables periodic saves. Shutdown still flushes dirty state.
     pub autosave_interval_secs: u64,
     pub server_name: String,
-    /// Enables simulation and authority exchange for explicitly spawned zombies.
+    /// Enables zombie placement, simulation and authority exchange.
     pub zombies_enabled: bool,
+    pub max_active_zombies: usize,
+    /// Real seconds per in-game day for character metabolism.
+    pub day_length_seconds: u32,
+    pub pvp: bool,
+    pub safety_system: bool,
     pub max_packets_per_sec: u32,
     pub strict_unknown_packets: bool,
     pub rate_limit_burst: u32,
@@ -61,6 +66,10 @@ impl Default for ServerConfig {
             autosave_interval_secs: 60,
             server_name: "Barricade".into(),
             zombies_enabled: false,
+            max_active_zombies: 512,
+            day_length_seconds: 3600,
+            pvp: false,
+            safety_system: true,
             max_packets_per_sec: 512,
             strict_unknown_packets: false,
             rate_limit_burst: 512,
@@ -93,6 +102,14 @@ impl ServerConfig {
 
     pub fn validate(&self) -> Result<(), ConfigError> {
         validate_max_players(self.max_players)?;
+        if !(1..=16_384).contains(&self.max_active_zombies) {
+            return Err(ConfigError::Invalid(
+                "max_active_zombies must be in 1..=16384",
+            ));
+        }
+        if self.day_length_seconds == 0 {
+            return Err(ConfigError::Invalid("day_length_seconds must be positive"));
+        }
         if !(1..=120).contains(&self.tick_rate_hz) {
             return Err(ConfigError::Invalid("tick_rate_hz must be in 1..=120"));
         }

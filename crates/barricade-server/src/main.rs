@@ -29,6 +29,9 @@ struct Cli {
     /// Override the directory for world.barricadedb.
     #[arg(long, value_name = "PATH")]
     save_dir: Option<PathBuf>,
+    /// Populate outdoor tiles from the map's zombie intensity data.
+    #[arg(long)]
+    zombies: bool,
     /// Set a tracing filter, e.g. info,barricade_server=debug.
     #[arg(long, value_name = "FILTER", default_value = "info")]
     log_level: String,
@@ -78,6 +81,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .try_init()?;
 
     let mut config = ServerConfig::load(cli.config.as_deref(), cli.bind)?;
+    config.zombies_enabled |= cli.zombies;
     if let Some(path) = cli.game_dir {
         config.game_dir = Some(path);
     }
@@ -108,6 +112,13 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 #[cfg(test)]
 mod tests {
     use super::supports_ansi_for;
+
+    #[test]
+    fn zombies_are_opt_in() {
+        use clap::Parser;
+        assert!(!super::ServerConfig::default().zombies_enabled);
+        assert!(super::Cli::try_parse_from(["server", "--zombies"]).is_ok());
+    }
 
     #[test]
     fn windows_powershell_51_disables_ansi_unless_vt_terminal_detected() {

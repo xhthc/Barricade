@@ -439,11 +439,30 @@ fn smoke_muldraugh_169_chunks_spawnpoints_and_external_zlib_verify() {
         assert_eq!(vstats.stove_count, chunk.stoves.len());
         assert_eq!(vstats.light_switch_count, chunk.light_switches.len());
         assert_eq!(vstats.container_count, chunk.containers.len());
-        assert_eq!(vstats.trailer_len, 28);
+        assert!(matches!(vstats.trailer_len, 11 | 28));
+        if coord == (ChunkCoord { x: 1330, y: 1176 }) {
+            // 42.23 reference (10642,9409): square header @583, road @584, cone @597.
+            let road = [0x13, 0, 1, 0, 0, 1, 0xf4, 101, 3, 0, 1, 0xf4, 25, 8];
+            let cone = [0, 1, 0, 0, 0, 0xf8, 26, 0, 0];
+            let square = [road.as_slice(), cone.as_slice()].concat();
+            assert!(
+                chunk
+                    .raw_iso_chunk
+                    .windows(square.len())
+                    .any(|w| w == square)
+            );
+            assert_eq!(vstats.trailer_len, 11);
+        }
         verified_chunks += 1;
 
         let mut chunk_sprites = HashSet::new();
         collect_server_ref_sprite_ids(&chunk.raw_iso_chunk, &mut chunk_sprites);
+        assert!(
+            !chunk_sprites
+                .iter()
+                .any(|id| (0x11808..=0x1180b).contains(id)),
+            "untextured vegetation_trees marker in {coord:?}"
+        );
         if chunk_sprites.contains(&JUMBO_TREE_SYNTHETIC_ID) {
             synth_jumbo_placeholders += 1;
         }

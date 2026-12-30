@@ -1,20 +1,28 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use barricade_core::{CHUNK_SIZE_SQUARES, ChunkCoord, SquareCoord, WorldPos};
 use barricade_formats::{
     ExtractedContainer, ExtractedDoor, ExtractedLightSwitch, ExtractedRoom, ExtractedStove,
-    ExtractedWindow, FormatError, LootTables, NativeMapLoader, SynthesizedChunk,
+    ExtractedWindow, FormatError, LootTables, LotChunkTiles, LotHeaderFull, NativeMapLoader,
+    SynthesizedChunk, TileDefinitions, WALL_EDGE_NORTH, WALL_EDGE_SE, WALL_EDGE_WEST,
     load_spawnpoints_file,
 };
 use tracing::{debug, info, warn};
 
 use crate::storage::crc32;
 
-#[derive(Debug)]
+const CHUNK_CACHE_LIMIT: usize = 512;
+const HOUSE_SPAWN: SquareCoord = SquareCoord {
+    x: 10695,
+    y: 9383,
+    z: 0,
+};
+
+#[derive(Debug, Clone)]
 pub struct LoadedChunk {
-    pub wire_bytes: Vec<u8>,
+    pub wire_bytes: Arc<[u8]>,
     pub doors: Vec<ExtractedDoor>,
     pub containers: Vec<ExtractedContainer>,
     pub windows: Vec<ExtractedWindow>,
@@ -26,6 +34,11 @@ pub struct LoadedChunk {
 }
 
 pub trait ChunkProvider: Send + Sync {
+    /// IsoRegion square flags, one 8x8 plane per non-negative level.
+    fn region_flags(&self, _coord: ChunkCoord) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Explicit placements for the first load of a chunk. Native population generation is opt-in.
     fn zombie_spawns(&self, _coord: ChunkCoord) -> Vec<(WorldPos, i32)> {
         Vec::new()
@@ -36,7 +49,7 @@ pub trait ChunkProvider: Send + Sync {
 
     fn load_chunk(&self, coord: ChunkCoord) -> Option<LoadedChunk> {
         Some(LoadedChunk {
-            wire_bytes: self.get_chunk_wire_bytes(coord)?,
+            wire_bytes: self.get_chunk_wire_bytes(coord)?.into(),
             doors: Vec::new(),
             containers: Vec::new(),
             windows: Vec::new(),
@@ -62,9 +75,18 @@ pub use crate::world::{match_container_room, match_container_room_exact};
 pub struct NativeMapChunkProvider {
     loader: Mutex<NativeMapLoader>,
     loot_tables: Option<LootTables>,
+    cache: Mutex<VecDeque<(ChunkCoord, Arc<LoadedChunk>)>>,
 }
 
 impl NativeMapChunkProvider {
+    fn new(loader: NativeMapLoader, loot_tables: Option<LootTables>) -> Self {
+        Self {
+            loader: Mutex::new(loader),
+            loot_tables,
+            cache: Mutex::new(VecDeque::new()),
+        }
+    }
+
     pub fn from_game_dir(game_dir: &Path, map_name: &str) -> Result<Self, FormatError> {
         let loader = NativeMapLoader::from_game_dir(game_dir, map_name)?;
         if let Some(tiles) = loader.tile_defs() {
@@ -81,10 +103,7 @@ impl NativeMapChunkProvider {
             rooms = loot_tables.rooms.len(),
             "loaded vanilla loot tables"
         );
-        Ok(Self {
-            loader: Mutex::new(loader),
-            loot_tables: Some(loot_tables),
-        })
+        Ok(Self::new(loader, Some(loot_tables)))
     }
 
     #[must_use]
@@ -104,11 +123,7 @@ impl NativeMapChunkProvider {
     pub fn spawn(&self, game_dir: &Path) -> Result<WorldPos, FormatError> {
         let points =
             load_spawnpoints_file(&game_dir.join("media/maps/Muldraugh, KY/spawnpoints.lua"))?;
-        let square = SquareCoord {
-            x: 10695,
-            y: 9383,
-            z: 0,
-        };
+        let square = HOUSE_SPAWN;
         let invalid = || FormatError::InvalidLayout {
             context: "Muldraugh spawn",
             message: "expected the stock bedroom spawn, door and nightstand".into(),
@@ -164,7 +179,7 @@ impl NativeMapChunkProvider {
         let rooms = loader.load_chunk_rooms(coord)?.unwrap_or_default();
         let square_rooms = loader.load_chunk_square_rooms(coord)?.unwrap_or_default();
         Ok(Some(LoadedChunk {
-            wire_bytes: chunk.wire_compressed,
+            wire_bytes: chunk.wire_compressed.into(),
             doors: chunk.doors,
             containers: chunk.containers,
             windows: chunk.windows,
@@ -175,15 +190,20 @@ impl NativeMapChunkProvider {
             square_rooms,
         }))
     }
-}
 
-impl ChunkProvider for NativeMapChunkProvider {
-    fn get_chunk_wire_bytes(&self, coord: ChunkCoord) -> Option<Vec<u8>> {
-        self.load_chunk(coord).map(|chunk| chunk.wire_bytes)
-    }
-
-    fn load_chunk(&self, coord: ChunkCoord) -> Option<LoadedChunk> {
-        match self.native_chunk_with_rooms(coord) {
+    /// Immutable base terrain. Runtime object state is kept in `WorldState`.
+    fn shared_chunk(&self, coord: ChunkCoord) -> Option<Arc<LoadedChunk>> {
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| warn!("chunk cache lock poisoned"))
+            .ok()?;
+        if let Some(i) = cache.iter().position(|(key, _)| *key == coord) {
+            let hit = cache.remove(i)?;
+            cache.push_back(hit);
+            return cache.back().map(|(_, chunk)| Arc::clone(chunk));
+        }
+        let loaded = match self.native_chunk_with_rooms(coord) {
             Ok(Some(loaded)) => {
                 debug!(
                     ?coord,
@@ -193,17 +213,148 @@ impl ChunkProvider for NativeMapChunkProvider {
                     rooms = loaded.rooms.len(),
                     "loaded native chunk"
                 );
-                Some(loaded)
+                loaded
             }
             Ok(None) => {
                 debug!(?coord, "missing map cell, using flat terrain");
-                FlatWorldChunkProvider.load_chunk(coord)
+                FlatWorldChunkProvider.load_chunk(coord)?
             }
             Err(error) => {
                 warn!(?coord, %error, "failed to load native chunk");
-                None
+                return None;
             }
+        };
+        let chunk = Arc::new(loaded);
+        if cache.len() == CHUNK_CACHE_LIMIT {
+            cache.pop_front();
         }
+        cache.push_back((coord, Arc::clone(&chunk)));
+        Some(chunk)
+    }
+
+    fn with_tiles<T>(
+        &self,
+        coord: ChunkCoord,
+        visit: impl FnOnce(&LotChunkTiles, &LotHeaderFull, &TileDefinitions, u8) -> T,
+    ) -> Result<Option<T>, FormatError> {
+        let mut loader = self
+            .loader
+            .lock()
+            .map_err(|_| std::io::Error::other("native map loader lock poisoned"))?;
+        let Some(intensity) = loader.chunk_zombie_intensity(coord)? else {
+            return Ok(None);
+        };
+        Ok(loader
+            .with_chunk_tiles(coord, |tiles, header, defs| {
+                defs.map(|defs| visit(tiles, header, defs, intensity))
+            })?
+            .flatten())
+    }
+}
+
+impl ChunkProvider for NativeMapChunkProvider {
+    fn region_flags(&self, coord: ChunkCoord) -> Option<Vec<u8>> {
+        self.with_tiles(coord, |tiles, header, defs, _| {
+            // IsoRegions.calculateSquareFlags: N/W walls, openings and solid floor.
+            let mut flags = vec![0; 64];
+            for sq in tiles
+                .squares
+                .iter()
+                .filter(|sq| (0..=barricade_core::MAX_Z_LEVEL).contains(&sq.z))
+            {
+                let z = sq.z as usize;
+                if flags.len() < (z + 1) * 64 {
+                    flags.resize((z + 1) * 64, 0);
+                }
+                let i = z * 64 + usize::from(sq.local_y) * 8 + usize::from(sq.local_x);
+                let Some(flag) = flags.get_mut(i) else {
+                    continue;
+                };
+                let mut walls = 0;
+                for &index in &sq.tile_indices {
+                    let Some(def) = header
+                        .tile_names
+                        .get(index)
+                        .and_then(|name| defs.get_by_name(name))
+                    else {
+                        continue;
+                    };
+                    walls |= def.wall_edges;
+                    if def.is_solid_floor {
+                        *flag |= 0x10;
+                    }
+                    if def.is_door_north || def.is_window_north {
+                        *flag |= 0x05;
+                    }
+                    if def.is_door_west || def.is_window_west {
+                        *flag |= 0x0a;
+                    }
+                }
+                if walls & WALL_EDGE_NORTH != 0 {
+                    *flag |= 1;
+                }
+                if walls & (WALL_EDGE_WEST | WALL_EDGE_SE) == WALL_EDGE_WEST {
+                    *flag |= 2;
+                }
+            }
+            flags
+        })
+        .unwrap_or_else(|error| {
+            warn!(?coord, %error, "failed to read IsoRegion tiles");
+            None
+        })
+    }
+
+    fn zombie_spawns(&self, coord: ChunkCoord) -> Vec<(WorldPos, i32)> {
+        self.with_tiles(coord, |tiles, header, defs, intensity| {
+            if intensity == 0 {
+                return Vec::new();
+            }
+            let seed = (coord.x as u32).wrapping_mul(0x9e37_79b9)
+                ^ (coord.y as u32).wrapping_mul(0x85eb_ca6b);
+            let mut spawns = Vec::new();
+            // An odd stride visits each tile of the 8x8 chunk exactly once.
+            for i in 0..64 {
+                let slot = (seed >> 16).wrapping_add(i * 37) % 64;
+                let (lx, ly) = ((slot % 8) as u8, (slot / 8) as u8);
+                let x = coord
+                    .x
+                    .saturating_mul(CHUNK_SIZE_SQUARES)
+                    .saturating_add(i32::from(lx));
+                let y = coord
+                    .y
+                    .saturating_mul(CHUNK_SIZE_SQUARES)
+                    .saturating_add(i32::from(ly));
+                if (x.abs_diff(HOUSE_SPAWN.x) as f32).hypot(y.abs_diff(HOUSE_SPAWN.y) as f32) <= 8.0
+                    || !tiles.is_outdoor_walkable(header, defs, lx, ly, 0)
+                {
+                    continue;
+                }
+                let pos = WorldPos {
+                    x: x as f32 + 0.5,
+                    y: y as f32 + 0.5,
+                    z: 0,
+                };
+                spawns.push((pos, (seed.wrapping_add(slot) % 500 + 1) as i32));
+                if spawns.len() == usize::from(intensity) {
+                    break;
+                }
+            }
+            spawns
+        })
+        .unwrap_or_else(|error| {
+            warn!(?coord, %error, "failed to read zombie spawn tiles");
+            None
+        })
+        .unwrap_or_default()
+    }
+
+    fn get_chunk_wire_bytes(&self, coord: ChunkCoord) -> Option<Vec<u8>> {
+        Some(self.shared_chunk(coord)?.wire_bytes.to_vec())
+    }
+
+    fn load_chunk(&self, coord: ChunkCoord) -> Option<LoadedChunk> {
+        Some(self.shared_chunk(coord)?.as_ref().clone())
     }
 
     fn room_name_for_square(&self, square: SquareCoord) -> Option<String> {
@@ -283,19 +434,92 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_wire_cache_shares_hits_and_evicts_the_least_recently_used() {
+        let dir = crate::common::TestDir::new();
+        let native = NativeMapChunkProvider::new(NativeMapLoader::new(dir.0.clone()), None);
+        let get = |x| {
+            Arc::clone(
+                &native
+                    .load_chunk(ChunkCoord { x, y: 0 })
+                    .unwrap()
+                    .wire_bytes,
+            )
+        };
+        let first = get(0);
+        let second = get(1);
+        for x in 2..512 {
+            get(x);
+        }
+        assert!(std::sync::Arc::ptr_eq(&first, &get(0)));
+        get(512);
+        assert!(std::sync::Arc::ptr_eq(&first, &get(0)));
+        assert!(!std::sync::Arc::ptr_eq(&second, &get(1)));
+        assert_eq!(native.cache.lock().unwrap().len(), 512);
+    }
+
+    #[test]
+    #[ignore = "requires local Project Zomboid 42.23.0"]
+    fn muldraugh_zombies_are_deterministic_outdoors_and_clear_of_spawn() {
+        use barricade_formats::{parse_lotheader_full, parse_lotpack_chunk};
+        let game = std::path::PathBuf::from(std::env::var_os("PZ_GAME_DIR").unwrap());
+        let native = NativeMapChunkProvider::from_game_dir(&game, "Muldraugh, KY").unwrap();
+        let dir = game.join("media/maps/Muldraugh, KY");
+        let header =
+            parse_lotheader_full(&std::fs::read(dir.join("41_36.lotheader")).unwrap()).unwrap();
+        let pack = std::fs::read(dir.join("world_41_36.lotpack")).unwrap();
+        let spawn = native.spawn(&game).unwrap();
+        let flags = native.region_flags(HOUSE_SPAWN.chunk_coord()).unwrap();
+        assert_eq!(flags[7 + 7 * 8], 0x10);
+        assert_eq!(flags[7 + 5 * 8] & 0x15, 0x15);
+        let mut occupied = std::collections::HashSet::new();
+        for x in 1330..=1342 {
+            for y in 1166..=1178 {
+                let coord = ChunkCoord { x, y };
+                let spawns = native.zombie_spawns(coord);
+                assert_eq!(spawns, native.zombie_spawns(coord));
+                let tiles =
+                    parse_lotpack_chunk(&pack, &header, (x % 32) as u8, (y % 32) as u8).unwrap();
+                assert!(
+                    spawns.len()
+                        <= usize::from(
+                            header.chunk_zombie_intensity(tiles.local_cx, tiles.local_cy)
+                        )
+                );
+                let loader = native.loader.lock().unwrap();
+                for (pos, _) in spawns {
+                    assert_eq!(pos.z, 0);
+                    assert!((pos.x - spawn.x).hypot(pos.y - spawn.y) > 8.0);
+                    let square = SquareCoord {
+                        x: pos.x as i32,
+                        y: pos.y as i32,
+                        z: 0,
+                    };
+                    assert!(occupied.insert(square));
+                    assert_eq!(square.chunk_coord(), coord);
+                    assert!(tiles.is_outdoor_walkable(
+                        &header,
+                        loader.tile_defs().unwrap(),
+                        (square.x % 8) as u8,
+                        (square.y % 8) as u8,
+                        0
+                    ));
+                }
+            }
+        }
+        assert!(!occupied.is_empty());
+    }
+
+    #[test]
     fn only_missing_cells_fall_back_to_flat_terrain() {
         let dir = crate::common::TestDir::new();
-        let native = NativeMapChunkProvider {
-            loader: Mutex::new(NativeMapLoader::new(dir.0.clone())),
-            loot_tables: None,
-        };
+        let native = NativeMapChunkProvider::new(NativeMapLoader::new(dir.0.clone()), None);
         let missing = ChunkCoord { x: -1, y: -1 };
         let loaded = native.load_chunk(missing).unwrap();
-        assert_eq!(loaded.wire_bytes, chunk(-1, -1));
+        assert_eq!(loaded.wire_bytes.as_ref(), chunk(-1, -1));
         assert!(loaded.doors.is_empty() && loaded.containers.is_empty() && loaded.rooms.is_empty());
         assert_eq!(
             native.get_chunk_wire_bytes(missing),
-            Some(loaded.wire_bytes)
+            Some(loaded.wire_bytes.to_vec())
         );
 
         std::fs::write(dir.0.join("0_0.lotheader"), b"corrupt").unwrap();
@@ -365,7 +589,7 @@ mod tests {
             for y in center.y - 6..=center.y + 6 {
                 let coord = ChunkCoord { x, y };
                 let loaded = native.load_chunk(coord).unwrap();
-                assert_ne!(loaded.wire_bytes, flat);
+                assert_ne!(loaded.wire_bytes.as_ref(), flat);
                 let stats =
                     verify_iso_chunk_42_23(&decode_zlib_stored(&loaded.wire_bytes).unwrap())
                         .unwrap();

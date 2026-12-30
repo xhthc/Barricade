@@ -1041,7 +1041,10 @@ impl SmashWindowPacket {
             y: r.read_i32_be()?,
             z: r.read_i8()?,
         };
-        validate_target(square, object_index)?;
+        require(
+            SquareCoord::is_valid_z(square.z) && object_index >= 0,
+            "window target",
+        )?;
         let action = r.read_u8()?;
         require(
             action <= SMASH_WINDOW_ACTION_REMOVE_GLASS,
@@ -1056,7 +1059,10 @@ impl SmashWindowPacket {
     }
 
     pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
-        validate_target(self.square, self.object_index)?;
+        require(
+            SquareCoord::is_valid_z(self.square.z) && self.object_index >= 0,
+            "window target",
+        )?;
         require(
             self.action <= SMASH_WINDOW_ACTION_REMOVE_GLASS,
             "smash window action",
@@ -1339,23 +1345,35 @@ mod tests {
             }
         }
 
-        // IsoStove (class 16): exact 24B.
-        let stove = SyncIsoObject::Stove {
-            square: SquareCoord {
-                x: 10692,
-                y: 9385,
-                z: 0,
-            },
-            object_index: 2,
-            activated: true,
-            seconds_timer: 30,
-            max_temperature: 200.0,
-        };
-        let sf = stove.encode().unwrap();
-        assert_eq!(sf.payload.len(), 24);
-        assert_eq!(sf.payload[14], 1);
-        assert_eq!(sf.payload[15], 16);
-        assert_eq!(SyncIsoObject::decode(&sf.payload).unwrap(), stove);
+        // M1 #7780/7781, #7808/7817 and #7878: same stove, two dial settings and off.
+        for (wire, activated, seconds_timer) in [
+            ("00002999000024ac00000000030101100000003c43020000", true, 60),
+            (
+                "00002999000024ac00000000030101100000070843020000",
+                true,
+                1800,
+            ),
+            (
+                "00002999000024ac0000000003010010ffffffff43020000",
+                false,
+                -1,
+            ),
+        ] {
+            let raw = crate::tests::hex(wire);
+            let stove = SyncIsoObject::Stove {
+                square: SquareCoord {
+                    x: 10649,
+                    y: 9388,
+                    z: 0,
+                },
+                object_index: 3,
+                activated,
+                seconds_timer,
+                max_temperature: 130.0,
+            };
+            assert_eq!(SyncIsoObject::decode(&raw).unwrap(), stove);
+            assert_eq!(stove.encode().unwrap().payload.as_ref(), raw);
+        }
 
         // IsoWindow (class 26): exact 25B.
         let window = SyncIsoObject::Window {
@@ -1401,6 +1419,17 @@ mod tests {
             0x01, 0x00, 0x03, 0x00, 0x00, 0x29, 0xc3, 0x00, 0x00, 0x24, 0xca, 0x00, 0x00,
         ];
         let smash = SmashWindowPacket::decode(&smash_raw).unwrap();
+        let mut high_index = smash_raw;
+        high_index[1..3].copy_from_slice(&128i16.to_be_bytes());
+        assert_eq!(
+            SmashWindowPacket::decode(&high_index)
+                .unwrap()
+                .encode()
+                .unwrap()
+                .payload
+                .as_ref(),
+            high_index
+        );
         assert_eq!(
             smash,
             SmashWindowPacket {
