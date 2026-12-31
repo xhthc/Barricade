@@ -400,7 +400,6 @@ impl CharacterCatalog {
     ///
     /// Returns [`FormatError`] if any required file cannot be read, exceeds size bounds, or
     /// contains malformed script or Lua syntax.
-    // korsai-ignore[unwired-code]: public Sprint-11 character catalog loader awaiting server hookup
     pub fn load_from_game_dir(game_dir: &Path) -> Result<Self, FormatError> {
         let chars_dir = game_dir
             .join("media")
@@ -439,7 +438,6 @@ impl CharacterCatalog {
 
     /// Looks up an occupation definition by resource ID (e.g. `"base:carpenter"`).
     #[must_use]
-    // korsai-ignore[unwired-code]: public Sprint-11 occupation lookup awaiting server hookup
     pub fn occupation(&self, id: &str) -> Option<&OccupationDef> {
         self.occupations.get(id)
     }
@@ -453,7 +451,6 @@ impl CharacterCatalog {
 
     /// Looks up a trait definition by resource ID (e.g. `"base:strong"`).
     #[must_use]
-    // korsai-ignore[unwired-code]: public Sprint-11 trait lookup awaiting server hookup
     pub fn trait_def(&self, id: &str) -> Option<&TraitDef> {
         self.traits.get(id)
     }
@@ -474,7 +471,6 @@ impl CharacterCatalog {
 
     /// Finds the skill book series matching a canonical perk wire ID (e.g. `"Woodwork"`).
     #[must_use]
-    // korsai-ignore[unwired-code]: public Sprint-11 skillbook perk lookup awaiting server hookup
     pub fn skill_book_for_perk(&self, perk_id: &str) -> Option<&SkillBookDef> {
         self.skill_books
             .values()
@@ -490,7 +486,6 @@ impl CharacterCatalog {
 
     /// Returns the canonical Build 42.23.0 table of all 35 trainable perks.
     #[must_use]
-    // korsai-ignore[unwired-code]: public Sprint-11 perk table accessor awaiting server hookup
     pub const fn perks() -> &'static [PerkDef] {
         &CANONICAL_PERKS_42_23
     }

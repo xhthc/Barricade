@@ -146,14 +146,12 @@ impl EntityBuildCatalog {
 
     /// Looks up an entity definition by exact name (e.g. `"RainCollector"`).
     #[must_use]
-    // korsai-ignore[unwired-code]: public Sprint-11 BuildRecipe entity lookup awaiting server hookup
     pub fn get(&self, name: &str) -> Option<&EntityBuildDef> {
         self.entities.get(name)
     }
 
     /// Returns the number of unique entity definitions loaded.
     #[must_use]
-    // korsai-ignore[unwired-code]: public Sprint-11 BuildRecipe entity diagnostics accessor
     pub fn len(&self) -> usize {
         self.entities.len()
     }
@@ -166,7 +164,6 @@ impl EntityBuildCatalog {
     }
 
     /// Iterates over all `(name, EntityBuildDef)` entries in sorted order.
-    // korsai-ignore[unwired-code]: public Sprint-11 BuildRecipe entity iterator awaiting server hookup
     pub fn iter(&self) -> impl Iterator<Item = (&str, &EntityBuildDef)> {
         self.entities.iter().map(|(k, v)| (k.as_str(), v))
     }
