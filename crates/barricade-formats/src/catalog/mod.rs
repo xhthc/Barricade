@@ -1,4 +1,7 @@
-//! Data-driven Project Zomboid item catalog built from parsed script files.
+//! Data-driven Project Zomboid item, character, and Build 42 entity catalogs.
+
+pub mod characters;
+pub mod entities;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -9,6 +12,11 @@ use crate::error::FormatError;
 pub use crate::item_schema::ItemDef;
 use crate::item_schema::{ItemClass, get_prop_ci};
 use crate::script::{MAX_SCRIPT_BYTES, parse_script};
+
+pub use characters::{
+    CharacterCatalog, OccupationDef, PerkCategory, PerkDef, SkillBookDef, TraitDef,
+};
+pub use entities::{EntityBuildCatalog, EntityBuildDef, EntityBuildInput};
 
 const MAX_DIR_WALK_DEPTH: usize = 32;
 const MAX_SCANNED_FILES: usize = 65_536;

@@ -22,8 +22,13 @@ pub mod tiles;
 pub mod vehicles;
 #[path = "codec/zlib.rs"]
 pub mod zlib;
+#[path = "lua/zones.rs"]
+pub mod zones;
 
-pub use catalog::{CatalogLoadReport, CatalogLoadWarning, ItemCatalog};
+pub use catalog::{
+    CatalogLoadReport, CatalogLoadWarning, CharacterCatalog, EntityBuildCatalog, EntityBuildDef,
+    EntityBuildInput, ItemCatalog, OccupationDef, PerkCategory, PerkDef, SkillBookDef, TraitDef,
+};
 pub use chunk::{
     ChunkVerifyStats, DEFAULT_CELL_CACHE_CAPACITY, ISO_CHUNK_OUTER_HEADER_LEN, NativeMapLoader,
     SynthesizedChunk, WORLD_VERSION_42_23, build_flat_chunk_42_23, resolve_sprite_id,
@@ -73,3 +78,6 @@ pub use tiles::{
 };
 pub use vehicles::{VehicleCatalog, VehicleDef, VehiclePartDef};
 pub use zlib::{adler32, crc32_ieee, decode_zlib_stored, encode_zlib_stored};
+pub use zones::{
+    MapZone, MapZoneCatalog, VehicleZoneDistributions, VehicleZoneSpawnEntry, VehicleZoneTable,
+};

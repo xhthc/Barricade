@@ -109,7 +109,6 @@ impl OutfitCatalog {
     ///
     /// Returns [`FormatError`] if the required XML files cannot be read, exceed size or
     /// file-count limits, or contain malformed XML.
-    // korsai-ignore[unwired-code]: public Sprint-10 outfit loader consumed by barricade-server corpse resolution
     pub fn load_from_game_dir(game_dir: &Path, catalog: &ItemCatalog) -> Result<Self, FormatError> {
         let clothing_dir = game_dir.join("media").join("clothing");
         let clothing_xml_path = clothing_dir.join("clothing.xml");
