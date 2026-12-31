@@ -15,6 +15,10 @@ const MAX_SCANNED_VEHICLE_FILES: usize = 16_384;
 const MAX_TEMPLATE_DEPTH: usize = 16;
 const MAX_PARTS_PER_VEHICLE: usize = 256;
 const MAX_PASSENGERS_PER_VEHICLE: usize = 64;
+const MAX_WHEELS_PER_VEHICLE: usize = 16;
+const DEFAULT_GEAR_RATIO_COUNT: u8 = 4;
+const DEFAULT_OFFROAD_EFFICIENCY: f32 = 1.0;
+const DEFAULT_PLAYER_DAMAGE_PROTECTION: f32 = 1.0;
 
 /// One resolved `part <id> { ... }` block attached to a [`VehicleDef`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +44,17 @@ pub struct VehicleDef {
     pub gas_tank_capacity: f32,
     pub parts: Vec<VehiclePartDef>,
     pub passenger_ids: Vec<String>,
+    pub mechanic_type: u8,
+    pub engine_quality: u8,
+    pub engine_loudness: u16,
+    pub engine_repair_level: u8,
+    pub gear_ratio_count: u8,
+    pub offroad_efficiency: f32,
+    pub player_damage_protection: f32,
+    pub has_lightbar: bool,
+    pub is_burnt: bool,
+    pub is_trailer: bool,
+    pub wheel_count: u8,
 }
 
 /// In-memory lookup table of Build 42.23 vehicle definitions keyed by `<module>.<name>`.
@@ -218,11 +233,10 @@ impl VehicleCollector {
         for entry in self.vehicles {
             let mut acc = ResolvedVehicleAcc::default();
             let mut active = Vec::new();
-            resolve_block(
+            acc.resolve_block(
                 &entry.block,
                 &self.templates,
                 &mut resolved_cache,
-                &mut acc,
                 0,
                 &mut active,
             )?;
@@ -244,6 +258,14 @@ struct ResolvedVehicleAcc {
     seats: Option<u8>,
     extents: Option<[f32; 3]>,
     mechanic_type: Option<u8>,
+    engine_quality: Option<u8>,
+    engine_loudness: Option<u16>,
+    engine_repair_level: Option<u8>,
+    gear_ratio_count: Option<u8>,
+    offroad_efficiency: Option<f32>,
+    player_damage_protection: Option<f32>,
+    has_lightbar_block: bool,
+    wheel_ids: Vec<String>,
     parts: Vec<VehiclePartDef>,
     passenger_ids: Vec<String>,
 }
@@ -267,6 +289,30 @@ impl ResolvedVehicleAcc {
         }
         if let Some(v) = other.mechanic_type {
             self.mechanic_type = Some(v);
+        }
+        if let Some(v) = other.engine_quality {
+            self.engine_quality = Some(v);
+        }
+        if let Some(v) = other.engine_loudness {
+            self.engine_loudness = Some(v);
+        }
+        if let Some(v) = other.engine_repair_level {
+            self.engine_repair_level = Some(v);
+        }
+        if let Some(v) = other.gear_ratio_count {
+            self.gear_ratio_count = Some(v);
+        }
+        if let Some(v) = other.offroad_efficiency {
+            self.offroad_efficiency = Some(v);
+        }
+        if let Some(v) = other.player_damage_protection {
+            self.player_damage_protection = Some(v);
+        }
+        if other.has_lightbar_block {
+            self.has_lightbar_block = true;
+        }
+        for wheel in &other.wheel_ids {
+            self.add_wheel(wheel);
         }
         for part in &other.parts {
             self.upsert_part_def(part);
@@ -349,18 +395,49 @@ impl ResolvedVehicleAcc {
         }
     }
 
+    fn add_wheel(&mut self, name: &str) {
+        if name.is_empty() || name.contains('*') {
+            return;
+        }
+        if self
+            .wheel_ids
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            return;
+        }
+        if self.wheel_ids.len() < MAX_WHEELS_PER_VEHICLE {
+            self.wheel_ids.push(name.to_owned());
+        }
+    }
+
     fn into_vehicle_def(self, full_type: String) -> VehicleDef {
+        let short_name = strip_module_prefix(&full_type);
+        let is_burnt = contains_ascii_ci(short_name.as_bytes(), b"burnt");
+        let is_trailer = contains_ascii_ci(short_name.as_bytes(), b"trailer");
         let mechanic_type = self.mechanic_type.unwrap_or(1);
+        let engine_force = self.engine_force.unwrap_or(0.0);
         let seats = self
             .seats
             .unwrap_or_else(|| u8::try_from(self.passenger_ids.len()).unwrap_or(u8::MAX));
         let trunk_capacity = resolve_trunk_capacity(&self.parts, mechanic_type);
         let gas_tank_capacity = resolve_gas_tank_capacity(&self.parts, mechanic_type);
+        let has_lightbar = self.has_lightbar_block
+            || self
+                .parts
+                .iter()
+                .any(|p| p.id.eq_ignore_ascii_case("lightbar"));
+        let gear_ratio_count = self.gear_ratio_count.unwrap_or(if engine_force > 0.0 {
+            DEFAULT_GEAR_RATIO_COUNT
+        } else {
+            0
+        });
+        let wheel_count = u8::try_from(self.wheel_ids.len()).unwrap_or(u8::MAX);
 
         VehicleDef {
             full_type,
             mass: self.mass.unwrap_or(0.0),
-            engine_force: self.engine_force.unwrap_or(0.0),
+            engine_force,
             max_speed: self.max_speed.unwrap_or(0.0),
             seats,
             extents: self.extents.unwrap_or([0.0, 0.0, 0.0]),
@@ -368,7 +445,154 @@ impl ResolvedVehicleAcc {
             gas_tank_capacity,
             parts: self.parts,
             passenger_ids: self.passenger_ids,
+            mechanic_type,
+            engine_quality: self.engine_quality.unwrap_or(0),
+            engine_loudness: self.engine_loudness.unwrap_or(0),
+            engine_repair_level: self.engine_repair_level.unwrap_or(0),
+            gear_ratio_count,
+            offroad_efficiency: self
+                .offroad_efficiency
+                .unwrap_or(DEFAULT_OFFROAD_EFFICIENCY),
+            player_damage_protection: self
+                .player_damage_protection
+                .unwrap_or(DEFAULT_PLAYER_DAMAGE_PROTECTION),
+            has_lightbar,
+            is_burnt,
+            is_trailer,
+            wheel_count,
         }
+    }
+
+    fn resolve_block(
+        &mut self,
+        block: &OrderedBlock,
+        templates: &BTreeMap<String, OrderedBlock>,
+        cache: &mut BTreeMap<String, Self>,
+        depth: usize,
+        active: &mut Vec<String>,
+    ) -> Result<(), FormatError> {
+        for stmt in &block.stmts {
+            match stmt {
+                OrderedStmt::Property { key, value } => {
+                    if key.eq_ignore_ascii_case("template") || key.eq_ignore_ascii_case("template!")
+                    {
+                        self.apply_template_ref(value, templates, cache, depth, active)?;
+                    } else if key.eq_ignore_ascii_case("mass") {
+                        if let Some(v) = parse_f32_finite(value) {
+                            self.mass = Some(v);
+                        }
+                    } else if key.eq_ignore_ascii_case("engineForce") {
+                        if let Some(v) = parse_f32_finite(value) {
+                            self.engine_force = Some(v);
+                        }
+                    } else if key.eq_ignore_ascii_case("maxSpeed") {
+                        if let Some(v) = parse_f32_finite(value) {
+                            self.max_speed = Some(v);
+                        }
+                    } else if key.eq_ignore_ascii_case("seats") {
+                        if let Some(v) = parse_u8_clamped(value) {
+                            self.seats = Some(v);
+                        }
+                    } else if key.eq_ignore_ascii_case("extents") {
+                        if let Some(ext) = parse_vec3(value) {
+                            self.extents = Some(ext);
+                        }
+                    } else if key.eq_ignore_ascii_case("mechanicType") {
+                        if let Some(mt) = parse_u8_clamped(value) {
+                            self.mechanic_type = Some(mt);
+                        }
+                    } else if key.eq_ignore_ascii_case("engineQuality") {
+                        if let Some(v) = parse_u8_clamped(value) {
+                            self.engine_quality = Some(v.min(100));
+                        }
+                    } else if key.eq_ignore_ascii_case("engineLoudness") {
+                        if let Some(v) = parse_u16_clamped(value) {
+                            self.engine_loudness = Some(v);
+                        }
+                    } else if key.eq_ignore_ascii_case("engineRepairLevel") {
+                        if let Some(v) = parse_u8_clamped(value) {
+                            self.engine_repair_level = Some(v);
+                        }
+                    } else if key.eq_ignore_ascii_case("gearRatioCount") {
+                        if let Some(v) = parse_u8_clamped(value) {
+                            self.gear_ratio_count = Some(v);
+                        }
+                    } else if key.eq_ignore_ascii_case("offRoadEfficiency") {
+                        if let Some(v) = parse_f32_finite(value) {
+                            self.offroad_efficiency = Some(v);
+                        }
+                    } else if key.eq_ignore_ascii_case("playerDamageProtection")
+                        && let Some(v) = parse_f32_finite(value)
+                    {
+                        self.player_damage_protection = Some(v);
+                    }
+                }
+                OrderedStmt::Block(child) => {
+                    if child.kind.eq_ignore_ascii_case("part") && !child.name.is_empty() {
+                        self.apply_part_block(child);
+                    } else if child.kind.eq_ignore_ascii_case("passenger") && !child.name.is_empty()
+                    {
+                        self.add_passenger(&child.name);
+                    } else if child.kind.eq_ignore_ascii_case("wheel") && !child.name.is_empty() {
+                        self.add_wheel(&child.name);
+                    } else if child.kind.eq_ignore_ascii_case("lightbar") {
+                        self.has_lightbar_block = true;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_template_ref(
+        &mut self,
+        raw_ref: &str,
+        templates: &BTreeMap<String, OrderedBlock>,
+        cache: &mut BTreeMap<String, Self>,
+        depth: usize,
+        active: &mut Vec<String>,
+    ) -> Result<(), FormatError> {
+        let trimmed = raw_ref.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let mut segments = trimmed.split('/');
+        let Some(tmpl_name) = segments.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let tmpl_key = tmpl_name.to_ascii_lowercase();
+        let Some(resolved) = resolve_template(&tmpl_key, templates, cache, depth, active)? else {
+            return Ok(());
+        };
+
+        match (segments.next(), segments.next()) {
+            (None, None) => {
+                self.merge_from(&resolved);
+            }
+            (Some(sub_kind), Some(sub_id)) if sub_kind.eq_ignore_ascii_case("part") => {
+                let sub_id = sub_id.trim();
+                if let Some(part) = resolved
+                    .parts
+                    .iter()
+                    .find(|p| p.id.eq_ignore_ascii_case(sub_id))
+                {
+                    self.upsert_part_def(part);
+                }
+            }
+            (Some(sub_kind), Some(sub_id)) if sub_kind.eq_ignore_ascii_case("passenger") => {
+                let sub_id = sub_id.trim();
+                if let Some(passenger) = resolved
+                    .passenger_ids
+                    .iter()
+                    .find(|p| p.eq_ignore_ascii_case(sub_id))
+                {
+                    self.add_passenger(passenger);
+                }
+            }
+            _ => {}
+        }
+
+        Ok(())
     }
 }
 
@@ -474,114 +698,12 @@ fn resolve_template(
 
     active.push(tmpl_key.to_owned());
     let mut acc = ResolvedVehicleAcc::default();
-    let result = resolve_block(raw, templates, cache, &mut acc, depth + 1, active);
+    let result = acc.resolve_block(raw, templates, cache, depth + 1, active);
     active.pop();
     result?;
 
     cache.insert(tmpl_key.to_owned(), acc.clone());
     Ok(Some(acc))
-}
-
-fn resolve_block(
-    block: &OrderedBlock,
-    templates: &BTreeMap<String, OrderedBlock>,
-    cache: &mut BTreeMap<String, ResolvedVehicleAcc>,
-    acc: &mut ResolvedVehicleAcc,
-    depth: usize,
-    active: &mut Vec<String>,
-) -> Result<(), FormatError> {
-    for stmt in &block.stmts {
-        match stmt {
-            OrderedStmt::Property { key, value } => {
-                if key.eq_ignore_ascii_case("template") || key.eq_ignore_ascii_case("template!") {
-                    apply_template_ref(value, templates, cache, acc, depth, active)?;
-                } else if key.eq_ignore_ascii_case("mass") {
-                    if let Some(v) = parse_f32_finite(value) {
-                        acc.mass = Some(v);
-                    }
-                } else if key.eq_ignore_ascii_case("engineForce") {
-                    if let Some(v) = parse_f32_finite(value) {
-                        acc.engine_force = Some(v);
-                    }
-                } else if key.eq_ignore_ascii_case("maxSpeed") {
-                    if let Some(v) = parse_f32_finite(value) {
-                        acc.max_speed = Some(v);
-                    }
-                } else if key.eq_ignore_ascii_case("seats") {
-                    if let Some(v) = parse_u8_clamped(value) {
-                        acc.seats = Some(v);
-                    }
-                } else if key.eq_ignore_ascii_case("extents") {
-                    if let Some(ext) = parse_vec3(value) {
-                        acc.extents = Some(ext);
-                    }
-                } else if key.eq_ignore_ascii_case("mechanicType")
-                    && let Some(mt) = parse_u8_clamped(value)
-                {
-                    acc.mechanic_type = Some(mt);
-                }
-            }
-            OrderedStmt::Block(child) => {
-                if child.kind.eq_ignore_ascii_case("part") && !child.name.is_empty() {
-                    acc.apply_part_block(child);
-                } else if child.kind.eq_ignore_ascii_case("passenger") && !child.name.is_empty() {
-                    acc.add_passenger(&child.name);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn apply_template_ref(
-    raw_ref: &str,
-    templates: &BTreeMap<String, OrderedBlock>,
-    cache: &mut BTreeMap<String, ResolvedVehicleAcc>,
-    acc: &mut ResolvedVehicleAcc,
-    depth: usize,
-    active: &mut Vec<String>,
-) -> Result<(), FormatError> {
-    let trimmed = raw_ref.trim();
-    if trimmed.is_empty() {
-        return Ok(());
-    }
-    let mut segments = trimmed.split('/');
-    let Some(tmpl_name) = segments.next().map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(());
-    };
-    let tmpl_key = tmpl_name.to_ascii_lowercase();
-    let Some(resolved) = resolve_template(&tmpl_key, templates, cache, depth, active)? else {
-        return Ok(());
-    };
-
-    match (segments.next(), segments.next()) {
-        (None, None) => {
-            acc.merge_from(&resolved);
-        }
-        (Some(sub_kind), Some(sub_id)) if sub_kind.eq_ignore_ascii_case("part") => {
-            let sub_id = sub_id.trim();
-            if let Some(part) = resolved
-                .parts
-                .iter()
-                .find(|p| p.id.eq_ignore_ascii_case(sub_id))
-            {
-                acc.upsert_part_def(part);
-            }
-        }
-        (Some(sub_kind), Some(sub_id)) if sub_kind.eq_ignore_ascii_case("passenger") => {
-            let sub_id = sub_id.trim();
-            if let Some(passenger) = resolved
-                .passenger_ids
-                .iter()
-                .find(|p| p.eq_ignore_ascii_case(sub_id))
-            {
-                acc.add_passenger(passenger);
-            }
-        }
-        _ => {}
-    }
-
-    Ok(())
 }
 
 fn resolve_trunk_capacity(parts: &[VehiclePartDef], mechanic_type: u8) -> i32 {
@@ -734,6 +856,18 @@ fn parse_u8_clamped(raw: &str) -> Option<u8> {
     })
 }
 
+fn parse_u16_clamped(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim();
+    trimmed.parse::<u16>().ok().or_else(|| {
+        let v = trimmed.parse::<i32>().ok()?;
+        if v < 0 {
+            Some(0)
+        } else {
+            Some(u16::try_from(v).unwrap_or(u16::MAX))
+        }
+    })
+}
+
 fn parse_vec3(raw: &str) -> Option<[f32; 3]> {
     let mut parts = raw.split_whitespace();
     let x = parse_f32_finite(parts.next()?)?;
@@ -865,10 +999,20 @@ module Base
     template vehicle CarNormal
     {
         mechanicType = 1,
+        engineQuality = 70,
+        engineLoudness = 80,
+        engineRepairLevel = 4,
+        gearRatioCount = 4,
+        offRoadEfficiency = 0.9,
+        playerDamageProtection = 1.0,
         mass = 800,
         engineForce = 4000,
         maxSpeed = 90.0,
         seats = 4,
+        wheel FrontLeft {}
+        wheel FrontRight {}
+        wheel RearLeft {}
+        wheel RearRight {}
         template = Trunk/part/TruckBed,
         template = Seat/part/SeatFrontLeft,
         template = Seat/part/SeatFrontRight,
@@ -923,6 +1067,17 @@ module Base
         assert_eq!(car.extents, [0.8901, 0.6484, 2.6044]);
         assert_eq!(car.trunk_capacity, 55);
         assert_eq!(car.gas_tank_capacity, 49.0);
+        assert_eq!(car.mechanic_type, 1);
+        assert_eq!(car.engine_quality, 70);
+        assert_eq!(car.engine_loudness, 80);
+        assert_eq!(car.engine_repair_level, 4);
+        assert_eq!(car.gear_ratio_count, 4);
+        assert_eq!(car.offroad_efficiency, 0.9);
+        assert_eq!(car.player_damage_protection, 1.0);
+        assert!(!car.has_lightbar);
+        assert!(!car.is_burnt);
+        assert!(!car.is_trailer);
+        assert_eq!(car.wheel_count, 4);
         assert_eq!(
             car.passenger_ids,
             vec!["FrontLeft", "FrontRight", "RearLeft", "RearRight"]
@@ -1087,5 +1242,78 @@ module Base {
         assert_eq!(van.passenger_ids, vec!["FrontLeft", "FrontRight"]);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_lightbar_burnt_trailer_and_wheel_physics_fields() {
+        let script = r#"
+module Base {
+    template vehicle lightbar {
+        part lightbar { category = nodisplay, }
+    }
+    vehicle CarLightsPolice {
+        mechanicType = 1,
+        engineQuality = 80,
+        engineLoudness = 100,
+        engineRepairLevel = 5,
+        gearRatioCount = 5,
+        offRoadEfficiency = 1.1,
+        playerDamageProtection = 1.2,
+        engineForce = 4500,
+        template = lightbar,
+        lightbar { soundSiren = VehicleSiren, }
+        wheel FrontLeft {}
+        wheel FrontRight {}
+        wheel RearLeft {}
+        wheel RearRight {}
+    }
+    vehicle Trailer {
+        mechanicType = 1,
+        engineForce = 3600,
+        offRoadEfficiency = 0.8,
+        playerDamageProtection = 0.8,
+        wheel FrontLeft {}
+        wheel FrontRight {}
+    }
+    vehicle PickupBurnt {
+        mass = 500,
+        crawlThroughWheel FrontLeft {}
+        crawlThroughWheel FrontRight {}
+    }
+}
+"#;
+        let catalog = VehicleCatalog::parse_vehicles_str(script).unwrap();
+
+        let police = catalog.get("Base.CarLightsPolice").unwrap();
+        assert!(police.has_lightbar);
+        assert!(!police.is_burnt);
+        assert!(!police.is_trailer);
+        assert_eq!(police.wheel_count, 4);
+        assert_eq!(police.engine_quality, 80);
+        assert_eq!(police.engine_loudness, 100);
+        assert_eq!(police.engine_repair_level, 5);
+        assert_eq!(police.gear_ratio_count, 5);
+        assert_eq!(police.offroad_efficiency, 1.1);
+        assert_eq!(police.player_damage_protection, 1.2);
+
+        let trailer = catalog.get("Base.Trailer").unwrap();
+        assert!(!trailer.has_lightbar);
+        assert!(!trailer.is_burnt);
+        assert!(trailer.is_trailer);
+        assert_eq!(trailer.wheel_count, 2);
+        assert_eq!(trailer.gear_ratio_count, 4);
+        assert_eq!(trailer.offroad_efficiency, 0.8);
+        assert_eq!(trailer.player_damage_protection, 0.8);
+
+        let burnt = catalog.get("Base.PickupBurnt").unwrap();
+        assert!(!burnt.has_lightbar);
+        assert!(burnt.is_burnt);
+        assert!(!burnt.is_trailer);
+        assert_eq!(burnt.wheel_count, 0);
+        assert_eq!(burnt.gear_ratio_count, 0);
+        assert_eq!(burnt.engine_quality, 0);
+        assert_eq!(burnt.engine_loudness, 0);
+        assert_eq!(burnt.offroad_efficiency, 1.0);
+        assert_eq!(burnt.player_damage_protection, 1.0);
     }
 }

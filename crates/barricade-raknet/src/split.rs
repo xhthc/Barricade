@@ -1,7 +1,7 @@
 //! Bounded split-packet reassembler for RakNet 4.x fragmented frames.
 
 use std::collections::{BTreeMap, HashMap};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 
@@ -31,7 +31,7 @@ pub struct SplitStats {
 #[derive(Debug)]
 struct SplitGroup {
     count: u32,
-    created_at: Instant,
+    created_at: Duration,
     order_seq: u64,
     total_bytes: usize,
     fragments: BTreeMap<u32, Bytes>,
@@ -75,11 +75,11 @@ impl SplitReassembler {
     }
 
     /// Expires incomplete split groups older than `split_timeout` relative to `now`.
-    pub fn expire(&mut self, now: Instant) -> usize {
+    pub fn expire(&mut self, now: Duration) -> usize {
         let timeout = self.split_timeout;
         let before = self.groups.len();
         self.groups
-            .retain(|_, group| now.saturating_duration_since(group.created_at) < timeout);
+            .retain(|_, group| now.saturating_sub(group.created_at) < timeout);
         let removed = before.saturating_sub(self.groups.len());
         self.stats.expired = self.stats.expired.saturating_add(removed as u64);
         self.stats.in_flight = self.groups.len();
@@ -91,7 +91,7 @@ impl SplitReassembler {
         &mut self,
         header: SplitHeader,
         payload: Bytes,
-        now: Instant,
+        now: Duration,
     ) -> Result<Option<Bytes>, RakNetError> {
         if header.count == 0 || header.index >= header.count || payload.is_empty() {
             return Err(RakNetError::MalformedPacket);
@@ -213,7 +213,7 @@ mod tests {
     #[test]
     fn reassembles_in_order_and_out_of_order_and_ignores_duplicates() {
         let mut asm = SplitReassembler::new(1024, 4, Duration::from_secs(5));
-        let t0 = Instant::now();
+        let t0 = Duration::ZERO;
 
         // In-order
         assert_eq!(
@@ -258,7 +258,7 @@ mod tests {
     #[test]
     fn rejects_invalid_and_oversized_splits() {
         let mut asm = SplitReassembler::new(16, 4, Duration::from_secs(5));
-        let t0 = Instant::now();
+        let t0 = Duration::ZERO;
 
         assert!(matches!(
             asm.push(hdr(1, 0, 0), Bytes::from_static(b"a"), t0),
@@ -285,7 +285,7 @@ mod tests {
     #[test]
     fn evicts_oldest_on_max_inflight_and_expires_timed_out_groups() {
         let mut asm = SplitReassembler::new(1024, 2, Duration::from_secs(2));
-        let t0 = Instant::now();
+        let t0 = Duration::ZERO;
 
         asm.push(hdr(10, 2, 0), Bytes::from_static(b"a"), t0)
             .unwrap();

@@ -12,7 +12,8 @@ All Barricade measurements below were taken headless on a single Windows worksta
 | Rust toolchain | `rustc 1.101.0 (4fe83d837 2026-12-22)` |
 | Project Zomboid target | Build `42.23.0 bda9fe80f6` (`WorldVersion 253`) |
 | Barricade commit (idle / formats) | `c884cab` (`target/release/barricade-server.exe`: `3.75 MiB` / `3,932,672` bytes) |
-| Barricade commit (2 / 32 / 100-player load) | `e9cc6bc` + `barricade-proxy bench` (`target/release/barricade-server.exe`: `4.29 MiB` / `4,495,360` bytes) |
+| Barricade commit (historical 2 / 32 / 100-player load) | `e9cc6bc` + `barricade-proxy bench` (`target/release/barricade-server.exe`: `4.29 MiB` / `4,495,360` bytes) |
+| Barricade commit (TZ-30C RakNet 4 coalescing A/B) | `fe1a90a` (uncoalesced) vs `feat/neon-tz30c-raknet-coalescing` (coalesced) |
 
 ## Server memory and boot comparison
 
@@ -60,6 +61,28 @@ Each scenario ran `target/release/barricade-server.exe` against the full Build `
 | **32** | 32 / 32 | 29.62 / 34.44 ms | 5,408 / 5,408 (100%) | 9,883.9 / 1,120.1 | 60.73 MiB (`63,684,608 B`) | 64.68 / 64.92 MiB | 14.63% / 0.52% | 0 / 0 / 0 |
 | **100** | 100 / 100 | 110.25 / 155.70 ms | 16,900 / 16,900 (100%) | 84,943.0 / 8,346.1 | 63.96 MiB (`67,063,808 B`) | 68.02 / 68.02 MiB | 110.61% / 3.95% | 0 / 0 / 0 |
 
+### TZ-30C RakNet 4 MTU datagram coalescing A/B (`--release`, apples-to-apples)
+
+Both builds ran on this host with identical `barricade-proxy bench --json` invocations against a fresh temp `--save-dir` (deleted afterward), a temp `max_players = 128` config, full Build `42.23.0` `--game-dir`, `--log-level warn`, and `zombies_enabled = false`. `avg_frames_per_datagram` is `app_frames_rx / data_datagrams_rx` (wire encapsulated frames per `DataDatagram`, excluding `0xC0` ACK and offline datagrams). Every row recorded `100%` admitted clients, `100%` requested chunks (`338`, `5,408`, `16,900`, or `0`), and `0` disconnects, `0` timeouts, and `0` errors.
+
+| Scenario | Build | UDP dg/s | Data dg/s | App frames/s | Avg frames/dg | Join p50 / p95 | Private RAM (peak) | WS / Peak WS | Server CPU (1-core / host) | S->C / C->S MB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `2`p burst (`15 s`) | `fe1a90a` uncoalesced | 136.8 | 120.2 | 120.2 | 1.000 | 2.14 / 2.28 ms | 76.54 MiB | 79.91 / 83.26 MiB | 1.22% / 0.04% | 1.05 / 0.03 |
+| `2`p burst (`15 s`) | Coalesced | 136.7 | 120.2 | 120.2 | 1.000 | 4.63 / 4.87 ms | 76.43 MiB | 79.97 / 83.28 MiB | 1.31% / 0.05% | 1.05 / 0.03 |
+| `32`p burst (`15 s`) | `fe1a90a` uncoalesced | 9,997.5 | 9,733.3 | 9,733.3 | 1.000 | 22.12 / 38.80 ms | 78.75 MiB | 82.73 / 83.59 MiB | 19.80% / 0.71% | 23.24 / 0.49 |
+| `32`p burst (`15 s`) | Coalesced | 9,538.2 | 9,272.4 | 9,725.4 | 1.049 | 32.80 / 45.67 ms | 79.10 MiB | 82.85 / 83.38 MiB | 15.89% / 0.57% | 23.21 / 0.49 |
+| `100`p burst (`15 s`) | `fe1a90a` uncoalesced | 85,542.8 | 84,714.9 | 84,714.9 | 1.000 | 88.74 / 159.28 ms | 79.98 MiB | 84.25 / 84.25 MiB | 151.42% / 5.41% | 118.14 / 2.35 |
+| `100`p burst (`15 s`) | Coalesced | **24,258.8** | **23,433.9** | 84,129.9 | **3.590** | 75.63 / 287.15 ms | 82.82 MiB | 87.08 / 87.08 MiB | **55.25% / 1.97%** | 114.45 / 1.62 |
+| `100`p steady (`15 s`) | `fe1a90a` uncoalesced | 80,470.6 | 79,648.3 | 79,648.3 | 1.000 | 74.14 / 304.15 ms | 80.43 MiB | 84.57 / 84.57 MiB | 134.92% / 4.82% | 79.78 / 1.94 |
+| `100`p steady (`15 s`) | Coalesced | **20,832.8** | **20,007.5** | 81,119.1 | **4.054** | 77.17 / 125.34 ms | 80.60 MiB | 84.67 / 84.67 MiB | **30.19% / 1.08%** | 76.48 / 1.20 |
+
+Summary of measured TZ-30C deltas at 100 co-located players:
+
+- `100p` chunk burst: UDP datagrams dropped `71.6%` (`85,542.8` -> `24,258.8` /s, `3.59` frames/datagram), C->S ACK traffic dropped `30.9%` (`2.35` -> `1.62` MB), and server CPU dropped `63.5%` (`151.42%` -> `55.25%` of one logical core).
+- `100p` steady state: UDP datagrams dropped `74.1%` (`80,470.6` -> `20,832.8` /s, `4.05` frames/datagram), C->S ACK traffic dropped `38.0%` (`1.94` -> `1.20` MB), and server CPU dropped `77.6%` (`134.92%` -> `30.19%` of one logical core) while delivering `81,119.1` vs `79,648.3` app frames/s.
+- Baseline Private RAM is higher than `e9cc6bc` (`76.5–80.4 MiB` vs `59.2–64.0 MiB`) because `fe1a90a` loads additional Build `42.23.0` character, zone, entity, vehicle, outfit, and recipe catalogs at startup.
+- At `2p` and `32p`, frames arrive sparsely enough per peer on localhost that packing density stays near `1.00–1.05` frames/datagram without adding any artificial coalescing sleep.
+
 ### Bottleneck observations and caveats
 
 1. **`O(N^2)` co-located movement fan-out dominates CPU and bandwidth at 100 players:** All 100 bots orbit the same Muldraugh spawn chunk `(10695, 9383)`. At `8 Hz`, `100` clients send `800` movement updates/sec and each update relays to `99` neighbors (`~79,200` S->C reliable frames/sec, `~92%` of the `1,288,485` S->C datagrams and `115.93 MB` transferred over `15.17 s`). Server CPU scales from `0.81%` (2p) to `14.63%` (32p) to `110.61%` of one core (100p across Tokio engine, RakNet transport, and forwarder tasks). Players spread across different towns are filtered by chunk interest (`player_relevant`), whereas stacking more than ~150 co-located players on one tile will saturate the single RakNet UDP loop and `mpsc(4096)` command forwarder well before memory becomes a limit.
@@ -77,6 +100,26 @@ Measured directly on `c884cab` via the ignored local Build `42.23.0` release smo
 | `NativeMapLoader` 13x13 chunk synthesis + `verify_iso_chunk_42_23` | `169` Muldraugh chunks (`23,392` tiles; `314.0 KiB` raw / `315.8 KiB` wire) | **14.08 ms** | `169 / 169` verified, `100.00%` sprites resolved |
 | `NativeMapLoader::load_chunk_rooms` | `169` Muldraugh chunks (`42` chunks with `97` room entries across `12` room types) | **8.93 ms** | 100% exact per-square match |
 | Full item wire roundtrip + 169-chunk loot roll + `world.barricadedb` v4 save/reload (`all_items_muldraugh`) | `5,092 / 5,092` non-`Animal` items (`12–74 B` blobs), `194 / 243` containers (`524` items, `300` types) | **0.32 s** (full test wall time) | `0` errors, `0` NPE traps, `0` re-seeded on reload |
+
+## Comparison vs. Stock Java Build 42.23.0 Dedicated Server (Cold Boot & Idle)
+
+Measured sequentially on this host with [tools/dev/bench-compare.ps1](../tools/dev/bench-compare.ps1) against clean, disposable temporary save/cache directories deleted after each run (`-IdleSecs 30`, no concurrent builds, no players connected). Both servers targeted Project Zomboid Build `42.23.0 bda9fe80f6`.
+
+| Metric | Barricade (`f25eeb1`, Rust `--release`) | Stock Java Dedicated Server (`42.23.0`) | Delta |
+| --- | ---: | ---: | ---: |
+| Cold boot to ready log | **342.2 ms** (`0.342 s`) | 34,322.2 ms (`34.322 s`) | `100.3x` faster |
+| Steady idle `PrivateMemorySize64` (`30 s`) | **73.72 MiB** (`77,303,808 B`) | 464.59 MiB (`487,153,664 B`) | `6.3x` lower (`-84.1%`) |
+| Steady idle `WorkingSet64` (`30 s`) | **77.32 MiB** (`81,076,224 B`) | 4,191.86 MiB (`4,395,483,136 B`)* | `54.2x` lower* |
+| Peak `WorkingSet64` | **82.84 MiB** (`86,859,776 B`) | 4,851.30 MiB (`5,086,961,664 B`)* | `58.6x` lower* |
+| Release binary on disk | **5.79 MiB** (`6,075,904 B`) | n/a (full JRE + server distribution) | n/a |
+
+*\*ZGC caveat on Windows: stock Java launched with `-XX:+UseZGC -Xms2g -Xmx4g -nosteam -servername=benchref` (matching `tools/dev/start-ref-server.ps1`; the stock `StartServer64_nosteam.bat` ships with `-Xms16g -Xmx16g`). ZGC backs the Java heap in shared section mappings and multi-maps heap views into multiple virtual address ranges, which inflates `WorkingSet64` (`4,191.86 MiB`) and keeps part of the `-Xms2g` heap outside `PrivateMemorySize64` (`464.59 MiB`).*
+
+Scope and limits of this comparison:
+
+- Measures **cold startup and 30 s idle footprints only**, not active-player simulation, combat, chunk streaming under WAN loss, or JVM steady-state GC behavior.
+- Barricade boot/RAM on `f25eeb1` (`342.2 ms`, `73.72 MiB` private) is higher than historical `c884cab` (`194 ms`, `58.16 MiB`) because `f25eeb1` loads the Build `42.23.0` character, zone, entity, vehicle, outfit, and recipe catalogs at startup, and `bench-compare.ps1` polls stdout/stderr every `25 ms` from process spawn through `barricade-server listening on UDP`.
+- Java boot (`34.322 s`) ran against a fresh `-cachedir` (`-servername=benchref`), waiting for `"SERVER STARTED"`, then holding `30 s` steady idle before termination and temp cleanup.
 
 ## Pending benchmarks
 
@@ -97,8 +140,10 @@ cargo build --release --locked -p barricade-server -p barricade-proxy
 Run the headless multi-player benchmark against a running `barricade-server`:
 
 ```sh
-./target/release/barricade-proxy bench --target 127.0.0.1:16261 --clients 32 --duration-secs 15 --chunk-burst
+./target/release/barricade-proxy bench --target 127.0.0.1:16261 --clients 32 --duration-secs 15 --chunk-burst --json
 ```
+
+JSON output includes `udp_datagrams_rx`, `data_datagrams_rx`, `app_frames_rx`, and `avg_frames_per_datagram` alongside packet/byte rates and join percentiles.
 
 Measure idle startup and steady memory on Windows PowerShell:
 
@@ -112,6 +157,15 @@ Start-Sleep -Seconds 3
 Get-Process -Id $p.Id | Select-Object ProcessName, PrivateMemorySize64, WorkingSet64, PeakWorkingSet64
 Stop-Process -Id $p.Id
 Remove-Item -Recurse -Force $tmp
+```
+
+Run the side-by-side cold boot and idle benchmark against a local licensed install:
+
+```powershell
+.\tools\dev\bench-compare.ps1 `
+  -GameDir "<path-to-ProjectZomboid>" `
+  -JavaServerDir "<path-to-ProjectZomboidDedicatedServer>" `
+  -IdleSecs 30
 ```
 
 Run the local Build `42.23.0` format and item throughput tests (requires setting `PZ_GAME_DIR`):

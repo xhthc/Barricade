@@ -81,6 +81,10 @@ pub struct BenchReport {
     pub errors: u64,
     pub rx_packets: u64,
     pub tx_packets: u64,
+    pub udp_datagrams_rx: u64,
+    pub data_datagrams_rx: u64,
+    pub app_frames_rx: u64,
+    pub avg_frames_per_datagram: f64,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
 }
@@ -112,6 +116,9 @@ pub async fn run_bench(config: &BenchConfig) -> Result<BenchReport, ProxyError> 
     let mut errors = 0u64;
     let mut rx_packets = 0u64;
     let mut tx_packets = 0u64;
+    let mut udp_datagrams_rx = 0u64;
+    let mut data_datagrams_rx = 0u64;
+    let mut app_frames_rx = 0u64;
     let mut rx_bytes = 0u64;
     let mut tx_bytes = 0u64;
 
@@ -127,6 +134,9 @@ pub async fn run_bench(config: &BenchConfig) -> Result<BenchReport, ProxyError> 
                 errors = errors.saturating_add(outcome.errors);
                 rx_packets = rx_packets.saturating_add(outcome.rx_packets);
                 tx_packets = tx_packets.saturating_add(outcome.tx_packets);
+                udp_datagrams_rx = udp_datagrams_rx.saturating_add(outcome.udp_datagrams_rx);
+                data_datagrams_rx = data_datagrams_rx.saturating_add(outcome.data_datagrams_rx);
+                app_frames_rx = app_frames_rx.saturating_add(outcome.app_frames_rx);
                 rx_bytes = rx_bytes.saturating_add(outcome.rx_bytes);
                 tx_bytes = tx_bytes.saturating_add(outcome.tx_bytes);
             }
@@ -138,6 +148,11 @@ pub async fn run_bench(config: &BenchConfig) -> Result<BenchReport, ProxyError> 
 
     let elapsed_secs = started.elapsed().as_secs_f64().max(1e-6);
     join_latencies_ms.sort_by(f64::total_cmp);
+    let avg_frames_per_datagram = if data_datagrams_rx > 0 {
+        app_frames_rx as f64 / data_datagrams_rx as f64
+    } else {
+        0.0
+    };
 
     Ok(BenchReport {
         target: config.target,
@@ -155,6 +170,10 @@ pub async fn run_bench(config: &BenchConfig) -> Result<BenchReport, ProxyError> 
         errors,
         rx_packets,
         tx_packets,
+        udp_datagrams_rx,
+        data_datagrams_rx,
+        app_frames_rx,
+        avg_frames_per_datagram,
         rx_bytes,
         tx_bytes,
     })
@@ -186,6 +205,24 @@ pub fn format_bench_text(report: &BenchReport) -> String {
         "  tx_packets_per_sec  : {:.1} ({} pkts, {} B)",
         report.tx_packets_per_sec, report.tx_packets, report.tx_bytes
     );
+    let _ = writeln!(
+        out,
+        "  udp_datagrams_rx    : {} ({:.1}/s, {} data datagrams)",
+        report.udp_datagrams_rx,
+        report.udp_datagrams_rx as f64 / report.duration_secs.max(1e-6),
+        report.data_datagrams_rx
+    );
+    let _ = writeln!(
+        out,
+        "  app_frames_rx       : {} ({:.1}/s)",
+        report.app_frames_rx,
+        report.app_frames_rx as f64 / report.duration_secs.max(1e-6)
+    );
+    let _ = writeln!(
+        out,
+        "  avg_frames_per_dg   : {:.2}",
+        report.avg_frames_per_datagram
+    );
     let _ = writeln!(out, "  disconnects         : {}", report.disconnects);
     let _ = writeln!(out, "  timeouts            : {}", report.timeouts);
     let _ = writeln!(out, "  errors              : {}", report.errors);
@@ -210,6 +247,10 @@ pub fn format_bench_json(report: &BenchReport) -> String {
             "  \"tx_packets_per_sec\": {:.2},\n",
             "  \"rx_packets\": {},\n",
             "  \"tx_packets\": {},\n",
+            "  \"udp_datagrams_rx\": {},\n",
+            "  \"data_datagrams_rx\": {},\n",
+            "  \"app_frames_rx\": {},\n",
+            "  \"avg_frames_per_datagram\": {:.3},\n",
             "  \"rx_bytes\": {},\n",
             "  \"tx_bytes\": {},\n",
             "  \"disconnects\": {},\n",
@@ -229,6 +270,10 @@ pub fn format_bench_json(report: &BenchReport) -> String {
         report.tx_packets_per_sec,
         report.rx_packets,
         report.tx_packets,
+        report.udp_datagrams_rx,
+        report.data_datagrams_rx,
+        report.app_frames_rx,
+        report.avg_frames_per_datagram,
         report.rx_bytes,
         report.tx_bytes,
         report.disconnects,
@@ -246,6 +291,9 @@ struct ClientOutcome {
     errors: u64,
     rx_packets: u64,
     tx_packets: u64,
+    udp_datagrams_rx: u64,
+    data_datagrams_rx: u64,
+    app_frames_rx: u64,
     rx_bytes: u64,
     tx_bytes: u64,
 }
@@ -606,6 +654,7 @@ impl BenchClient {
 
     async fn handle_datagram(&mut self, raw: &[u8], config: &BenchConfig) {
         self.outcome.rx_packets = self.outcome.rx_packets.saturating_add(1);
+        self.outcome.udp_datagrams_rx = self.outcome.udp_datagrams_rx.saturating_add(1);
         self.outcome.rx_bytes = self.outcome.rx_bytes.saturating_add(raw.len() as u64);
 
         if raw.first().copied() == Some(ID_NO_FREE_INCOMING_CONNECTIONS) {
@@ -644,8 +693,16 @@ impl BenchClient {
                 self.handle_offline(offline).await;
             }
             DecodedDatagram::Data {
-                sequence, frames, ..
+                sequence,
+                raw_frame_count,
+                frames,
+                ..
             } => {
+                self.outcome.data_datagrams_rx = self.outcome.data_datagrams_rx.saturating_add(1);
+                self.outcome.app_frames_rx = self
+                    .outcome
+                    .app_frames_rx
+                    .saturating_add(raw_frame_count as u64);
                 self.pending_acks.push(sequence);
                 if self.pending_acks.len() >= ACK_FLUSH_THRESHOLD {
                     self.flush_acks().await;
@@ -1210,14 +1267,25 @@ mod tests {
             errors: 0,
             rx_packets: 1800,
             tx_packets: 600,
+            udp_datagrams_rx: 1800,
+            data_datagrams_rx: 1200,
+            app_frames_rx: 3600,
+            avg_frames_per_datagram: 3.0,
             rx_bytes: 500_000,
             tx_bytes: 50_000,
         };
         let json = format_bench_json(&report);
         assert!(json.contains("\"admitted\": 2"));
         assert!(json.contains("\"chunks_received\": 338"));
+        assert!(json.contains("\"udp_datagrams_rx\": 1800"));
+        assert!(json.contains("\"data_datagrams_rx\": 1200"));
+        assert!(json.contains("\"app_frames_rx\": 3600"));
+        assert!(json.contains("\"avg_frames_per_datagram\": 3.000"));
         let text = format_bench_text(&report);
         assert!(text.contains("join_p50_ms"));
         assert!(text.contains("rx_packets_per_sec"));
+        assert!(text.contains("udp_datagrams_rx"));
+        assert!(text.contains("app_frames_rx"));
+        assert!(text.contains("avg_frames_per_dg"));
     }
 }

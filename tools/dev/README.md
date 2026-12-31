@@ -22,6 +22,9 @@ Other common modes:
 # Release build with zombies, Outbreak sandbox preset, and a fresh world
 .\tools\dev\play-barricade.ps1 -Players 2 -Release -Zombies -SandboxPreset Outbreak -ResetWorld
 
+# Single-player admin playtest (release, zombies, Outbreak preset, fresh world)
+.\tools\dev\play-barricade.ps1 -Players 1 -Release -Zombies -SandboxPreset Outbreak -AdminUsers dev1 -ResetWorld
+
 # Wipe only <SandboxDir>\barricade-world\world.barricadedb* and start a fresh Muldraugh world
 .\tools\dev\play-barricade.ps1 -Players 2 -ResetWorld
 ```
@@ -97,8 +100,8 @@ Open separate PowerShell terminals from the repository root:
    Optional overrides:
    ```powershell
    .\tools\dev\start-barricade.ps1 -NoGameDir
-   .\tools\dev\start-barricade.ps1 -Zombies -SandboxPreset Outbreak
-   .\tools\dev\start-barricade.ps1 -SandboxDir "<sandbox-dir>" -Bind 127.0.0.1:16261
+   .\tools\dev\start-barricade.ps1 -Zombies -NoVehicles -SandboxPreset Outbreak
+   .\tools\dev\start-barricade.ps1 -AdminUsers dev1 -SandboxDir "<sandbox-dir>" -Bind 127.0.0.1:16261
    ```
 
 2. **Terminal 2 & Terminal 3 - Launch 2 Clean Vanilla Clients**:
@@ -142,11 +145,14 @@ Open separate PowerShell terminals from the repository root:
 
 | Script | Purpose | Key Parameters |
 | --- | --- | --- |
-| `play-barricade.ps1` | **One-click launcher:** auto-setup sandbox, build & launch `barricade-server` in its own window, wait for UDP bind, and launch 1-2 clean clients | `-Players` (`1` or `2`), `-Port` (`16261`), `-ResetWorld`, `-Release`, `-Zombies`, `-SandboxPreset` (`Apocalypse`, `Extinction`, `Outbreak`, `Rising`, `SixMonthsLater`), `-SandboxDir`, `-LogLevel` |
+| `play-barricade.ps1` | **One-click launcher:** auto-setup sandbox, build & launch `barricade-server` in its own window, wait for UDP bind, and launch 1-2 clean clients | `-Players` (`1` or `2`), `-Port` (`16261`), `-ResetWorld`, `-Release`, `-Zombies`, `-NoVehicles`, `-AdminUsers`, `-SandboxPreset` (`Apocalypse`, `Extinction`, `Outbreak`, `Rising`, `SixMonthsLater`), `-SandboxDir`, `-LogLevel` |
+| `bench-compare.ps1` | Cold boot and steady idle RAM comparison (`barricade-server --release` vs stock Java Dedicated Server) using disposable temp directories | `-GameDir` (`PZ_GAME_DIR`), `-JavaServerDir` (`PZ_SERVER_DIR`), `-IdleSecs` (`30`), `-Port` (`16261`), `-JavaRamGb` (`4`), `-Json` |
 | `setup-clean-pz.ps1` | Detect Steam PZ installs, create isolated sandbox, sanitize client JSON if modded | `-SandboxDir`, `-GameDir`, `-ServerDir`, `-ResetWorld` |
 | `start-ref-server.ps1` | Start clean vanilla Java PZ server (`-nosteam`, localhost, zero mods) | `-SandboxDir`, `-RamGb` (default `4`) |
 | `start-proxy.ps1` | Start `barricade-proxy` relay and record `.barricadecap` files into `<SandboxDir>\captures` | `-Name`, `-SandboxDir`, `-Listen`, `-Upstream`, `-AuxListen`, `-AuxUpstream` |
 | `start-client.ps1` | Start clean windowed PZ client in Slot 1 or 2 (`-nosteam`, isolated `-cachedir`) | `-Slot` (`1` or `2`), `-SandboxDir`, `-DirectConnect` |
-| `start-barricade.ps1` | Run Rust `barricade-server` with auto `--game-dir` from `env.json` | `-Bind`, `-LogLevel`, `-SandboxDir`, `-GameDir`, `-NoGameDir`, `-Zombies`, `-SandboxPreset` |
+| `start-barricade.ps1` | Run Rust `barricade-server` with auto `--game-dir` from `env.json` | `-Bind`, `-LogLevel`, `-SandboxDir`, `-GameDir`, `-NoGameDir`, `-Zombies`, `-NoVehicles`, `-AdminUsers`, `-SandboxPreset` |
 | `inspect-latest.ps1` | Inspect the newest `.barricadecap` capture in `<SandboxDir>\captures` | `-SandboxDir`, `-Timeline`, `-Hex`, `-PacketId` |
 | `diff-captures.ps1` | Compare Reference vs Candidate `.barricadecap` captures via `barricade-proxy diff` | `Reference`, `Candidate`, `-Direction`, `-Limit`, `-Redact` |
+
+Note: `--no-vehicles` landed on `main` (`9754341`); `--admin-users` targets the matching server CLI flag added on the post-`f25eeb1` server branch. Leave `-AdminUsers` empty and `-NoVehicles` unset when running older `f25eeb1` binaries directly.
