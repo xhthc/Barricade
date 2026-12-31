@@ -1,6 +1,6 @@
 # Benchmarks
 
-The [cold boot and idle comparison](#cold-boot-and-idle) covers two servers with no players. The [RakNet 4 A/B runs](#raknet-4-mtu-coalescing) compare two Barricade builds under load. The [WAN simulation](#wan-simulation) checks delivery separately. These measurements belong to the commits listed here; the later gameplay changes on `main` have no equivalent timing run yet.
+The [32-bot runs](#32-bot-soak-and-wan-impairment) measure a running release server under sustained load and simulated network loss. The [RakNet 4 A/B runs](#raknet-4-mtu-coalescing) compare two earlier builds. The [relay test](#wan-simulation) checks channel ordering. The [Java comparison](#cold-boot-and-idle) covers startup and idle only. Each result belongs to the revision shown. The [154-opcode workspace](STATUS.md) has no post-merge timing run yet.
 
 ## Test host
 
@@ -15,6 +15,40 @@ The [cold boot and idle comparison](#cold-boot-and-idle) covers two servers with
 | Barricade commit (historical 2 / 32 / 100-player load) | `e9cc6bc` + `barricade-proxy bench` (`target/release/barricade-server.exe`: `4.29 MiB` / `4,495,360` bytes) |
 | Barricade commits (TZ-30C RakNet 4 A/B) | `fe1a90a` (coalescing off) and `f25eeb1` (on) |
 | Barricade commit (TZ-30D cold boot and idle) | `f25eeb1` (`--release`, `5.79 MiB`) |
+
+## 32-bot soak and WAN impairment
+
+TZ-35B (`26eba97`) ran `barricade-server` and `barricade-proxy bench` in `--release` on localhost with Build `42.23.0` data. Each run used a fresh save and 32 headless RakNet clients requesting 169 chunks each. The WAN run injected loss and jitter at the client in both directions. No retail client or external network was involved.
+
+| Workload | Admitted | Chunks received | Join p50 / p95 | Average CPU, one logical core | Disconnects / timeouts / errors |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 60 s soak, 10 s samples | 32/32 | 5,408/5,408 | 30.18 / 43.62 ms | 10.04% | 0 / 0 / 0 |
+| 15 s WAN, 5 s samples | 32/32 | 5,408/5,408 | 1,527.94 / 2,102.36 ms | 31.24% | 0 / 0 / 0 |
+
+### Private memory during the 60-second soak
+
+| Elapsed (s) | Private memory (MiB) | Working set (MiB) | Interval CPU (%) |
+| ---: | ---: | ---: | ---: |
+| 0.000 | 83.828 | 86.875 | 0.00 |
+| 10.353 | 88.012 | 92.105 | 23.85 |
+| 20.356 | 88.043 | 92.141 | 5.94 |
+| 30.358 | 87.848 | 92.020 | 6.40 |
+| 40.362 | 87.848 | 92.023 | 6.25 |
+| 50.355 | 87.848 | 92.023 | 6.88 |
+| 60.365 | 88.375 | 92.660 | 10.46 |
+
+Private memory held at **87.848 MiB** at the three samples from 30.4 to 50.4 s (+0.000 MiB drift). From the pre-join sample through autosave and disconnect processing, the increase was +4.547 MiB. The one-hour test remains pending.
+
+### WAN loss and jitter
+
+The [proxy](../crates/barricade-proxy/src/bench/impairment.rs) applied a 5% drop probability and 0–40 ms jitter independently to outgoing (TX) and incoming (RX) UDP traffic. The 15 s workload took 17.877 s including admission.
+
+| Client-side counter | TX | RX | Total |
+| --- | ---: | ---: | ---: |
+| Dropped datagrams | 2,587 | 8,074 | 10,661 |
+| Jitter-delayed datagrams | 48,639 | 150,369 | 199,008 |
+
+All 32 clients joined and received 100% of the requested chunks despite the drops. These counters measure injected loss and delay. They do not track retransmission of each dropped datagram. The [separate relay test](#wan-simulation) checks reliable and unreliable delivery per channel.
 
 ## Historical boot and load results
 
@@ -139,6 +173,17 @@ Build the release server and benchmark driver binaries:
 
 ```sh
 cargo build --release --locked -p barricade-server -p barricade-proxy
+```
+
+For the soak and WAN runs, start the server with a fresh `--save-dir` for each run. Allow at least 32 clients. Run one of these commands in a second terminal, then stop the server before switching workloads:
+
+```sh
+./target/release/barricade-server --bind 127.0.0.1:16261 --game-dir "<path-to-ProjectZomboid>" --save-dir "<fresh-save-dir>" --log-level warn
+```
+
+```sh
+./target/release/barricade-proxy bench --target 127.0.0.1:16261 --clients 32 --chunk-burst --duration-secs 60 --sample-interval-secs 10 --json
+./target/release/barricade-proxy bench --target 127.0.0.1:16261 --clients 32 --chunk-burst --duration-secs 15 --sample-interval-secs 5 --wan-loss-pct 5 --wan-jitter-ms 40 --json
 ```
 
 For the A/B workload, run each release server on `127.0.0.1:16261` with the full `--game-dir`, a fresh `--save-dir`, `--log-level warn`, zombies off and a `--config` file containing `max_players = 128`. Use the same benchmark driver for both servers. In a separate terminal, repeat the burst command for 2, 32 and 100 clients. Omit `--chunk-burst` for the 100-client steady run.

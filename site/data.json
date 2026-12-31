@@ -1,5 +1,5 @@
 {
-  "coverage": { "registered": 128, "total": 306, "actions": 52, "ordinary": 571, "native": 44, "unsafe": 0, "cycles": 0, "korsai": 350, "deslop": 30 },
+  "coverage": { "registered": 154, "total": 306, "actions": 53, "ordinary": 621, "native": 47, "unsafe": 0, "cycles": 0, "korsai": 347, "deslop": 30 },
   "benchmarks": {
     "commit": "f25eeb1",
     "bootMs": [342.2, 34322.2],
@@ -37,6 +37,11 @@
         "sent": [79.78, 76.48], "received": [1.94, 1.20]
       }
     ],
+    "runs32": {
+      "commit": "26eba97", "clients": 32, "admitted": 32, "requested": 5408, "received": 5408,
+      "soak": { "seconds": 60, "privateMiB": 87.848, "from": 30.4, "to": 50.4, "driftMiB": 0, "totalDeltaMiB": 4.547, "avgCpu": 10.04 },
+      "wan": { "seconds": 15, "lossPercent": 5, "jitterMs": 40, "dropped": 10661, "delayed": 199008 }
+    },
     "reliable": 240,
     "lossPercent": 10.1,
     "errors": 0
@@ -70,6 +75,25 @@
       ]
     },
     {
+      "title": ["Safehouses", "Убежища"],
+      "checks": [
+        ["e2e", "Residential claims (0x0117..0x011E, 0x0120) require allowed room types. The server blocks trespassing and unauthorized looting. SFH1 preserves ownership and membership.", "Для убежища в жилом доме (0x0117..0x011E, 0x0120) сервер сверяет комнаты со списком разрешённых. Посторонним нельзя входить и забирать вещи. В SFH1 хранятся владелец и список жильцов."],
+        ["planned", "Add admin safezones (0x011F) and the War state machine.", "Добавить зоны администратора (0x011F) и правила режима War."]
+      ]
+    },
+    {
+      "title": ["Factions", "Фракции"],
+      "checks": [
+        ["e2e", "Factions (0x00F5..0x00FE) support invitations, tags, colors, private chat and PvP preferences. FAC1 restores faction state after restart.", "У фракций (0x00F5..0x00FE) есть приглашения, тег, цвет, закрытый чат и настройки PvP. После перезапуска сервер восстанавливает фракции из FAC1."]
+      ]
+    },
+    {
+      "title": ["Trading", "Обмен"],
+      "checks": [
+        ["e2e", "Two-phase trades (0x0105..0x010A) swap items atomically after both players confirm. Cancellation or disconnect before commit releases both offers. The server rejects nonempty bags.", "Обмен (0x0105..0x010A) идёт в два этапа. После подтверждения с обеих сторон сервер меняет владельцев вещей за одну операцию. При отмене или обрыве связи до завершения обмена сервер снимает оба резерва. Сумки с содержимым обменять нельзя."]
+      ]
+    },
+    {
       "title": ["Zombies", "Зомби"],
       "checks": [
         ["live", "Players encountered clothed zombies in town and zombies on the rural highway.", "Игроки встретили одетых зомби в городе и заметили зомби на загородном шоссе."],
@@ -83,6 +107,21 @@
         ["live", "Players survived multiple bites and scratches with bleeding. Bandaging showed a progress bar and a Bandaged status. Death opened the 0x0016 summary.", "Персонаж пережил несколько укусов и царапин с кровотечением. При перевязке появилась полоса прогресса, затем статус «Перевязано». После смерти открылся экран итогов 0x0016."],
         ["e2e", "Tests covered eight firearm actions, empty shots (0x00AE), Knox infection and reanimation.", "В тестах проверили восемь действий с оружием, щелчок без патрона (0x00AE), инфекцию Нокс и превращение погибшего в зомби."],
         ["e2e", "Both clients received 3D bandage data (0x0011). Scratches healed. Seven ISFitnessAction exercises use server checks and XP updates (0x00AC).", "Оба клиента получили данные для объёмной повязки (0x0011). Царапины зажили. Сервер проверяет семь упражнений ISFitnessAction и начисляет опыт (0x00AC)."]
+      ]
+    },
+    {
+      "title": ["Characters", "Персонажи"],
+      "checks": [
+        ["e2e", "The server reads occupations and traits from CharacterCatalog and saves them in CHR1. Transfer time: Dextrous 0.5×, All Thumbs 2×. Organized increased capacity. FastLearner boosted foraging XP.", "Сервер читает профессии и черты из CharacterCatalog и сохраняет их в CHR1. Dextrous вдвое сокращает время переноса, All Thumbs удваивает его. С Organized в сумку поместилось больше вещей, с FastLearner персонаж получил больше опыта за находку."],
+        ["e2e", "A calorie deficit reduced weight. In cold rain, the character wearing a jacket stayed warmer and drier. The server uses a simplified heat balance. The stock game models 17 thermal nodes.", "При нехватке калорий персонаж терял вес. Под холодным дождём персонаж в куртке промок меньше, а температура тела у него была выше. Сервер упрощённо рассчитывает тепловой баланс. В игре модель учитывает 17 узлов."],
+        ["planned", "Test the existing capacity penalty for Disorganized and injury rolls for Thick Skinned and Thin Skinned over UDP.", "Проверить по UDP, как Disorganized снижает вместимость, а Thick Skinned и Thin Skinned меняют риск травмы."]
+      ]
+    },
+    {
+      "title": ["Construction", "Строительство"],
+      "checks": [
+        ["e2e", "BuildAction (0x007B) checked EntityBuildCatalog and consumed materials. Zombies destroyed a LogWall. ISMoveablesAction (0x007A) moved furniture, and 0x007E removed the placed item from inventory. BLD1 preserved the changes.", "BuildAction (0x007B) сверил рецепт с EntityBuildCatalog и списал материалы. Зомби разрушили стену LogWall. Мебель перенесли через ISMoveablesAction (0x007A). При установке пакет 0x007E убрал предмет из инвентаря. Изменения сохранились в BLD1."],
+        ["planned", "Initialize water storage in rain collectors and support multi-tile furniture.", "Добавить хранение воды в дождевых бочках и перенос мебели, которая занимает несколько клеток."]
       ]
     },
     {
@@ -119,7 +158,6 @@
       "title": ["Roadmap", "Планы"],
       "checks": [
         ["planned", "Verify live Steam tickets with the SteamGameServer SDK (issue #1).", "Подключить проверку билетов Steam через SteamGameServer SDK (задача № 1)."],
-        ["planned", "Add safehouses and factions.", "Добавить убежища и фракции."],
         ["planned", "Simulate farming and animals.", "Реализовать выращивание растений и поведение животных."],
         ["planned", "Support server-side Lua mods through mlua.", "Поддержать серверные моды на Lua через mlua."]
       ]

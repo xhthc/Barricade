@@ -2,7 +2,9 @@
 
 Independent interoperability documentation for Project Zomboid Build `42.23.0` (`WorldVersion 253`); no game source or assets included.
 
-**Barricade coverage (`bda9fe80f6`):** [128 / 306 top-level opcodes](../../crates/barricade-protocol/src/registry.rs). The count excludes two RakVoice negotiation frames (`0x2C`, `0x2D`) and nested targets `0x0099..=0x009E` inside `0x0098`. Typed `NetTimedAction` handlers cover 52 actions. See [verification status](../STATUS.md) for tested behavior.
+**Barricade coverage (`bda9fe80f6`):** [154 / 306 top-level opcodes](../../crates/barricade-protocol/src/registry.rs) (50.3%). The count excludes two RakVoice negotiation frames (`0x2C`, `0x2D`) and nested targets `0x0099..=0x009E` inside `0x0098`. Typed `NetTimedAction` handlers cover 53 actions. See [verification status](../STATUS.md) for tested behavior.
+
+TZ-35A adds 26 registry entries: factions (`0x00F5..0x00FE`), trading (`0x0105..0x010A`), residential safehouses (`0x0117..0x011E` and `0x0120`) and `BuildAction` (`0x007B`). `0x011F SafezoneClaim` and the War state machine remain unsupported. `ISMoveablesAction` travels inside `0x007A NetTimedAction`. Placement consumes the item through `0x007E RemoveInventoryItemFromContainer`. The [UDP tests](../STATUS.md#multiplayer-construction-and-characters) cover these paths. `SFH1`, `FAC1`, `BLD1` and `CHR1` are [save tags](../ARCHITECTURE.md#persistence).
 
 This reference covers the wire protocol, map and chunk serialization, player replication, inventory codecs, zombie and combat synchronization, vehicles, utilities, farming, animals, and `GameEntity` components used by Build `42.23.0` clients and dedicated servers.
 

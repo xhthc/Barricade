@@ -1,6 +1,6 @@
 # Known issues and open work
 
-`main` at `2fbaa26` targets Project Zomboid `42.23.0 bda9fe80f6`, `WorldVersion 253`. The [registry](protocol/README.md) covers `128 / 306` top-level opcodes, plus two RakVoice frames and nested `0x0099..=0x009E` targets. `NetTimedAction` supports 52 named actions. [Verification log](STATUS.md) · [Roadmap](ROADMAP.md) · [Architecture](ARCHITECTURE.md)
+The v0.3 workspace at `8360100` targets Project Zomboid `42.23.0 bda9fe80f6`, `WorldVersion 253`. The [registry](protocol/README.md) covers `154 / 306` top-level opcodes (50.3%). Two RakVoice frames and nested `0x0099..=0x009E` targets count separately. `NetTimedAction` supports 53 named actions. [Verification log](STATUS.md) · [Roadmap](ROADMAP.md) · [Architecture](ARCHITECTURE.md)
 
 ## GitHub issues
 
@@ -24,6 +24,8 @@ The last stock-client session ran on `149b428`. The fixes in `758971f` have head
 
 | Area | Evidence | Next client check |
 | --- | --- | --- |
+| Safehouses, factions and trades | `[E2E-VERIFIED]` Residential permissions, faction chat and PvP preferences, atomic swaps and rollback before commit. | Check invite dialogs, private chat, forbidden entry and looting. Interrupt a trade and compare both inventories after reconnect. |
+| Construction and characters | `[E2E-VERIFIED]` Material use, zombie destruction of `LogWall`, furniture placement, transfer time, capacity, XP, weight and clothing effects. | Check placement after restart, trait selection, transfer timers and cold-rain readings in a stock client. |
 | Sheriff Chevalier Nyala | `[LIVE-VERIFIED]` Fourth gear, night headlights and taillights, 41 parts in Mechanics. `[E2E-VERIFIED]` Installed capacities, fuel quantities, repeated door commands and seat cargo. | Compare the gauge and cargo UI with the saved quantities. Test access from both clients. Sheriff door scripts specify sounds without a swinging panel animation. |
 | Sound and lighting | `[E2E-VERIFIED]` Horn, lightbar, siren, `WorldSound` and saved modes. `[UNIT-VERIFIED]` Five active class-29 streetlight records match the reference. The launcher sets Slot 1 volume to 10 and mutes Slot 2 by default. | Listen for FMOD playback on Slot 1, check siren and lightbar transitions, and inspect streetlights at night with grid power. |
 | Zombies and injuries | `[LIVE-VERIFIED]` Clothed zombies and lootable corpses, multi-part wounds, bleeding, bandaging and death. `[E2E-VERIFIED]` Stacked bodies, armor, wound timers, 3D bandage data, dirty dressings, infection and reanimation. | Rejoin after looting several bodies on one square. Compare their clothes and positions. Check bandage appearance and healing on both clients. |
@@ -37,10 +39,16 @@ The last stock-client session ran on `149b428`. The fixes in `758971f` have head
 
 [#13 closed](https://github.com/xhthc/Barricade/issues/13) after per-peer queues and RakNet 4 MTU coalescing. With 100 co-located bots on localhost for 15 seconds, `f25eeb1` used 30.19% of one logical core for movement and 55.25% with 16,900/16,900 chunks. Burst join p95 increased from 159.28 to 287.15 ms. The loss test ran separately. The [benchmarks](BENCHMARKS.md) still lack a one-hour 32-bot soak, 100 bots with zombies and WAN impairment together, and a Java run with active players.
 
-The six crates have 0 `unsafe` blocks and 0 module cycles. `korsai` has 350 baseline entries, including five `panic-reachable-from-pub` findings, with 0 new findings and 0 notes. `deslop-please` reports `ok`: 30 allowed entries (3 `field-leak`, 27 `time-in-test`), 0 `long-file` and 0 `wide-directory`. The [test suite](../CONTRIBUTING.md) covers 571 offline and 44 native cases, 615 total.
+The [32-bot release runs](BENCHMARKS.md#32-bot-soak-and-wan-impairment) on `26eba97` delivered all 5,408 chunks in each run. The 87.848 MiB plateau covers three samples from 30.4 to 50.4 s of the 60 s soak. Private memory grew by 4.547 MiB across the full run. The WAN test used 5% loss and up to 40 ms jitter each way on localhost. It does not measure internet performance.
+
+The six crates have 0 `unsafe` blocks and 0 crate or module cycles. `korsai` has 347 baseline entries, including five `panic-reachable-from-pub` findings, with 0 new findings and 0 notes. `deslop-please` reports `ok`: 30 allowed entries (3 `field-leak`, 27 `time-in-test`), 0 `long-file` and 0 `wide-directory`. The [test suite](../CONTRIBUTING.md) covers 621 offline and 47 native cases, 668 total.
 
 ## P3: gameplay gaps
 
+- [TZ-35A](STATUS.md#multiplayer-construction-and-characters) covers residential claims (`SFH1`). Admin safezones (`0x011F`), War and a full regional spawnpoint check remain open. Factions (`FAC1`) use default creation settings. Two-phase trades reject nonempty bags.
+- Building and moving furniture (`BLD1`) cover single tiles. The server rejects rain collectors before consuming materials because it cannot initialize their fluid state. Multi-tile furniture and functional built doors and containers remain open.
+- `CharacterCatalog` supplies occupations and traits. `CHR1` stores profile and thermal state. Temperature follows a simplified heat balance; the full 17-node model remains open. Carrying comfort is not a hard weight cap.
+- `[UNIT-VERIFIED]` `RadioCatalog` reads 19 channels and `FluidCatalog` reads 61 fluids. Parser tests do not establish radio playback, broadcast XP awards or fluid mixing.
 - The catalog includes `Base.Animal`, but the item codec excludes it. `0x012D`/`0x012E` workstation replication, general `FluidContainer` mixing and `Durability` components remain open. Parsing 965 recipes and 219 build entities does not establish that they all run.
 - Vehicle towing, crash damage, full key handling and passenger movement between seats need more work. The server validates driver updates without simulating full suspension or collisions.
-- Farming, trapping, livestock, full fishing simulation, safehouses, factions, trading, RCON, Workshop mod loading and `mlua` plugins remain on the [roadmap](ROADMAP.md).
+- Farming, trapping, livestock, full fishing simulation, RCON, Workshop mod loading and `mlua` plugins remain on the [roadmap](ROADMAP.md).

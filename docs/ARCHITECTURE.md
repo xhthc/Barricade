@@ -39,7 +39,7 @@ barricade-server   runtime/engine.rs: tick, limits and dispatch
 
 World loading and file writes use the blocking pool. Account workers check the stock client credential against `accounts.barricadedb` using 100,000 rounds of PBKDF2-HMAC-SHA256. `Open`, `AutoCreate` and `Whitelist` govern enrollment. `--admin-users` can promote a named, credential-verified account. Guests cannot receive that role. The server checks optional `0x0000` checksum pins during bootstrap and gates commands by role (`0x0130`). See [local administrator setup](../SECURITY.md#local-administrators).
 
-The [packet registry](../crates/barricade-protocol/src/registry.rs) validates direction, session stage and payload bounds. It registers `128 / 306` top-level `0x86` opcodes. RakVoice `0x2C`/`0x2D` and combat targets `0x0099..=0x009E` inside `0x0098` are outside that count. `strict_unknown_packets` defaults to `false`: the server logs unknown opcodes without dispatching them. The default packet limit is 512 per second per peer, with a burst of 512 and disconnect after 20 strikes.
+The [packet registry](../crates/barricade-protocol/src/registry.rs) validates direction, session stage and payload bounds. It registers `154 / 306` top-level `0x86` opcodes (50.3%). RakVoice `0x2C`/`0x2D` and combat targets `0x0099..=0x009E` inside `0x0098` are outside that count. `strict_unknown_packets` defaults to `false`: the server logs unknown opcodes without dispatching them. The default packet limit is 512 per second per peer, with a burst of 512 and disconnect after 20 strikes.
 
 ### Sessions and delivery
 
@@ -48,6 +48,8 @@ The [packet registry](../crates/barricade-protocol/src/registry.rs) validates di
 [Direct delivery](../crates/barricade-server/src/runtime/engine/direct.rs) uses a bounded FIFO per peer. [RakNet sessions](../crates/barricade-raknet/src/server/session.rs) pack frames for one peer up to the negotiated MTU. `ReliableOrdered` and sequenced traffic have separate tracking. An ACK covers a datagram; retries carry only reliable frames. The [socket loop](../crates/barricade-raknet/src/server.rs) rotates between peers so chunk bursts cannot monopolize a flush. Game traffic uses channels `0..14`.
 
 Spatial subscriptions limit recipients. With 100 bots in one area each movement still has up to 99 recipients. Coalescing reduced datagrams per second from 80,470.6 to 20,832.8 in the 15-second steady run. See the [A/B measurements and limits](BENCHMARKS.md).
+
+The [benchmark client](../crates/barricade-proxy/src/bench) injects loss and jitter independently on transmit and receive. Each bot has a deterministic schedule and bounded delay queues. `--sample-interval-secs` enables process sampling for the [32-bot soak and WAN tests](BENCHMARKS.md#32-bot-soak-and-wan-impairment). The server uses its normal transport in both runs.
 
 ## World coordinates and chunks
 
@@ -68,6 +70,8 @@ These are parser results. The server uses selected entries for gameplay; a catal
 | `CraftRecipeCatalog`, `EntityBuildCatalog` | 965 recipes and 219 `BuildRecipe` entities |
 | `VehicleCatalog`, `VehicleZoneDistributions` | 241 vehicles and 55 distribution tables |
 | `CharacterCatalog` | 25 occupations, 97 traits, 24 skillbook series and 35 perks |
+| `RadioCatalog` | 18 static channels plus dynamic AEBS (`EMRG-711984`), 1,123 broadcasts and 13,166 lines. Life and Living TV has 61 broadcasts, 25 with XP or recipe codes. |
+| `FluidCatalog` | 61 fluids, RGB values for 61/61, 10 poisonous and 20 alcoholic |
 | `MapZoneCatalog` | 37,316 Muldraugh zones including 9,686 parking stalls |
 | `SandboxOptions` | 269/269 settings and five presets. Overrides apply in order: `SandboxVars.lua`, `sandbox.toml`, then `[sandbox]` in the server config. |
 
@@ -75,7 +79,18 @@ These are parser results. The server uses selected entries for gameplay; a catal
 
 The default clock runs at 20 Hz. `0x0078` reserves and revalidates batches of up to 64 items. It checks ownership, reach, bag ancestry and capacity for player bags (`0x08`, eight levels), corpses (`0x01`), direct vehicle parts (`0x06`) and bags inside parts (`0x05`). Cancellation and disconnect release reservations.
 
-The [action codecs](../crates/barricade-protocol/src/packets/actions) support 52 named `NetTimedAction` requests (`0x007A`). `handler/house_actions/` covers curtains, barricades, tree chopping and survival. `handler/player_actions/` validates firearms, crafting, oven heat, treatment and fitness. The 3D bandage projection uses `0x0011`; exercise XP uses `0x00AC`. Foraging (`0x001E..0x0020`) checks the shared pool before granting an item and XP.
+The [packet codecs](../crates/barricade-protocol/src/packets) support 53 named `NetTimedAction` requests (`0x007A`). `handler/house_actions/` covers curtains, barricades, tree chopping and survival. `handler/player_actions/` validates firearms, crafting, oven heat, treatment and fitness. The 3D bandage projection uses `0x0011`; exercise XP uses `0x00AC`. Foraging (`0x001E..0x0020`) checks the shared pool before granting an item and XP.
+
+### Player and world state
+
+The [UDP scenarios](STATUS.md#multiplayer-construction-and-characters) cover selected paths through these systems.
+
+- Safehouse claims (`0x0117..0x011E`, `0x0120`) use map bounds and a residential room allowlist. The server checks membership on entry, container access and transfer commit. Factions (`0x00F5..0x00FE`) bind invites, tags, colors, private chat and PvP preferences to authenticated players.
+- [Trade offers](../crates/barricade-server/src/handler/player_actions/trading.rs) (`0x0105..0x010A`) reserve direct inventory items. Changes clear both seals. After both players seal, either can finalize. The server checks session generations, reach and ownership and encodes both sets of updates before the atomic swap. Cancel or disconnect releases reservations. Nonempty bags fail validation.
+- [Construction](../crates/barricade-server/src/handler/house_actions/construction.rs) uses `0x007B BuildAction` and `EntityBuildCatalog` for recipe, skill and material checks. Zombies can destroy a built `LogWall`. `ISMoveablesAction` uses `0x007A` for single-tile pickup and placement; `0x007E` removes the consumed inventory item. The server rejects recipes requiring rain collector fluid state.
+- [Character state](../crates/barricade-server/src/world/survival.rs) uses `CharacterCatalog` to validate occupations and traits. Dextrous and All Thumbs scale transfer time by 0.5× and 2×. Organized and Disorganized affect capacity, `FastLearner` affects XP, and Thick Skinned and Thin Skinned affect injury avoidance. The server tracks calories, weight, wetness and clothing insulation. The cold-rain test compares two outfits under a simplified heat model.
+
+### Zombies and vehicles
 
 `--zombies` enables the [population director](../crates/barricade-server/src/simulation/population/mod.rs). It tracks virtual counts by cell, chunk and room, brings nearby zombies into the active set (default cap 512) and updates migration and respawn. Each active zombie has at most one client owner. Combat checks equipment, range, ammo, cooldown and PvP policy. `0x00B4 WorldSound` supplies hearing events. Virtual counts do not preserve individual health and outfits.
 
@@ -95,9 +110,12 @@ The [snapshot reader](../crates/barricade-server/src/world/snapshot.rs) accepts 
 | `W3LF`, `COOK` | Generators, firearm state, infection and cooking |
 | `VEH6` | Vehicles, cargo references, fuel, doors, windows, keys, siren and lightbar modes. The reader also accepts `VEH4` and `VEH5`. Occupants and driver authority are transient. |
 | `ZPOP`, `FOR1` | Virtual population and foraging depletion/refill state |
+| `SFH1`, `FAC1` | Residential claims, membership, factions and preferences |
+| `BLD1` | Built structures, removed objects and moved furniture |
+| `CHR1` | Optional suffix in the survival record: occupation, traits, perk boosts, weight, temperature, wetness and cold symptoms |
 
 Back up the save directory before changing versions. Older binaries cannot read newer blocks even when the file header still says v5. Account verifiers, roles and bans live separately in `accounts.barricadedb`.
 
 ## Verification baseline
 
-`615` tests passed across 31 binaries: `571` offline, `44` serial native `#[ignore]` checks with `PZ_GAME_DIR` and `BARRICADE_SANDBOX_DIR`. All six crates have 0 `unsafe` blocks and 0 module cycles. `korsai`: 350 baselined, 0 new, 0 notes. `deslop-please`: 30 allowed, `ok`, 0 `long-file` and 0 `wide-directory`. See [commands](../CONTRIBUTING.md) and [remaining authority checks](KNOWN_ISSUES.md).
+`668` tests passed across 32 binaries: `621` offline, `47` serial native `#[ignore]` checks with `PZ_GAME_DIR` and `BARRICADE_SANDBOX_DIR`. All six crates have 0 `unsafe` blocks and 0 crate or module cycles. `korsai`: 347 baselined, 0 new, 0 notes. `deslop-please`: 30 allowed, `ok`, 0 `long-file` and 0 `wide-directory`. See [commands](../CONTRIBUTING.md) and [remaining authority checks](KNOWN_ISSUES.md).

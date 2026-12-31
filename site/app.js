@@ -85,8 +85,9 @@ function telemetry(b) {
   $('#udp').replaceChildren(number(steady.udp[1], 1), drop(steady.udp));
   $('#memory').replaceChildren(`${number(steady.private[1], 1)}–${number(burst.private[1], 1)}`, node('small', text('MiB', 'МиБ')));
   $('#errors').textContent = `${b.errors} ${text('errors', 'ошибок')}`;
-  $('#loss').textContent = text(`WAN test · ${number(b.lossPercent, 1)}% loss`, `Тест WAN · потери ${number(b.lossPercent, 1)}%`);
-  $('#reliable').textContent = `${b.reliable}/${b.reliable} ${text('reliable', 'доставлено')}`;
+  const {clients, received, requested, wan} = b.runs32;
+  $('#loss').textContent = text(`WAN · ${clients} bots · ${wan.lossPercent}% loss`, `WAN · ${clients} бота · потери ${wan.lossPercent}%`);
+  $('#reliable').textContent = `${received}/${requested} ${text('chunks', 'чанков')}`;
 
   // The plot connects measured burst runs only. X is player count, Y is % of one logical core.
   all('.chart g').forEach((group, i) => {
@@ -196,6 +197,20 @@ function loadComparison(b) {
     `All clients joined. Both builds delivered every requested chunk (${counts}, in scenario order). No disconnects, timeouts or errors. At 100 players, burst join p95 rose from ${before} to ${after} ms.`,
     `В обеих сборках все клиенты подключились и получили все запрошенные чанки (${counts} по порядку сценариев). Разрывов связи, тайм-аутов и ошибок не было. При загрузке чанков для 100 игроков время входа по p95 выросло со ${before} до ${after} мс.`
   );
+  const {commit, clients, admitted, received, requested, soak, wan} = b.runs32;
+  const delivered = `${number(received)}/${number(requested)}`;
+  $('#runs32').textContent = text(
+    `In both localhost runs on ${commit} (--release), ${admitted}/${clients} bots joined and received ${delivered} chunks. No disconnects, timeouts or errors.`,
+    `В обоих прогонах на ${commit} (--release, localhost) подключились ${admitted}/${clients} бота и получили ${delivered} чанков. Разрывов связи, тайм-аутов и ошибок не было.`
+  );
+  $('#soak').textContent = text(
+    `${soak.seconds} s soak. Private memory held at ${number(soak.privateMiB, 3)} MiB across three samples from ${number(soak.from, 1)} to ${number(soak.to, 1)} s (+${number(soak.driftMiB, 3)} MiB drift). The full run added ${number(soak.totalDeltaMiB, 3)} MiB. CPU averaged ${number(soak.avgCpu, 2)}% of one logical core.`,
+    `За ${soak.seconds} с частная память выросла на ${number(soak.totalDeltaMiB, 3)} МиБ. В трёх замерах с ${number(soak.from, 1)} до ${number(soak.to, 1)} с она оставалась на отметке ${number(soak.privateMiB, 3)} МиБ (изменение +${number(soak.driftMiB, 3)} МиБ). Средняя нагрузка на CPU составила ${number(soak.avgCpu, 2)}% одного логического ядра.`
+  );
+  $('#impairment').textContent = text(
+    `${wan.seconds} s WAN test. With ${wan.lossPercent}% loss and 0–${wan.jitterMs} ms jitter in each direction, the proxy dropped ${number(wan.dropped)} UDP datagrams and delayed ${number(wan.delayed)}. All requested chunks arrived.`,
+    `В тесте WAN на ${wan.seconds} с задали ${wan.lossPercent}% потерь и задержку от 0 до ${wan.jitterMs} мс в каждом направлении. Прокси отбросил ${number(wan.dropped)} датаграмму UDP и задержал ещё ${number(wan.delayed)}. Все запрошенные чанки дошли до клиентов.`
+  );
   $('#wan').textContent = text(
     `The relay reordered bursts and dropped 15 of 149 datagrams (${number(b.lossPercent, 1)}%, 10% target). Four reliable channels delivered ${b.reliable}/${b.reliable} messages in order per channel with no duplicate deliveries. The unreliable channel had no retransmits. A companion test confirmed in_flight == 0 after ACKs.`,
     `Ретранслятор менял порядок пакетов в группах и отбросил 15 из 149 датаграмм (${number(b.lossPercent, 1)}% при заданных 10%). На четырёх каналах с гарантией доставки все ${b.reliable} из ${b.reliable} сообщений пришли по порядку внутри каждого канала, без дубликатов. На пятом канале без гарантии доставки повторных отправок не было. Отдельный тест подтвердил in_flight == 0 после обработки подтверждений.`
@@ -237,17 +252,18 @@ function translate(next) {
   if (!data) return;
   const c = data.coverage;
   const tests = c.ordinary + c.native;
+  const percent = number(100 * c.registered / c.total, 1);
   $('#spec').textContent = text(
     `RakNet 4 · ${c.registered}/${c.total} opcodes · ${c.actions} actions · ${tests} tests · ${c.unsafe} unsafe`,
     `RakNet 4 · коды операций: ${c.registered}/${c.total} · ${c.actions} действия · ${tests} тестов · ${c.unsafe} unsafe`
   );
   $('#checks').textContent = text(
-    `${tests}/${tests} tests passed · ${c.unsafe} unsafe blocks · ${c.cycles} module cycles`,
-    `Тесты: ${tests}/${tests} · блоков unsafe: ${c.unsafe} · циклов в модулях: ${c.cycles}`
+    `${tests}/${tests} tests passed · ${c.unsafe} unsafe blocks · ${c.cycles} crate cycles`,
+    `Тесты: ${tests}/${tests} · блоков unsafe: ${c.unsafe} · циклов между крейтами: ${c.cycles}`
   );
   $('#coverage').textContent = text(
-    `Build 42.23.0 bda9fe80f6, WorldVersion 253. The registry covers ${c.registered} of ${c.total} top-level opcodes. Two RakVoice frames and nested targets 0x0099..=0x009E count separately. Typed NetTimedAction handlers cover ${c.actions} actions. All ${tests} tests passed: ${c.ordinary} offline and ${c.native} with local game data. Live checks use stock clients. E2E tests run over UDP without a game window.`,
-    `Сборка 42.23.0 bda9fe80f6, WorldVersion 253. В реестре ${c.registered} из ${c.total} кодов операций верхнего уровня. Отдельно учитываются два кадра RakVoice и вложенные типы целей 0x0099..=0x009E. Типизированные обработчики NetTimedAction поддерживают ${c.actions} действия. Прошли все ${tests} тестов: ${c.ordinary} без файлов игры и ${c.native} с локальными данными. В игре использовали штатные клиенты. Тесты E2E идут по UDP без запуска игры.`
+    `Build 42.23.0 bda9fe80f6, WorldVersion 253. The registry covers ${c.registered} of ${c.total} top-level opcodes (${percent}%). Two RakVoice frames and nested targets 0x0099..=0x009E count separately. Typed NetTimedAction handlers cover ${c.actions} actions. All ${tests} tests passed: ${c.ordinary} offline and ${c.native} with local game data. Live checks use stock clients. E2E tests run over UDP without a game window.`,
+    `Сборка 42.23.0 bda9fe80f6, WorldVersion 253. В реестре ${c.registered} из ${c.total} кодов операций верхнего уровня (${percent}%). Отдельно учитываются два кадра RakVoice и вложенные типы целей 0x0099..=0x009E. Типизированные обработчики NetTimedAction поддерживают ${c.actions} действия. Прошли все ${tests} тестов: ${c.ordinary} без файлов игры и ${c.native} с локальными данными. В игре использовали штатные клиенты. Тесты E2E идут по UDP без запуска игры.`
   );
   $('#gates').textContent = text(
     `Six crates, ${c.unsafe} unsafe blocks, ${c.cycles} module cycles. korsai: ${c.korsai} baselined, 0 new, 0 notes. deslop-please: ${c.deslop} allowed, ok. No long-file or wide-directory findings.`,

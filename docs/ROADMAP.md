@@ -1,6 +1,6 @@
 # Barricade roadmap (M0–M5)
 
-Target: Project Zomboid `42.23.0 bda9fe80f6`, `WorldVersion 253`. This matrix covers `main` at `2fbaa26`. The [protocol reference](protocol/README.md) lists all 306 opcodes. Barricade registers 128 at the top level, plus two RakVoice frames and nested `0x0099..=0x009E` targets. Its typed handlers cover 52 `NetTimedAction` names.
+Target: Project Zomboid `42.23.0 bda9fe80f6`, `WorldVersion 253`. The v0.3 workspace at `8360100` registers [154 / 306 top-level opcodes](protocol/README.md) (50.3%). Two RakVoice frames and nested `0x0099..=0x009E` targets count separately. Typed handlers cover 53 `NetTimedAction` names.
 
 `[LIVE-VERIFIED]` means a player used a stock client. `[E2E-VERIFIED]` covers headless integration tests over UDP. `[UNIT-VERIFIED]` covers unit tests, codecs and offline comparisons against installed files. A result applies only to the behavior named. See the [checkpoint log](STATUS.md) and [known issues](KNOWN_ISSUES.md).
 
@@ -12,8 +12,8 @@ Target: Project Zomboid `42.23.0 bda9fe80f6`, `WorldVersion 253`. This matrix co
 | M1 | Two clients in native Muldraugh, movement, shared doors and saved inventory | Stronger movement and collision checks |
 | M2 | Loot, appliances, chat, returning players, v5 saves and sandbox settings | Road shadow sign-off [#9](https://github.com/xhthc/Barricade/issues/9) and more stock-client reconnect tests |
 | M3 | Wounds, firearms, house actions, zombie director, local accounts and Admin Panel | Live Steam verification [#1](https://github.com/xhthc/Barricade/issues/1) and zombie sign-off [#14](https://github.com/xhthc/Barricade/issues/14) |
-| M4 | Driving, cargo, four craft recipes, oven cooking, utilities and foraging | Vehicle UI, workstations, construction, agriculture and fluids |
-| M5 | Direct per-peer queues, MTU coalescing, 2/32/100-bot runs and a separate loss test | Long runs, combined WAN and zombie load, roleplay systems and mods |
+| M4 | Driving, cargo, crafting, utilities, foraging, character traits and single-tile construction | Vehicle UI, workstations, multi-tile furniture, agriculture and fluid simulation |
+| M5 | Safehouses, factions, trading, MTU coalescing, 2/32/100-bot runs, 60 s soak and 32-bot WAN load | Stock-client checks, longer runs, combined WAN and zombie load, War and mods |
 
 ## Transport and load
 
@@ -24,6 +24,7 @@ Target: Project Zomboid `42.23.0 bda9fe80f6`, `WorldVersion 253`. This matrix co
 | Bootstrap | `[E2E-VERIFIED]` `0x002B RequestData` sends windows of 200 parts, up to 50 MiB per resource. `PartDataACK` advances each window. |
 | 100 bots | [#13 closed](https://github.com/xhthc/Barricade/issues/13). In 15 seconds on localhost without zombies, MTU coalescing reduced CPU from 134.92% to 30.19% of one core for movement and from 151.42% to 55.25% with all 16,900 chunks. At two bots, burst CPU rose from 1.22% to 1.31%. [All measurements](BENCHMARKS.md). |
 | WAN simulation | `[E2E-VERIFIED]` With 10.1% loss and burst reordering, four reliable channels delivered 240/240 messages in order without duplicate deliveries. The unreliable channel had no retransmissions. |
+| [32 bots on `26eba97`](BENCHMARKS.md#32-bot-soak-and-wan-impairment) | Both release runs admitted 32/32 and delivered 5,408/5,408 chunks with no disconnects, timeouts or errors. The 60 s soak averaged 10.04% CPU and held at 87.848 MiB of private memory from 30.4 to 50.4 s. The WAN run dropped 10,661 datagrams and delayed 199,008 at 5% loss and up to 40 ms jitter each way. |
 
 `[PLANNED]` Run 32 bots for one hour, combine 100 bots with `--zombies` and simulated WAN latency/loss, and measure stock Java with active players.
 
@@ -44,6 +45,18 @@ Target: Project Zomboid `42.23.0 bda9fe80f6`, `WorldVersion 253`. This matrix co
 | Inventory | `[E2E-VERIFIED]` Atomic `0x0078` batches of up to 64 items, nested bags (`0x08`, eight levels), corpses (`0x01`), vehicle parts and bags (`0x06`/`0x05`), `extra_data` remapping, ground items (`0x09`) and stable screwdriver model indices (`BH2`). |
 | Sandbox | `[UNIT-VERIFIED]` All 269 options load from `Apocalypse`, `Extinction`, `Outbreak`, `Rising` and `SixMonthsLater`. `[E2E-VERIFIED]` A UDP login checked `Rising` with overrides. Some settings have no gameplay effect yet. |
 | Storage | `[E2E-VERIFIED]` Character, inventory and world reloads. The [v5 snapshot](ARCHITECTURE.md#persistence) includes vehicle (`VEH6`), population (`ZPOP`), foraging (`FOR1`) and item appearance (`ITV1`) extensions. Back up before switching versions. |
+
+## Multiplayer and character progression
+
+The [TZ-35A scenarios](STATUS.md#multiplayer-construction-and-characters) ran over UDP. Stock-client checks remain open for every row.
+
+| Area | `[E2E-VERIFIED]` | Next work |
+| --- | --- | --- |
+| Safehouses | Residential room checks, invitations, trespass and loot protection, `SFH1` | Admin safezones (`0x011F`), War and regional spawn checks |
+| Factions | Tags, colors, invitations, private chat, PvP preferences and `FAC1` | Non-default survival-day requirements |
+| Trading | Two-phase reservation and atomic swap, rollback on cancel or disconnect | Bags with contents. The server currently rejects them. |
+| Construction | `0x007B BuildAction`, material checks, zombie destruction of `LogWall`, `ISMoveablesAction` and `BLD1` replay | Rain collector fluid state, functional built doors and multi-tile furniture |
+| Characters | Occupations, traits, transfer time, capacity, XP, calories, weight, jacket protection in cold rain and `CHR1` | Full 17-node thermoregulation and remaining trait effects |
 
 ## House actions, health and combat
 
@@ -66,10 +79,11 @@ Target: Project Zomboid `42.23.0 bda9fe80f6`, `WorldVersion 253`. This matrix co
 - `[E2E-VERIFIED]` Seat ownership, driver motion, engine and fuel, lock and window state, cargo capacity, fuel gauge data, repeated door commands, horn, siren, lightbar and `WorldSound`. Retest the dashboard, cargo UI, sound and streetlights in game after `758971f`.
 - `[E2E-VERIFIED]` Wave 4 covers `MakeMeatPatty`, `RipSheets`, `OpenCannedFood` and `DisinfectBandage`. The oven sends `0x0088` as food cooks and burns. Clock and climate advance; `WaterShut`, `ElecShut` and `IsoGenerator` govern utilities. Foraging (`0x001E..0x0020`) grants one item and one XP reward for competing claims.
 - `[UNIT-VERIFIED]` The catalogs contain 409 outfits with 1,495 GUIDs, 965 recipes, 241 vehicles, 25 occupations, 97 traits, 24 skillbook series, 35 perks and 219 `BuildRecipe` entities. Muldraugh has 37,316 zones including 9,686 parking stalls. Five class-29 streetlight records match the reference save.
-- `[PLANNED]` Towing, crash damage, more recipes, workstation replication (`0x012D`/`0x012E`), carpentry, metalworking, farming, fishing, trapping, animals and fluid mixing.
+- `[UNIT-VERIFIED]` `RadioCatalog` reads 19 channels including dynamic AEBS (`EMRG-711984`), 1,123 broadcasts and 13,166 lines. Life and Living TV has 61 broadcasts, 25 with XP or recipe codes. `FluidCatalog` resolves RGB for 61/61 fluids. Ten are poisonous and 20 contain alcohol.
+- `[PLANNED]` Towing, crash damage, more recipes, workstation replication (`0x012D`/`0x012E`), more carpentry, metalworking, farming, fishing, trapping, animals, radio playback and fluid mixing.
 
 ## Operations and extensions
 
-[#12 closed](https://github.com/xhthc/Barricade/issues/12). All six crates have zero module cycles and zero `unsafe` blocks. The 615 tests comprise 571 offline checks and 44 native `#[ignore]` checks. `korsai`: 350 baselined, 0 new, 0 notes. `deslop-please`: 30 allowed, `ok`, no `long-file` or `wide-directory` findings. [Contributor checks](../CONTRIBUTING.md).
+[#12 closed](https://github.com/xhthc/Barricade/issues/12). All six crates have zero crate or module cycles and zero `unsafe` blocks. The 668 tests comprise 621 offline checks and 47 native `#[ignore]` checks. `korsai`: 347 baselined, 0 new, 0 notes. `deslop-please`: 30 allowed, `ok`, no `long-file` or `wide-directory` findings. [Contributor checks](../CONTRIBUTING.md).
 
-`[PLANNED]` Safehouses, factions, player trading, RCON, Workshop Lua mods and a server-side `mlua` plugin API.
+`[PLANNED]` RCON, Workshop Lua mods and a server-side `mlua` plugin API.

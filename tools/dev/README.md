@@ -4,7 +4,7 @@ Run the scripts from the repository root in Windows PowerShell 5.1 or PowerShell
 
 ## Headless checks
 
-The [615 tests](../../docs/STATUS.md) run without opening game windows. The first command runs 571 tests without game files. The other 44 need a licensed installation, the reference saves and the M1 capture in the [test sandbox](../../CONTRIBUTING.md).
+The [668 tests](../../docs/STATUS.md) run without opening game windows. The first command runs 621 tests without game files. The other 47 need a licensed installation, the reference saves and the M1 capture in the [test sandbox](../../CONTRIBUTING.md).
 
 ```powershell
 cargo nextest run --workspace --locked
@@ -13,7 +13,7 @@ $env:BARRICADE_SANDBOX_DIR = "<sandbox-dir>"
 cargo nextest run --workspace --locked --run-ignored only --test-threads 1
 ```
 
-For cold boot and 30 seconds idle with no players, see [bench-compare.ps1 and the results](../../docs/BENCHMARKS.md). Windows ZGC maps shared heap pages more than once, inflating the working set while excluding part of the heap from private memory. The 2/32/100-bot RakNet runs and the WAN simulation are separate tests.
+For cold boot and 30 seconds idle with no players, see [bench-compare.ps1 and the results](../../docs/BENCHMARKS.md). Windows ZGC maps shared heap pages more than once, inflating the working set while excluding part of the heap from private memory. The [32-bot soak and WAN runs](../../docs/BENCHMARKS.md#32-bot-soak-and-wan-impairment) use `barricade-proxy bench` on localhost.
 
 ## Start the server and clients
 

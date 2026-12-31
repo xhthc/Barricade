@@ -4,7 +4,24 @@ Target: Project Zomboid `42.23.0 bda9fe80f6`, `WorldVersion 253`. Counts in olde
 
 ## Unreleased (`main`)
 
-At `2fbaa26`, the registry covers `128 / 306` top-level opcodes, plus two RakVoice frames and nested `0x0099..=0x009E` combat targets. Typed `NetTimedAction` handlers cover 52 actions. All 615 tests passed: 571 offline and 44 native. GitHub has 11 closed issues and three open: #1 Steam tickets, #9 road shadow and #14 zombie population.
+The v0.3 merge registers `154 / 306` top-level opcodes (50.3%). Two RakVoice frames and nested `0x0099..=0x009E` combat targets count separately. Typed `NetTimedAction` handlers cover 53 actions. All 668 tests passed: 621 offline and 47 native. GitHub has 11 closed issues and three open: #1 Steam tickets, #9 road shadow and #14 zombie population.
+
+### TZ-MERGE-36 (`96df4e5`, `77716fa`, `8360100`)
+
+- Merged TZ-35A and TZ-35B into `main`. The server now uses `CharacterCatalog` and `EntityBuildCatalog`. Removed eight obsolete `unwired-code` annotations and reduced the `korsai` baseline from 350 to 347 entries (0 new findings, 0 notes). `deslop-please` passed with the same 30 exceptions. Six crates, zero `unsafe` blocks and zero crate or module cycles.
+- Updated both READMEs and the bilingual site. The PNG logo, separate website and language lines and screenshot gallery date from the pre-merge tree at `d2e566e`.
+
+### TZ-35A (`037b4d0`): multiplayer, building and characters `[E2E-VERIFIED]`
+
+- Added residential claims, access and loot protection (`SFH1`), faction invites, tags, chat and PvP preferences (`FAC1`). Admin safezones and War remain open.
+- Added two-phase trading. Both players seal the offers before an atomic swap. Cancelling or disconnecting before commit releases both inventories. Nonempty bags cannot enter a trade.
+- Added `0x007B BuildAction`, zombie damage to `LogWall` and `ISMoveablesAction` for single-tile furniture (`BLD1`). Rain collectors and multi-tile furniture remain unsupported.
+- Applied occupations and traits to transfers, capacity, XP and injuries. Added calorie and weight changes, clothing effects in cold rain and a simplified heat balance (`CHR1`). See [test cases and limits](docs/STATUS.md#multiplayer-construction-and-characters).
+
+### TZ-35B (`26eba97`): catalogs and release benchmarks
+
+- `[UNIT-VERIFIED]` `RadioCatalog` reads 19 channels including dynamic AEBS (`EMRG-711984`), 1,123 broadcasts and 13,166 lines. Of 61 Life and Living TV broadcasts, 25 carry XP or recipe codes. `FluidCatalog` resolves RGB for 61/61 fluids, including 10 poisonous and 20 alcoholic fluids.
+- `barricade-proxy bench` gained process sampling, loss and jitter controls. [Two localhost runs](docs/BENCHMARKS.md#32-bot-soak-and-wan-impairment) each admitted 32/32 bots and delivered 5,408/5,408 chunks without disconnects, timeouts or errors. In the 60 s soak, private memory held at 87.848 MiB from 30.4 to 50.4 s and CPU averaged 10.04% of one core. With 5% loss and up to 40 ms jitter each way, the proxy dropped 10,661 datagrams and delayed 199,008.
 
 ### TZ-32C (`2fbaa26`) and TZ-32B (`1609c57`): website and logo
 

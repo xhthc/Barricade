@@ -119,10 +119,10 @@
                 <li><span data-ru="Вождение, фары и задние фонари">Driving, headlights and taillights</span><b data-ru="В игре">Live</b></li>
                 <li><span data-ru="Панель администратора">Admin Panel</span><b data-ru="В игре">Live</b></li>
                 <li><span data-ru="Роли и права доступа (RBAC)">Role-based access control (RBAC)</span><b>E2E</b></li>
-                <li><span data-ru="Клаксон, сирена и маячки">Horn, siren and lightbar</span><b>E2E</b></li>
-                <li><span data-ru="4 из 965 рецептов и готовка в духовке">4 of 965 craft recipes and oven cooking</span><b>E2E</b></li>
-                <li><span data-ru="Собирательство и тренировки">Foraging and fitness</span><b>E2E</b></li>
-                <li><span data-ru="269/269 настроек песочницы">269/269 SandboxOptions</span><b>E2E</b></li>
+                <li><span data-ru="Убежища и фракции">Safehouses and factions</span><b>E2E</b></li>
+                <li><span data-ru="Обмен в два этапа">Two-phase trading</span><b>E2E</b></li>
+                <li><span data-ru="Строительство и мебель">Construction and furniture</span><b>E2E</b></li>
+                <li><span data-ru="Черты, питание и температура">Traits, nutrition and temperature</span><b>E2E</b></li>
               </ul>
             </div>
             <div class="status"><a href="#progress"><span data-ru="Как проверяли">Verification details</span><svg aria-hidden="true"><use href="#arrow"/></svg></a></div>
@@ -203,7 +203,11 @@
         <p class="footnote" data-ru="Обе сборки Barricade: --release, barricade-proxy bench. Слева в каждой паре результат без объединения (fe1a90a), справа с объединением по MTU (f25eeb1). В первой строке 100% CPU соответствует одному логическому ядру.">Both builds used --release and barricade-proxy bench. Each pair shows coalescing off (fe1a90a) then on (f25eeb1). In the first row, 100% CPU means one logical core.</p>
         <table id="load" aria-labelledby="load-title"><thead></thead><tbody></tbody></table>
         <p class="footnote" id="admitted"></p>
-        <p class="wan"><a href="https://github.com/xhthc/Barricade/blob/main/crates/barricade-raknet/tests/adversarial.rs" data-ru="Отдельный тест WAN">Separate WAN test</a> <span id="wan"></span></p>
+        <h3 data-ru="32 бота: минута под нагрузкой и имитация WAN">32 bots: 60-second soak and WAN impairment</h3>
+        <p class="prose" id="runs32"></p>
+        <p class="wan" id="soak"></p>
+        <p class="wan" id="impairment"></p>
+        <p class="wan"><a href="https://github.com/xhthc/Barricade/blob/main/crates/barricade-raknet/tests/adversarial.rs" data-ru="Отдельный тест ретранслятора">Separate relay test</a> <span id="wan"></span></p>
       </div>
     </section>
 
@@ -212,6 +216,7 @@
       <p class="prose" id="coverage"></p>
       <p class="footnote" id="gates"></p>
       <p class="footnote" data-ru="[UNIT-VERIFIED] В каталогах barricade-formats 5 093 предмета, 409 комплектов одежды (1 495 GUID), 965 рецептов и 241 машина. Для персонажей есть 25 профессий, 97 черт, 24 серии учебников и 35 навыков. В Малдро 37 316 зон, включая 9 686 парковочных мест. Каталог строительства содержит 219 записей BuildRecipe.">[UNIT-VERIFIED] The barricade-formats catalogs cover 5,093 items, 409 outfits (1,495 GUIDs), 965 recipes and 241 vehicles. Character data includes 25 occupations, 97 traits, 24 skillbook series and 35 perks. Muldraugh has 37,316 zones including 9,686 parking stalls. The build catalog contains 219 BuildRecipe entities.</p>
+      <p class="footnote" data-ru="[UNIT-VERIFIED] RadioCatalog читает 19 каналов, включая динамический канал AEBS (EMRG-711984), 1 123 передачи с учётом рекламы и 13 166 реплик. В расписании Life and Living TV 61 передача, в 25 из них есть коды опыта или рецептов. В FluidCatalog 61 жидкость, для каждой известен цвет RGB. Из них 10 ядовиты, 20 содержат алкоголь. Пока проверили только чтение данных.">[UNIT-VERIFIED] RadioCatalog reads 19 channels including dynamic AEBS (EMRG-711984), 1,123 broadcasts including ads and 13,166 lines. Of 61 Life and Living TV broadcasts, 25 carry XP or recipe codes. FluidCatalog resolves RGB for 61/61 fluids. Ten are poisonous and 20 contain alcohol. These checks cover parsing only.</p>
       <div class="filters pills" role="group" aria-labelledby="verification">
         <button data-filter="all" aria-pressed="true" data-ru="Все">All</button>
         <button data-filter="live" aria-pressed="false" data-ru="В игре">Live-Verified</button>

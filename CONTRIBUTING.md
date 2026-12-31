@@ -1,6 +1,6 @@
 # Contributing to Barricade
 
-The 571 default tests run without Project Zomboid. Another 44 `#[ignore]` tests use local game and reference data. Both suites passed at the [615-test checkpoint](docs/STATUS.md).
+The 621 default tests run without Project Zomboid. Another 47 `#[ignore]` tests use local game and reference data. Both suites passed at the [668-test checkpoint](docs/STATUS.md).
 
 ```sh
 git clone https://github.com/xhthc/Barricade.git
@@ -32,10 +32,10 @@ The workspace has six `barricade-*` crates with strict dependency boundaries:
 | --- | --- |
 | `barricade-core` | Pure domain types (`BuildVersion`, IDs, ticks, coordinates, delivery modes); zero I/O or async |
 | `barricade-raknet` | UDP transport, MTU coalescing and per-peer reliability in `src/server/session.rs` |
-| `barricade-protocol` | Bounded codecs, `128 / 306` top-level opcodes and typed handlers for 52 `NetTimedAction` names |
-| `barricade-formats` | v253 map synthesis, sandbox presets, item, outfit, character, recipe, entity, zone and vehicle catalogs |
-| `barricade-proxy` | Local capture, offline inspection, comparisons, M1 audit and load tests |
-| `barricade-server` | Accounts, sessions, timed actions, combat, population, crafting, vehicles and `world.barricadedb` v5 |
+| `barricade-protocol` | Bounded codecs, `154 / 306` top-level opcodes (50.3%) and typed handlers for 53 `NetTimedAction` names |
+| `barricade-formats` | v253 map synthesis, sandbox presets, item, outfit, character, recipe, entity, zone, vehicle, radio and fluid catalogs |
+| `barricade-proxy` | Local capture, offline inspection, comparisons, M1 audit, soak telemetry and WAN impairment |
+| `barricade-server` | Accounts, sessions, timed actions, combat, population, crafting, vehicles, safehouses, factions, trading, construction, character stats and `world.barricadedb` v5 |
 
 Keep crate boundaries intact: `barricade-protocol` does not depend on `barricade-formats` or I/O, and `barricade-server` does not depend on `barricade-proxy`. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the data flow.
 
@@ -54,6 +54,7 @@ Run these checks and fix every warning or error:
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --lib --bins --locked -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -F unsafe_code
 cargo nextest run --workspace --locked
 cargo test --doc --workspace --locked
 ```
@@ -67,16 +68,18 @@ In your PR description, report the verification level accurately:
 
 Never upgrade `[E2E-VERIFIED]` or `[UNIT-VERIFIED]` to `[LIVE-VERIFIED]` without a dated playtest row in [docs/STATUS.md](docs/STATUS.md) recording the commit SHA.
 
+Count unique top-level registry IDs separately from the two RakVoice frames, nested `0x0099..=0x009E` targets and timed actions. For example, `ISMoveablesAction` shares `0x007A`; `BuildAction` adds its own opcode (`0x007B`). The [UDP scenarios](crates/barricade-server/tests/common/scenarios/tz35) exercise game behavior. The [radio and fluid smoke test](crates/barricade-formats/tests/radio_fluids_smoke.rs) checks installed definitions. For load tests, record the commit, workload, sampling interval and loss settings with the [benchmark results](docs/BENCHMARKS.md#32-bot-soak-and-wan-impairment).
+
 ## Optional local tools
 
 - `cargo deny check` (verifies `MIT OR Apache-2.0` dependency licenses and security advisories against [deny.toml](deny.toml)).
-- `korsai check --baseline .korsai-baseline.json --format json`: 350 baseline entries, 0 new findings, 0 notes.
-- `deslop-please --lang rust --allow .deslop-please.allow`: 30 allowed entries, `ok`. The six crates have no `unsafe` blocks, module cycles, `long-file` or `wide-directory` findings. Explain any proposed exception in the PR.
+- `korsai check --baseline .korsai-baseline.json --format json`: 347 baseline entries, 0 new findings, 0 notes.
+- `deslop-please --lang rust --allow .deslop-please.allow`: 30 allowed entries, `ok`. The six crates have no `unsafe` blocks, crate or module cycles, `long-file` or `wide-directory` findings. Explain any proposed exception in the PR.
 - See [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) for current P0-P3 defects, architectural hotspots, and open tasks.
 
 ## Env-gated local tests (`#[ignore]`)
 
-To run all 44 native checks, use a licensed Build `42.23.0` installation and a populated clean sandbox with reference saves and the M1 capture. Run them serially. CI skips this suite.
+To run all 47 native checks, use a licensed Build `42.23.0` installation and a populated clean sandbox with reference saves and the M1 capture. Run them serially. CI skips this suite.
 
 - `PZ_GAME_DIR`: path to your local Project Zomboid Build `42.23.0` installation directory (required for game-data ignored tests).
 - `PZ_MAPS_DIR`: optional override for `media/maps` in `muldraugh_smoke`.

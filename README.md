@@ -32,7 +32,7 @@ Barricade reads Muldraugh from your licensed Steam installation and talks to unm
 > [!WARNING]
 > **Pre-alpha. Test locally on `127.0.0.1` with `-nosteam`.** The stock protocol is unencrypted. Live Steam ticket verification [#1](https://github.com/xhthc/Barricade/issues/1) blocks public hosting. `--steam-auth-required` stops startup with `SteamAuthNotConfigured`. See [Security](SECURITY.md).
 
-Target: `42.23.0 bda9fe80f6`, `WorldVersion 253`. The [registry](crates/barricade-protocol/src/registry.rs) covers `128 / 306` top-level opcodes. This count excludes two RakVoice frames (`0x2C`, `0x2D`) and the nested combat targets `0x0099..=0x009E` inside `0x0098`. Typed `NetTimedAction` handlers cover `52` actions. [Verification log](docs/STATUS.md): `615` tests passed (`571` offline + `44` native).
+Target: `42.23.0 bda9fe80f6`, `WorldVersion 253`. The [registry](crates/barricade-protocol/src/registry.rs) covers `154 / 306` top-level opcodes (50.3%). This count excludes two RakVoice frames (`0x2C`, `0x2D`) and the nested combat targets `0x0099..=0x009E` inside `0x0098`. Typed `NetTimedAction` handlers cover `53` actions. [Verification log](docs/STATUS.md): `668` tests passed (`621` offline + `47` native).
 
 ## Screenshots
 
@@ -101,6 +101,12 @@ On Windows, the [isolated launchers](tools/dev/README.md) can start the server a
 
 | Area | Tested behavior |
 | --- | --- |
+| Residential safehouses | `0x0117..0x011E` and `0x0120`. The server checks a room allowlist and blocks trespassing and unauthorized looting. `SFH1` preserves claims and membership. Admin safezones (`0x011F`) and War rules remain open. |
+| Factions | `0x00F5..0x00FE`: invites, tags and colors, private faction chat, PvP preferences and `FAC1` saves. |
+| Two-phase trading | `0x0105..0x010A`. Both players confirm the offers before the server swaps ownership atomically. Cancellation or disconnect before commit releases both reservations. The server rejects nonempty bags. |
+| Construction and furniture | `BuildAction` (`0x007B`) checks `EntityBuildCatalog` and consumes materials. Zombies destroyed a `LogWall`. `ISMoveablesAction` (`0x007A`) handles pickup and placement; `0x007E` removes the placed item from inventory. `BLD1` restores changes. Rain collectors and multi-tile furniture remain unsupported. |
+| Occupations and traits | The server reads `CharacterCatalog` and saves the profile in `CHR1`. Transfer time: Dextrous 0.5×, All Thumbs 2×. Organized increased capacity and `FastLearner` boosted foraging XP. Disorganized (capacity) and Thick Skinned and Thin Skinned (injury risk) still need individual UDP tests. |
+| Nutrition and temperature | A calorie deficit reduced weight. In cold rain, the character wearing a jacket stayed warmer and drier. The server uses a simplified heat balance. The stock game models 17 thermal nodes. |
 | Login and saves | PBKDF2 in `accounts.barricadedb`, optional `0x0000` checksums, `0x0130` roles and RBAC, default loopback guard, `0x0004` character resume and v5 saves. The sandbox loader covers `269/269` options and five presets; gameplay effects vary. |
 | House and inventory (Wave 2) | Curtains, sheets, ropes, barricades, tree chopping, books, pills, water, rest and backpack transfers (`0x08`). Later tests covered native class-8 `IsoCurtain`, `LockedHouses` and stable screwdriver model indices (`BH2`) after transfer and restart. |
 | Combat and world (Wave 3) | Eight firearm actions and `0x00AE` empty shots, advancing clock and climate, `WaterShut`, `ElecShut`, `IsoGenerator`, Knox infection and reanimation. |
@@ -112,9 +118,18 @@ On Windows, the [isolated launchers](tools/dev/README.md) can start the server a
 
 `barricade-formats` reads 5,093 items (5,092 non-`Animal` wire round trips), 409 outfits with 1,495 clothing GUIDs, 965 recipes and 241 vehicles. Character data covers 25 occupations, 97 traits, 24 skillbook series and 35 perks. Muldraugh has 37,316 zones including 9,686 parking stalls. The build catalog contains 219 `BuildRecipe` entities.
 
+`RadioCatalog` reads 19 channels including dynamic AEBS (`EMRG-711984`), 1,123 broadcasts including ads and 13,166 lines. Of 61 Life and Living TV broadcasts, 25 carry XP or recipe codes. `FluidCatalog` resolves RGB for 61/61 fluids. Ten are poisonous and 20 contain alcohol. These checks cover parsing. Playback and fluid mixing remain open.
+
 Five class-29 streetlight records match the reference save. The launcher sets Slot 1 volume to 10 and mutes Slot 2. Night lighting and sound playback still need a live check.
 
 ## Benchmarks
+
+### 32 bots: 60-second soak and WAN impairment
+
+In [two release runs](docs/BENCHMARKS.md#32-bot-soak-and-wan-impairment) on `26eba97`, `barricade-proxy bench` connected to a local server. Each run admitted 32/32 bots and delivered 5,408/5,408 chunks with zero disconnects, timeouts or errors.
+
+- **60 s soak:** Private memory held at 87.848 MiB across three samples from 30.4 to 50.4 s (+0.000 MiB drift). The full run went from 83.828 to 88.375 MiB. CPU averaged 10.04% of one logical core.
+- **15 s WAN test:** With 5% loss and 0–40 ms jitter in each direction, the proxy dropped 10,661 UDP datagrams and delayed 199,008. All requested chunks arrived despite the loss.
 
 ### Cold boot and idle: Rust vs stock Java 42.23.0
 
@@ -167,7 +182,7 @@ M0–M2 cover login, native multiplayer and inventory. M3 needs the zombie and S
 | [barricade-proxy](crates/barricade-proxy) | Local capture, inspection, comparisons and benchmark bots |
 | [barricade-server](crates/barricade-server) | Accounts, gameplay, per-peer queues and world saves |
 
-All six crates have zero `unsafe` blocks and zero module cycles. `korsai`: 350 baselined, 0 new, 0 notes. `deslop-please`: 30 allowed, `ok`, 0 `long-file` or `wide-directory` findings. The 44 native `#[ignore]` tests use `PZ_GAME_DIR` and `BARRICADE_SANDBOX_DIR`; see [Contributing](CONTRIBUTING.md).
+All six crates have zero `unsafe` blocks and no dependency cycles between crates or modules. `korsai`: 347 baselined, 0 new, 0 notes. `deslop-please`: 30 allowed, `ok`, 0 `long-file` or `wide-directory` findings. The 47 native `#[ignore]` tests use `PZ_GAME_DIR` and `BARRICADE_SANDBOX_DIR`; see [Contributing](CONTRIBUTING.md).
 
 [Architecture](docs/ARCHITECTURE.md) · [306-opcode reference](docs/protocol/README.md) · [Capture notes](docs/PROTOCOL.md) · [Steam authentication](docs/STEAM_AUTH.md) · [Changelog](CHANGELOG.md) · [Report a bug](https://github.com/xhthc/Barricade/issues/new?template=bug_report.yml) · [Discussions](https://github.com/xhthc/Barricade/discussions/15)
 
