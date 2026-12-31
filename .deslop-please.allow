@@ -1,14 +1,6 @@
 # Existing architectural debt suppressed by `deslop-please --allow`.
 # Fixing an entry here never fails CI; new issues not listed here fail.
 field-leak barricade_formats::chunk::NativeMapLoader::tile_defs
-field-leak barricade_raknet::server::PeerSession::client_guid
-field-leak barricade_raknet::server::PeerSession::in_flight
-field-leak barricade_raknet::server::PeerSession::last_seen
-field-leak barricade_raknet::server::PeerSession::mtu
-field-leak barricade_raknet::server::PeerSession::pending_acks
-field-leak barricade_raknet::server::PeerSession::pending_tx
-field-leak barricade_raknet::server::PeerSession::split
-field-leak barricade_raknet::server::PeerSession::state
 field-leak barricade_server::item_factory::ItemFactory::catalog
 field-leak barricade_server::world::WorldState::world_dict
 time-in-test barricade_formats::catalog::tests::load_dir_is_resilient_to_one_malformed_script
@@ -32,9 +24,6 @@ time-in-test barricade_raknet::TestClient::recv_decoded
 time-in-test barricade_raknet::TestClient::recv_next_frame
 time-in-test barricade_raknet::b4223_33_byte_pong_mtu_1464_and_non_0x86_znet_payloads_loopback
 time-in-test barricade_raknet::passive::tests::passive_decoder_reassembles_split_application_payload
-time-in-test barricade_raknet::split::tests::evicts_oldest_on_max_inflight_and_expires_timed_out_groups
-time-in-test barricade_raknet::split::tests::reassembles_in_order_and_out_of_order_and_ignores_duplicates
-time-in-test barricade_raknet::split::tests::rejects_invalid_and_oversized_splits
 time-in-test barricade_raknet::two_clients_concurrent_169_chunk_burst_and_shutdown_and_wait
 time-in-test barricade_server::autosave_commits_while_running_and_shutdown_never_rolls_back
 time-in-test barricade_server::engine::tests::session_phase_gates_packets_and_disconnect_removes_world_membership

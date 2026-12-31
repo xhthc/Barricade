@@ -128,7 +128,6 @@ impl CraftRecipeCatalog {
 
     /// Looks up a recipe definition by exact name (e.g. `"MakeMeatPatty"`).
     #[must_use]
-    // korsai-ignore[unwired-code]: public Sprint-10 craft recipe lookup API consumed by Wave 3/4 crafting
     pub fn get(&self, name: &str) -> Option<&CraftRecipeDef> {
         self.recipes.get(name)
     }

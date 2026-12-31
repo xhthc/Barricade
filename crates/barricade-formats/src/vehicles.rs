@@ -159,21 +159,18 @@ impl VehicleCatalog {
 
     /// Looks up a vehicle definition by its qualified name (e.g. `"Base.CarNormal"`).
     #[must_use]
-    // korsai-ignore[unwired-code]: public Wave 4 vehicle catalog lookup API consumed by Wave 4 server hookup
     pub fn get(&self, full_type: &str) -> Option<&VehicleDef> {
         self.vehicles.get(full_type)
     }
 
     /// Returns the number of unique vehicle definitions loaded.
     #[must_use]
-    // korsai-ignore[unwired-code]: public Wave 4 vehicle catalog diagnostics accessor
     pub fn len(&self) -> usize {
         self.vehicles.len()
     }
 
     /// Returns `true` when no vehicle definitions are loaded.
     #[must_use]
-    // korsai-ignore[unwired-code]: public Wave 4 vehicle catalog diagnostics accessor
     pub fn is_empty(&self) -> bool {
         self.vehicles.is_empty()
     }

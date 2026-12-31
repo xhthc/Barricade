@@ -16,6 +16,7 @@ use barricade_raknet::{DecodedDatagram, DecodedMessage, PassiveRakNetDecoder};
 use barricade_server::BoundServer;
 use barricade_server::config::ServerConfig;
 use barricade_server::engine::EngineSummary;
+use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -94,7 +95,8 @@ pub struct Client {
     received: std::collections::HashSet<U24>,
     hold_until: usize,
     in_world: bool,
-    pending: std::collections::VecDeque<WireEnvelope>,
+    pending: VecDeque<WireEnvelope>,
+    frames: VecDeque<(WireReliability, Option<ChannelId>, WireEnvelope)>,
     pub joined_clothing: std::collections::BTreeMap<i16, SyncClothingPacket>,
     pub joined_role: Option<WireRole>,
     /// Unsolicited stock spawns seen while waiting for a different join or game packet.
@@ -119,6 +121,7 @@ impl Client {
             hold_until: 0,
             in_world: false,
             pending: Default::default(),
+            frames: Default::default(),
             joined_clothing: Default::default(),
             joined_role: None,
             joined_vehicles: Default::default(),
@@ -330,6 +333,103 @@ impl Client {
 
     async fn receive_network_app(&mut self) -> WireEnvelope {
         loop {
+            if let Some((reliability, ordering_channel, envelope)) = self.frames.pop_front() {
+                match &envelope {
+                    WireEnvelope::Game(GamePacketFrame {
+                        id: PacketId(20 | 28 | 125 | 136 | 149 | 171),
+                        ..
+                    }) if !self.in_world => {
+                        assert_eq!(reliability, WireReliability::ReliableOrdered);
+                        assert_eq!(
+                            ordering_channel,
+                            Some(ChannelId(0)),
+                            "join hydration: {envelope:?}"
+                        );
+                    }
+                    WireEnvelope::Game(GamePacketFrame {
+                        id:
+                            PacketId(
+                                16
+                                | 20
+                                | 28
+                                | 149
+                                | 151
+                                | 180
+                                | 183
+                                | 198
+                                | 25
+                                | 31
+                                | 147
+                                | 40
+                                | 43
+                                | 49
+                                | 50
+                                | 54
+                                | 55
+                                | 68
+                                | 71
+                                | 78..=80
+                                | 56
+                                | 89
+                                | 100
+                                | 102
+                                | 105
+                                | 106
+                                | 108
+                                | 110
+                                | 115
+                                | 117
+                                | 133
+                                | 137
+                                | 187
+                                | 191
+                                | 193
+                                | 197
+                                | 218
+                                | 223
+                                | 269..=278
+                                | 23
+                                | 294
+                                | 298,
+                            ),
+                        ..
+                    }) => assert_eq!(reliability, WireReliability::Reliable),
+                    WireEnvelope::Game(GamePacketFrame {
+                        id: PacketId(45 | 48 | 72 | 116 | 174),
+                        ..
+                    }) => assert_eq!(reliability, WireReliability::Unreliable),
+                    WireEnvelope::Game(GamePacketFrame {
+                        id: PacketId(14), ..
+                    }) => {
+                        assert_eq!(reliability, WireReliability::UnreliableSequenced);
+                        assert_eq!(ordering_channel, Some(ChannelId(5)));
+                    }
+                    _ => {
+                        let channel = match &envelope {
+                            WireEnvelope::Game(game) => match game.id.0 {
+                                13 => 5,
+                                39 => 4,
+                                120..=130 | 132 => 1,
+                                168 => {
+                                    if self.in_world {
+                                        12
+                                    } else {
+                                        0
+                                    }
+                                }
+                                169 => 14,
+                                171 => 13,
+                                172 => 11,
+                                _ => 0,
+                            },
+                            _ => 0,
+                        };
+                        assert_eq!(reliability, WireReliability::ReliableOrdered);
+                        assert_eq!(ordering_channel, Some(ChannelId(channel)), "{envelope:?}");
+                    }
+                }
+                return envelope;
+            }
             match self.recv().await {
                 DecodedDatagram::Ack { .. } => continue,
                 DecodedDatagram::Data {
@@ -350,120 +450,23 @@ impl Client {
                         self.hold_until = 0;
                         self.delayed_acks.clear();
                     }
-                    let Some(frame) = frames.first() else {
-                        continue;
-                    };
-                    assert_eq!(frames.len(), 1);
-                    // PassiveRakNetDecoder also returns RTO retransmits. ACK them but
-                    // deliver each reliable message once, as a connected peer does.
-                    if let Some(index) = frame.reliable_index
-                        && !self.received.insert(index)
-                    {
-                        continue;
+                    for frame in frames {
+                        // ACK the datagram once, but deliver each reliable frame once.
+                        // RTO can retransmit a frame in a different coalesced datagram.
+                        if let Some(index) = frame.reliable_index
+                            && !self.received.insert(index)
+                        {
+                            continue;
+                        }
+                        let DecodedMessage::Application(bytes) = frame.message else {
+                            panic!("expected app frame")
+                        };
+                        self.frames.push_back((
+                            frame.reliability,
+                            frame.ordering_channel,
+                            WireEnvelope::decode(bytes).unwrap(),
+                        ));
                     }
-                    let DecodedMessage::Application(bytes) = &frame.message else {
-                        panic!("expected app frame")
-                    };
-                    let envelope = WireEnvelope::decode(bytes.clone()).unwrap();
-                    match &envelope {
-                        WireEnvelope::Game(GamePacketFrame {
-                            id: PacketId(20 | 28 | 125 | 136 | 149 | 171),
-                            ..
-                        }) if !self.in_world => {
-                            assert_eq!(frame.reliability, WireReliability::ReliableOrdered);
-                            assert_eq!(
-                                frame.ordering_channel,
-                                Some(ChannelId(0)),
-                                "join hydration: {envelope:?}"
-                            );
-                        }
-                        WireEnvelope::Game(GamePacketFrame {
-                            id:
-                                PacketId(
-                                    16
-                                    | 20
-                                    | 28
-                                    | 149
-                                    | 151
-                                    | 180
-                                    | 183
-                                    | 198
-                                    | 25
-                                    | 31
-                                    | 147
-                                    | 40
-                                    | 43
-                                    | 49
-                                    | 50
-                                    | 54
-                                    | 55
-                                    | 68
-                                    | 71
-                                    | 78..=80
-                                    | 56
-                                    | 89
-                                    | 100
-                                    | 102
-                                    | 105
-                                    | 106
-                                    | 108
-                                    | 110
-                                    | 115
-                                    | 117
-                                    | 133
-                                    | 137
-                                    | 187
-                                    | 191
-                                    | 193
-                                    | 197
-                                    | 218
-                                    | 223
-                                    | 269..=278
-                                    | 23
-                                    | 294
-                                    | 298,
-                                ),
-                            ..
-                        }) => assert_eq!(frame.reliability, WireReliability::Reliable),
-                        WireEnvelope::Game(GamePacketFrame {
-                            id: PacketId(45 | 48 | 72 | 116 | 174),
-                            ..
-                        }) => assert_eq!(frame.reliability, WireReliability::Unreliable),
-                        WireEnvelope::Game(GamePacketFrame {
-                            id: PacketId(14), ..
-                        }) => {
-                            assert_eq!(frame.reliability, WireReliability::UnreliableSequenced);
-                            assert_eq!(frame.ordering_channel, Some(ChannelId(5)));
-                        }
-                        _ => {
-                            let channel = match &envelope {
-                                WireEnvelope::Game(game) => match game.id.0 {
-                                    13 => 5,
-                                    39 => 4,
-                                    120..=130 | 132 => 1,
-                                    168 => {
-                                        if self.in_world {
-                                            12
-                                        } else {
-                                            0
-                                        }
-                                    }
-                                    169 => 14,
-                                    171 => 13,
-                                    172 => 11,
-                                    _ => 0,
-                                },
-                                _ => 0,
-                            };
-                            assert_eq!(frame.reliability, WireReliability::ReliableOrdered);
-                            assert_eq!(
-                                frame.ordering_channel,
-                                Some(ChannelId(channel)),
-                                "{envelope:?}"
-                            );
-                        }
-                    }
-                    return envelope;
                 }
                 other => panic!("unexpected datagram: {other:?}"),
             }
