@@ -52,17 +52,17 @@
         <div class="intro">
           <div class="version"><img src="favicon.svg" width="44" height="44" alt=""><span data-ru="Открытый код · Rust · Сборка 42.23.0">Open source · Rust · Build 42.23.0</span></div>
           <h1 id="product">Barricade</h1>
-          <p class="lead" data-ru="Сервер для сетевой игры в Project Zomboid 42.23.0. Написан с нуля, работает с обычным клиентом из Steam по RakNet 4 и читает данные из вашей копии игры.">Clean-room multiplayer server for Project Zomboid Build 42.23.0. Speaks stock RakNet 4 directly to unmodified Steam clients and reads your installed copy of the game.</p>
+          <p class="lead" data-ru="Сервер для сетевой игры в Project Zomboid 42.23.0. Читает карту Малдро из вашей копии игры в Steam. Обычный клиент подключается напрямую по RakNet 4.">A clean-room multiplayer server for Project Zomboid Build 42.23.0. Barricade reads Muldraugh from your Steam installation. Unmodified clients connect directly over RakNet 4.</p>
           <div class="actions">
             <a class="primary" href="https://github.com/xhthc/Barricade"><svg aria-hidden="true"><use href="#code"/></svg><span data-ru="Код на GitHub">View on GitHub</span></a>
             <a class="start" href="#quickstart"><svg aria-hidden="true"><use href="#book"/></svg><span data-ru="Быстрый старт">Quick Start</span></a>
           </div>
-          <p class="trust"><span data-ru="Ранняя преальфа. Для локальных тестов запускайте клиент с">Early pre-alpha. Local testing runs with</span> <code>-nosteam</code><span data-ru=". Проверка билетов Steam пока в планах: задача">; live Steam ticket verification is tracked in</span> <a href="https://github.com/xhthc/Barricade/issues/1">#1</a>.</p>
+          <p class="trust"><span data-ru="Преальфа. Только локальные тесты с">Pre-alpha. Local tests only with</span> <code>-nosteam</code><span data-ru=". Для публичных серверов нужна проверка билетов Steam, задача">. Public hosting requires Steam ticket verification, tracked in</span> <a href="https://github.com/xhthc/Barricade/issues/1">#1</a>.</p>
           <div class="switcher">
             <div class="pills" role="tablist" aria-labelledby="product">
               <button role="tab" id="scale-tab" aria-selected="true" aria-controls="scale" data-ru="100 игроков">100p Scale</button>
               <button role="tab" id="compare-tab" aria-selected="false" tabindex="-1" aria-controls="compare" data-ru="Rust и Java">Rust vs Java</button>
-              <button role="tab" id="stack-tab" aria-selected="false" tabindex="-1" aria-controls="stack" data-ru="В игре">Live Stack</button>
+              <button role="tab" id="stack-tab" aria-selected="false" tabindex="-1" aria-controls="stack" data-ru="Проверки">Checks</button>
               <button role="tab" id="architecture" aria-selected="false" tabindex="-1" aria-controls="crates" data-ru="6 крейтов">6 Crates</button>
             </div>
             <button id="motion" aria-label="Pause slideshow">
@@ -77,7 +77,7 @@
           <section class="window" role="tabpanel" id="scale" aria-labelledby="scale-tab" tabindex="0" data-depth="0">
             <div class="bar"><svg aria-hidden="true"><use href="#terminal"/></svg>barricade-proxy bench<span>--release</span></div>
             <div class="screen">
-              <div class="line"><h3 data-ru="100 ботов в одном районе">100 co-located players</h3><span class="success" id="errors"></span></div>
+              <div class="line"><h3 data-ru="100 ботов в одном районе">100 co-located bots</h3><span class="success" id="errors"></span></div>
               <p class="hint" data-ru="localhost · 15 с · движение без зомби">localhost · 15 s · headless bots · zombies off</p>
               <dl class="readings">
                 <div><dt data-ru="CPU · одно ядро">Steady CPU · 1 core</dt><dd id="cpu"></dd></div>
@@ -104,7 +104,7 @@
             <div class="screen comparison">
               <div id="boot"></div>
               <div id="ram"></div>
-              <p class="hint" data-ru="В Windows ZGC завышает рабочий набор Java. Часть кучи не входит в счётчик частной памяти.">On Windows, ZGC inflates Java’s working set. Private memory excludes part of the shared heap.</p>
+              <p class="hint" data-ru="Запуск и 30 с простоя. В Windows ZGC завышает рабочий набор Java. Часть кучи не входит в счётчик частной памяти.">Boot and 30 s idle only. On Windows, ZGC inflates Java’s working set. Private memory excludes part of the shared heap.</p>
             </div>
             <div class="status"><svg aria-hidden="true"><use href="#item"/></svg><span data-ru="Один исполняемый файл">Single release binary</span><b id="binary"></b></div>
           </section>
@@ -163,19 +163,19 @@
           <dd data-ru="Barricade объединяет кадры для одного игрока в датаграммы UDP в пределах MTU. В тесте со 100 ботами без загрузки чанков на датаграмму приходилось в среднем 4,05 кадра.">Barricade packs frames for the same player into UDP datagrams up to the MTU. In the 100-player steady run, each data datagram carried 4.05 frames on average.</dd>
         </div>
         <div>
-          <dt><i><svg aria-hidden="true"><use href="#terrain"/></svg></i><span data-ru="Карта и биомы">Native World &amp; Biome Synthesis</span></dt>
+          <dt><i><svg aria-hidden="true"><use href="#terrain"/></svg></i><span data-ru="Карта и биомы">Map streaming and biomes</span></dt>
           <dd data-ru="Сервер читает карту из вашей копии игры. По мере движения он подгружает улицы, дома и леса Малдро. От биома зависит, что можно найти в лесу.">The server builds chunks from your installed map and streams streets, houses and seasonal trees as you move through Muldraugh. The local biome determines what you can forage.</dd>
         </div>
         <div>
-          <dt><i><svg aria-hidden="true"><use href="#item"/></svg></i><span data-ru="Инвентарь, защита от дубликатов и сохранения">Anti-Dupe Inventory &amp; Persistence</span></dt>
-          <dd data-ru="Когда два игрока берут одну вещь из багажника, сервер резервирует её за первым. Даже после перезапуска предмет остаётся только у одного игрока.">When two players reach for the same item in a trunk, the server reserves it for the first transfer. Only one player keeps the item, even after a restart.</dd>
+          <dt><i><svg aria-hidden="true"><use href="#item"/></svg></i><span data-ru="Инвентарь и защита от дубликатов">Inventory and duplicate prevention</span></dt>
+          <dd data-ru="Когда два игрока берут одну вещь из багажника, сервер резервирует её за первым. После перезапуска предмет остаётся только у одного игрока. Изменения внешнего вида предметов хранятся в ITV1.">When two players reach for the same item in a trunk, the server reserves it for the first transfer. Only one player keeps it after a restart. The ITV1 block stores item appearance overrides.</dd>
         </div>
         <div>
-          <dt><i><svg aria-hidden="true"><use href="#health"/></svg></i><span data-ru="Бой, лечение и поведение зомби">Combat, Medical &amp; Zombie Director</span></dt>
+          <dt><i><svg aria-hidden="true"><use href="#health"/></svg></i><span data-ru="Бой, лечение и поведение зомби">Combat, health and zombie behavior</span></dt>
           <dd data-ru="Сервер проверяет оружие и боеприпасы, учитывает раны на каждой части тела и действие повязок. С флагом --zombies зомби реагируют на крики и звон разбитого стекла.">The server checks weapons and ammo and tracks wounds and dressings by body part. With --zombies enabled, shouts and breaking glass draw nearby zombies.</dd>
         </div>
         <div>
-          <dt><i><svg aria-hidden="true"><use href="#vehicle"/></svg></i><span data-ru="Машины и оборудование">Playable Vehicles &amp; Utilities</span></dt>
+          <dt><i><svg aria-hidden="true"><use href="#vehicle"/></svg></i><span data-ru="Вождение и перевозка вещей">Driving and cargo</span></dt>
           <dd data-ru="Игроки могут сесть за руль, включить фары и положить вещи на сиденье. Сервер проверяет, кто ведёт машину, и передаёт другим игрокам данные о топливе, клаксоне и сирене.">Players can drive, switch on headlights and store gear on seats. The server checks who’s behind the wheel and shares fuel, horn and siren changes with nearby players.</dd>
         </div>
         <div>
@@ -200,7 +200,7 @@
         <p class="footnote" id="zgc"></p>
         <h3 id="load-title" data-ru="Объединение пакетов RakNet 4: A/B">RakNet 4 coalescing A/B</h3>
         <p class="prose" data-ru="В каждом прогоне боты 15 секунд двигались рядом в Малдро на localhost. В первых трёх сценариях каждый запрашивал 169 чанков. В последнем 100 ботов только двигались. Зомби, бой и искусственные потери пакетов отключены.">Headless bots moved together in Muldraugh for 15 seconds on localhost. Each bot requested 169 chunks in the burst runs. The steady run used movement alone. No zombies, combat or simulated packet loss.</p>
-        <p class="footnote" data-ru="Обе сборки Barricade: --release, barricade-proxy bench. Слева в каждой паре результат без объединения (fe1a90a), справа с объединением по MTU. 100% CPU соответствует одному логическому ядру.">Both Barricade builds: --release, barricade-proxy bench. Each pair shows coalescing off (fe1a90a) then on. In the first row, 100% CPU means one logical core.</p>
+        <p class="footnote" data-ru="Обе сборки Barricade: --release, barricade-proxy bench. Слева в каждой паре результат без объединения (fe1a90a), справа с объединением по MTU (f25eeb1). В первой строке 100% CPU соответствует одному логическому ядру.">Both builds used --release and barricade-proxy bench. Each pair shows coalescing off (fe1a90a) then on (f25eeb1). In the first row, 100% CPU means one logical core.</p>
         <table id="load" aria-labelledby="load-title"><thead></thead><tbody></tbody></table>
         <p class="footnote" id="admitted"></p>
         <p class="wan"><a href="https://github.com/xhthc/Barricade/blob/main/crates/barricade-raknet/tests/adversarial.rs" data-ru="Отдельный тест WAN">Separate WAN test</a> <span id="wan"></span></p>
@@ -210,6 +210,8 @@
     <section class="wrap section" id="progress" aria-labelledby="verification">
       <div class="heading"><h2 id="verification" data-ru="Протокол и проверки">Protocol &amp; verification status</h2><a href="https://github.com/xhthc/Barricade/blob/main/docs/STATUS.md"><span data-ru="Журнал проверок">Verification log</span><svg aria-hidden="true"><use href="#arrow"/></svg></a></div>
       <p class="prose" id="coverage"></p>
+      <p class="footnote" id="gates"></p>
+      <p class="footnote" data-ru="[UNIT-VERIFIED] В каталогах barricade-formats 5 093 предмета, 409 комплектов одежды (1 495 GUID), 965 рецептов и 241 машина. Для персонажей есть 25 профессий, 97 черт, 24 серии учебников и 35 навыков. В Малдро 37 316 зон, включая 9 686 парковочных мест. Каталог строительства содержит 219 записей BuildRecipe.">[UNIT-VERIFIED] The barricade-formats catalogs cover 5,093 items, 409 outfits (1,495 GUIDs), 965 recipes and 241 vehicles. Character data includes 25 occupations, 97 traits, 24 skillbook series and 35 perks. Muldraugh has 37,316 zones including 9,686 parking stalls. The build catalog contains 219 BuildRecipe entities.</p>
       <div class="filters pills" role="group" aria-labelledby="verification">
         <button data-filter="all" aria-pressed="true" data-ru="Все">All</button>
         <button data-filter="live" aria-pressed="false" data-ru="В игре">Live-Verified</button>
@@ -221,6 +223,13 @@
         <thead><tr><th scope="col" data-ru="Система">System</th><th scope="col" data-ru="Статус">Status</th><th scope="col" data-ru="Результат или задача">Result or next step</th></tr></thead>
         <tbody></tbody>
       </table>
+      <p class="footnote">
+        <a href="https://github.com/xhthc/Barricade/issues?q=is%3Aissue%20is%3Aclosed" data-ru="Закрыто 11 задач">11 issues closed</a><span data-ru=", включая роли">, including RBAC</span>
+        <a href="https://github.com/xhthc/Barricade/issues/2">#2</a><span data-ru=", циклы между модулями">, module cycles</span>
+        <a href="https://github.com/xhthc/Barricade/issues/12">#12</a><span data-ru=" и нагрузку на CPU при 100 ботах"> and CPU use with 100 bots</span>
+        <a href="https://github.com/xhthc/Barricade/issues/13">#13</a><span data-ru=". Открыты три:">. Three open:</span>
+        <a href="https://github.com/xhthc/Barricade/issues/1">#1</a>, <a href="https://github.com/xhthc/Barricade/issues/9">#9</a>, <a href="https://github.com/xhthc/Barricade/issues/14">#14</a>.
+      </p>
     </section>
 
     <section class="wrap section" id="quickstart" aria-labelledby="setup">
@@ -235,12 +244,13 @@ cd Barricade</code></pre>
         <pre><code>cargo build <span>--release</span> <span>--locked</span> -p <span>barricade-server</span></code></pre>
         <button><svg aria-hidden="true"><use href="#copy"/></svg><span data-ru="Копировать">Copy</span></button>
       </div>
-      <p class="prose" data-ru="В кавычках укажите путь к папке с игрой. Для теста используйте отдельное сохранение.">Replace the path in quotes with your game directory. Use a separate test save.</p>
+      <p class="prose" data-ru="В кавычках укажите путь к папке с игрой. Для теста используйте отдельное сохранение. В примере включены зомби и выбран набор Outbreak.">Replace the path in quotes with your game directory. Use a separate test save. This example enables zombies and selects the Outbreak preset.</p>
       <div class="command">
-        <pre><code>./target/release/barricade-server <span>--bind 127.0.0.1:16261</span> <span>--game-dir</span> <span>"&lt;path-to-ProjectZomboid&gt;"</span> <span>--save-dir ./barricade-test</span> <span>--zombies</span></code></pre>
+        <pre><code>./target/release/barricade-server <span>--bind 127.0.0.1:16261</span> <span>--game-dir</span> <span>"&lt;path-to-ProjectZomboid&gt;"</span> <span>--save-dir ./barricade-test</span> <span>--sandbox-preset Outbreak</span> <span>--zombies</span></code></pre>
         <button><svg aria-hidden="true"><use href="#copy"/></svg><span data-ru="Копировать">Copy</span></button>
       </div>
-      <p class="prose" data-ru="Запустите клиент с параметром -nosteam и подключитесь к 127.0.0.1:16261. Нажмите Ctrl+C, чтобы сохранить мир и остановить сервер. Не открывайте порт в интернет.">Launch the client with -nosteam and join 127.0.0.1:16261. Press Ctrl+C to save the world and stop the server. Keep the port off the public internet.</p>
+      <p class="prose" data-ru="Запустите клиент с -nosteam и отдельным -cachedir. Подключитесь к 127.0.0.1:16261. Нажмите Ctrl+C, чтобы сохранить мир и остановить сервер. Трафик не зашифрован. Не открывайте порт в интернет.">Launch the client with -nosteam and a separate -cachedir. Join 127.0.0.1:16261. Press Ctrl+C to save the world and stop the server. Traffic is unencrypted. Keep the port off the public internet.</p>
+      <p class="footnote"><span data-ru="Флаг --admin-users dev1 сохраняет роль Admin после проверки локальной учётной записи. Гости в режиме Open прав не получат.">The optional --admin-users dev1 flag grants a persistent Admin role after local credential verification. Open guests get no privileges.</span> <a href="https://github.com/xhthc/Barricade/blob/main/SECURITY.md#local-administrators" data-ru="Настройка доступа">Account setup</a></p>
       <p id="copy-result" role="status"></p>
       <p class="legal" data-ru="Barricade написан с нуля. Проект не связан с The Indie Stone и не получил одобрения студии. Файлы игры в поставку не входят. Скриншоты для проверки совместимости удалим по просьбе правообладателя.">Barricade is an independent clean-room project. It’s not affiliated with or endorsed by The Indie Stone. No game files are included. We’ll remove any compatibility screenshots at the rights holder’s request.</p>
     </section>

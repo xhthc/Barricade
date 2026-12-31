@@ -1,5 +1,5 @@
 {
-  "coverage": { "registered": 128, "total": 306, "actions": 52, "ordinary": 571, "native": 44, "unsafe": 0, "cycles": 0 },
+  "coverage": { "registered": 128, "total": 306, "actions": 52, "ordinary": 571, "native": 44, "unsafe": 0, "cycles": 0, "korsai": 350, "deslop": 30 },
   "benchmarks": {
     "commit": "f25eeb1",
     "bootMs": [342.2, 34322.2],
@@ -38,30 +38,34 @@
       }
     ],
     "reliable": 240,
-    "lossPercent": 10,
+    "lossPercent": 10.1,
     "errors": 0
   },
   "progress": [
     {
       "title": ["RakNet 4", "RakNet 4"],
       "checks": [
-        ["live", "The stock client stayed connected on a drive through Muldraugh with coalescing on.", "Во время поездки по Малдро с включённым объединением пакетов связь не прерывалась."],
+        ["live", "The stock client stayed connected during a drive with MTU coalescing on (149b428).", "На 149b428 во время поездки с объединением пакетов по MTU связь не прерывалась."],
         ["e2e", "Reliable messages arrived in order on all four channels despite packet loss and reordering.", "Несмотря на потери и перестановку пакетов, сообщения с гарантией доставки пришли по порядку на всех четырёх каналах."],
-        ["planned", "Run the 100-player load test with zombies and simulated WAN latency together.", "Повторить нагрузочный тест на 100 игроков с зомби и задержками сети."]
+        ["planned", "Run a one-hour test with 32 bots, then a 100-bot test with zombies, WAN latency and loss.", "Провести часовой тест с 32 ботами, затем прогон со 100 ботами, зомби, задержками и потерями пакетов."]
       ]
     },
     {
       "title": ["World & biomes", "Мир и биомы"],
       "checks": [
-        ["live", "The client loaded forest, yards and the four-lane highway as the player moved.", "По мере движения игрока клиент подгружал лес, дворы и четырёхполосное шоссе."],
-        ["e2e", "Two players tried to pick up the same forest find. Only one got the item and XP.", "Два игрока попытались забрать одну находку в лесу. Предмет и опыт получил только один."],
-        ["planned", "Check night streetlights in game. Five switch records already match the reference save byte for byte.", "Проверить уличное освещение ночью в игре. Пять записей фонарей уже побайтно совпадают с эталонным сохранением."]
+        ["live", "The four-lane highway streamed past x=10640. The player confirmed the forest fix on 9754341.", "Четырёхполосное шоссе подгружалось и за x=10640. На 9754341 игрок подтвердил, что лес выглядит как в оригинале."],
+        ["e2e", "Two players claimed the same forest find (0x001E..0x0020). Only one got the item and XP. FOR1 saves the depleted pool.", "Два игрока попытались забрать одну находку в лесу (0x001E..0x0020). Предмет и опыт получил только один. Сервер сохранил остаток ресурсов в FOR1."],
+        ["e2e", "The clock and climate advanced. WaterShut and ElecShut cut utilities on schedule. IsoGenerator state survived a restart.", "Время шло, погода менялась. Воду и электричество отключили в сроки из WaterShut и ElecShut. Состояние генератора IsoGenerator сохранилось после перезапуска."],
+        ["planned", "Check the road shadow in game (#9). Static overlay grouping matched on all 1,219 chunks.", "Проверить тень на дороге в игре (№ 9). Группировка статических слоёв совпала во всех 1 219 чанках."],
+        ["planned", "Check streetlights at night and Slot 1 audio at the new volume defaults. Five class-29 switches match the reference save.", "Проверить фонари ночью и звук первого клиента с новыми настройками громкости. Пять записей выключателей класса 29 совпали с эталонным сохранением."]
       ]
     },
     {
       "title": ["Inventory", "Инвентарь"],
       "checks": [
-        ["live", "A fire axe could be carried on the back and equipped with hotkey 1. Clothed corpses could be looted.", "Пожарный топор удалось закрепить на спине и взять в руки клавишей 1. С тел можно было снять одежду и забрать вещи."],
+        ["live", "Two clients in Muldraugh shared a door, used chat and moved loot with a progress bar. Neither log showed a Java exception.", "Два игрока в Малдро открывали общую дверь, общались в чате и переносили вещи с таймером. В логах обоих клиентов не было исключений Java."],
+        ["live", "Players looted clothed corpses and equipped a Fire Axe from the Back slot with hotkey 1.", "Игроки забирали вещи с одетых тел и доставали пожарный топор со спины клавишей 1."],
+        ["e2e", "Backpack transfers (0x08) preserved item IDs. Screwdriver model indices (BH2) stayed the same after transfer and restart.", "При переносе в рюкзаке (0x08) предметы сохранили свои идентификаторы. После переноса и перезапуска индекс модели отвёртки (BH2) не изменился."],
         ["e2e", "Two players tried to take the same item from a trunk. Only one got it and kept it after restart.", "Два игрока одновременно попытались забрать вещь из багажника. Она досталась одному и осталась у него после перезапуска."]
       ]
     },
@@ -69,44 +73,46 @@
       "title": ["Zombies", "Зомби"],
       "checks": [
         ["live", "Players encountered clothed zombies in town and zombies on the rural highway.", "Игроки встретили одетых зомби в городе и заметили зомби на загородном шоссе."],
-        ["e2e", "The server streams nearby zombies and sends sound events to the hearing system.", "Сервер передаёт клиентам данные о ближайших зомби и учитывает шум при выборе их цели."]
+        ["e2e", "ZombiePopulationDirector spawns nearby zombies from virtual counts. ZPOP preserves population counts across restarts.", "ZombiePopulationDirector создаёт зомби рядом с игроками. В ZPOP хранится численность популяции между запусками."],
+        ["planned", "Check population changes, handoffs between clients and corpse placement in longer sessions (#14).", "В долгой игровой сессии проверить численность зомби, передачу управления между клиентами и положение тел (№ 14)."]
       ]
     },
     {
       "title": ["Combat & health", "Бой и здоровье"],
       "checks": [
-        ["live", "Playtests covered stomping, bites, bleeding and bandaging individual wounds.", "В игре проверили удары ногой, укусы, кровотечение и перевязку отдельных ран."],
-        ["e2e", "The server checks weapon ownership and ammunition, then spends one round per accepted shot.", "Сервер проверяет, есть ли у игрока оружие и патроны. На каждый подтверждённый выстрел уходит один патрон."],
-        ["e2e", "Burpees cost endurance, increased Fitness and Strength XP and caused stiffness later.", "После бёрпи снизилась выносливость и вырос опыт силы и фитнеса. Позже заболели мышцы рук и ног."]
+        ["live", "Players survived multiple bites and scratches with bleeding. Bandaging showed a progress bar and a Bandaged status. Death opened the 0x0016 summary.", "Персонаж пережил несколько укусов и царапин с кровотечением. При перевязке появилась полоса прогресса, затем статус «Перевязано». После смерти открылся экран итогов 0x0016."],
+        ["e2e", "Tests covered eight firearm actions, empty shots (0x00AE), Knox infection and reanimation.", "В тестах проверили восемь действий с оружием, щелчок без патрона (0x00AE), инфекцию Нокс и превращение погибшего в зомби."],
+        ["e2e", "Both clients received 3D bandage data (0x0011). Scratches healed. Seven ISFitnessAction exercises use server checks and XP updates (0x00AC).", "Оба клиента получили данные для объёмной повязки (0x0011). Царапины зажили. Сервер проверяет семь упражнений ISFitnessAction и начисляет опыт (0x00AC)."]
       ]
     },
     {
       "title": ["Home & crafting", "Дом и ремёсла"],
       "checks": [
-        ["e2e", "Both clients received updates for closed curtains and barricade damage. A sheet rope spanned two floors.", "Оба клиента получили данные о закрытии штор и повреждении баррикады. Верёвка из простыней соединила два этажа."],
-        ["e2e", "Tests covered four recipes from the 965-entry catalog. Meat cooked in the oven, then burned.", "Из 965 рецептов в каталоге проверили четыре. Мясо в духовке сначала приготовилось, затем сгорело."],
+        ["live", "Players toggled stoves from the inventory panel. Players and zombies broke windows.", "Игроки включали плиту через инвентарь. Окна разбивали и игроки, и зомби."],
+        ["e2e", "Tests covered class-8 IsoCurtain records, LockedHouses, sheets, ropes, barricades, tree chopping, reading, pills, water and rest.", "Проверили шторы IsoCurtain класса 8, запертые дома LockedHouses, простыни, верёвки, баррикады, рубку деревьев, чтение, таблетки, воду и отдых."],
+        ["e2e", "Four recipes ran over UDP: MakeMeatPatty, RipSheets, OpenCannedFood and DisinfectBandage. Meat cooked in the oven, then burned (0x0088).", "По UDP проверили четыре рецепта: MakeMeatPatty, RipSheets, OpenCannedFood и DisinfectBandage. Мясо в духовке сначала приготовилось, затем сгорело (0x0088)."],
         ["planned", "Extend ingredient and tool handling beyond the tested recipes.", "Добавить обработку ингредиентов и инструментов для остальных рецептов."]
       ]
     },
     {
       "title": ["Vehicles", "Транспорт"],
       "checks": [
-        ["live", "The Sheriff Nyala reached fourth gear. Headlights, taillights and the Mechanics panel worked at night.", "На полицейской Nyala удалось разогнаться до четвёртой передачи. Ночью работали фары, задние фонари и панель механика."],
-        ["e2e", "Tests cover seat cargo, fuel, repeated door commands, the horn and saved siren and lightbar settings.", "Проверили груз на сиденьях, топливо, повторное открытие дверей, клаксон и сохранение режимов сирены и маячков."],
+        ["live", "The Sheriff Chevalier Nyala reached fourth gear. Headlights and taillights worked at night. Mechanics listed 41 parts.", "На полицейской Chevalier Nyala удалось разогнаться до четвёртой передачи. Ночью работали фары и задние фонари. В окне механика была видна 41 деталь."],
+        ["e2e", "Tests cover cargo capacity, fuel gauge data, door sync and WorldSound for the horn and siren. VEH6 saves siren and lightbar modes.", "Проверили вместимость, данные для указателя топлива, синхронизацию дверей и события WorldSound от клаксона и сирены. VEH6 хранит режимы сирены и маячков."],
         ["planned", "Retest the dashboard, cargo UI and audio with a stock client. Towing and crash simulation remain open.", "Перепроверить приборы, вместимость и звук в игре. Буксировка и расчёт столкновений пока в планах."]
       ]
     },
     {
       "title": ["Access & roles", "Доступ и роли"],
       "checks": [
-        ["live", "An administrator used NoClip, invisibility, God Mode and climate controls in the stock panel.", "В штатной панели администратор включал проход сквозь стены, невидимость и бессмертие, менял погоду."],
-        ["e2e", "Local accounts retain roles after reconnect. The server rejects privileged commands from ordinary users.", "Локальные учётные записи сохраняют роли после переподключения. Сервер отклоняет административные команды обычных игроков."]
+        ["live", "Admin dev1 used NoClip, invisibility, God Mode and climate controls in the stock Admin Panel.", "В штатной панели администратор dev1 включал проход сквозь стены, невидимость и бессмертие, менял погоду."],
+        ["e2e", "Local accounts use PBKDF2 in accounts.barricadedb. Tests cover checksum pins (0x0000), roles (0x0130), RBAC and the loopback guard. Issue #2 is closed.", "Сервер хранит хеши PBKDF2 в accounts.barricadedb. Проверили контрольные суммы (0x0000), роли (0x0130), права RBAC и запрет внешних подключений по умолчанию. Задача № 2 закрыта."]
       ]
     },
     {
       "title": ["SandboxOptions", "Песочница"],
       "checks": [
-        ["e2e", "All 269 Apocalypse keys match the reference in order and value. A UDP login verified Rising with overrides. Individual gameplay effects vary.", "Все 269 параметров Apocalypse совпали с эталоном по порядку и значениям. Подключение по UDP проверили с изменёнными настройками Rising. Часть параметров ещё не влияет на игру."]
+        ["e2e", "The loader reads five stock presets. All 269 Apocalypse keys matched in order and value. A UDP login verified Rising with overrides. Some settings have no gameplay effect yet.", "Сервер читает пять стандартных наборов. Все 269 параметров Apocalypse совпали с эталоном по порядку и значениям. Подключение по UDP проверили с изменёнными настройками Rising. Часть параметров ещё не влияет на игру."]
       ]
     },
     {

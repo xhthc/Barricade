@@ -1,81 +1,103 @@
-# Barricade Architecture (Build 42.23.0)
+# Barricade architecture
 
-[Build 42.23.0 Protocol Reference (306 opcodes)](protocol/README.md) · [Steam Auth Contract](STEAM_AUTH.md) · [Capture notes](PROTOCOL.md) · [Status log](STATUS.md) · [Known issues](KNOWN_ISSUES.md) · [Roadmap](ROADMAP.md)
-
-**Barricade** is organized as a six-crate Rust workspace (`barricade-*`). Every crate forbids `unsafe` (`unsafe_code = "forbid"`), and non-test code denies `unwrap`, `expect`, and `panic!`.
+Project Zomboid `42.23.0 bda9fe80f6`, `WorldVersion 253`. [Protocol reference](protocol/README.md) · [Steam authentication](STEAM_AUTH.md) · [Capture notes](PROTOCOL.md) · [Verification log](STATUS.md) · [Known issues](KNOWN_ISSUES.md) · [Roadmap](ROADMAP.md)
 
 ## Workspace crates
 
-| Crate | Scope | Dependencies boundary |
+The [workspace](../Cargo.toml) forbids `unsafe` in all six crates. Production code denies `unwrap`, `expect` and `panic!`. The server runs independently of the development proxy.
+
+| Crate | Responsibility | Workspace dependencies |
 | --- | --- | --- |
-| `barricade-core` | `BuildVersion::PZ_42_23` (`42.23.0`), `PeerId`, `OnlineId`, `ServerTick`, `SquareCoord`, `ChunkCoord`, `CellCoord`, `WorldPos`, delivery modes | Pure Rust types; zero I/O, async, or network dependencies |
-| `barricade-raknet` | RakNet 4 UDP server, handshake, 33-byte `UnconnectedPong`, reliability/ACK/NACK, separated ordered/sequenced channels, retry eviction, split reassembly, per-peer rate and size caps | `tokio`, `bytes`, `barricade-core` |
-| `barricade-protocol` | Bounded wire reader/writer, `PacketRegistry` (`108 / 306` top-level `0x86` opcodes + `2` RakVoice frames + nested `0x0099..=0x009E`), `26` typed `NetTimedAction` codecs, 16-class recursive `InventoryItem` codec, auth/checksum/RBAC (`0x0000`, `0x0130`, `0x0071`, `0x00E7..=0x00EA`, `0x00DF`), `0x00B4 WorldSound`, and combat/medical/house/zombie codecs | Pure codecs; zero `barricade-formats` or I/O dependencies |
-| `barricade-formats` | `.lotheader` / `.lotpack` / `.tiles` parsers, modular `chunk/` (`mod`, `loader`, `synth`, `verify`) v253 synthesizer (`0` `panic-reachable-from-pub`), `SandboxOptions` (`269` keys, `5` presets), `ItemCatalog` (`5,093` items), `LootTables` (`1,420` procedural / `1,715` rooms), `OutfitCatalog` (`409` outfits / `1,495` GUIDs), `CraftRecipeCatalog` (`965` recipes), `VehicleCatalog` (`241` vehicles + 11 physics fields), `CharacterCatalog` (`25` occupations, `97` traits, `24` skillbooks, `35` perks), `MapZoneCatalog` (`37,316` Muldraugh zones / `9,686` `ParkingStall`) + `VehicleZoneDistributions` (`55` tables), `EntityBuildCatalog` (`219` `BuildRecipe` entities), spawnpoints | File parsing and synthesis; zero networking |
-| `barricade-proxy` | Development-only local MITM relay, `.barricadecap` recorder, offline inspector, capture diffing, structural Milestone 1 auditor (`0x007D`/`0x007E`), and headless multi-player `bench` driver | Never required to run the server |
-| `barricade-server` | Fixed-tick authoritative engine (`20 Hz` default), `auth/` (`accounts.barricadedb` PBKDF2, offline CLI, fail-closed `SteamTicketVerifier` boundary), `runtime/` (direct per-peer bounded FIFO queues, spatial resident index, config, rate limiting), `handler/` (`auth`, `admin`, `chunks`, `player_actions/`, `house_actions/`, `simulation/`, `player_sync`, `world_objects`, `chat`, `notices`, `delivery`), `simulation/` (`combat`, `combat_armor`, `zombies`), `WorldState`, atomic `world.barricadedb` v5 storage | Orchestrates `barricade-raknet`, `barricade-protocol`, and `barricade-formats` |
-
-## World coordinates
-
-- **Chunk:** 8x8 squares (`CHUNK_SIZE_SQUARES = 8`).
-- **Cell:** 32x32 chunks, or 256x256 squares (`CHUNKS_PER_CELL = 32`).
-- **Z levels:** `-32` through `31` (Build 42 extended height range).
-- Coordinate conversions in `SquareCoord` and `ChunkCoord` use Euclidean division: square `(-1, 256)` belongs to chunk `(-1, 32)` and cell `(-1, 1)`.
-- Connected clients negotiate `chunk_grid_width` in `12..=20` (`13` default); crossing an 8-tile chunk boundary refreshes `0x0027 ServerMap` and spatial subscriptions.
+| [barricade-core](../crates/barricade-core/src) | Build version, IDs, ticks, coordinates and delivery modes. No I/O. | None |
+| [barricade-raknet](../crates/barricade-raknet/src) | RakNet 4 handshake, UDP framing, MTU coalescing, ACK/NACK, retries, split reassembly and per-peer limits | `core` |
+| [barricade-protocol](../crates/barricade-protocol/src) | Bounded game codecs, packet registry, typed actions and recursive 16-class item encoding | `core` |
+| [barricade-formats](../crates/barricade-formats/src) | Map and script readers, v253 chunk synthesis, catalogs and sandbox presets | `core` |
+| [barricade-proxy](../crates/barricade-proxy/src) | Local relay, private `.barricadecap` files, offline inspection, capture comparison, M1 audit and load tests | `core`, `raknet` |
+| [barricade-server](../crates/barricade-server/src) | Login, fixed-tick simulation, player sessions, action validation and snapshots | `core`, `raknet`, `protocol`, `formats` |
 
 ## Runtime data flow
 
 ```text
-Stock PZ 42.23.0 Client (UDP)
-            │
-            ▼
-┌────────────────────────┐  PeerEvent / OutboundPacket (bytes::Bytes + reliability + ch 0..14)
-│    barricade-raknet    │  UDP framing, MTU 1400, ACK/NACK, split reassembly, rate limits
-└───────────┬────────────┘
-            │
-            ▼
-┌────────────────────────┐  PacketRegistry::validate_incoming (direction, auth stage, max bytes)
-│   barricade-protocol   │  Bounded codecs (108 top-level opcodes + 0x2C/0x2D + 0x0099..0x009E)
-└───────────┬────────────┘
-            │
-            ▼
-┌────────────────────────┐  Fixed-tick authoritative loop (20 Hz default)
-│    barricade-server    │  auth/ · runtime/ (direct FIFO) · handler/ · simulation/ · WorldState
-└──────┬──────────┬──────┘
-       │          │
-       ▼          ▼
-barricade-formats  world.barricadedb v5 + accounts.barricadedb
-(Muldraugh         (blocking pool atomic lock + temp + rename,
- .lotpack,          CRC-32, WorldDictionary, PBKDF2 accounts/roles,
- .tiles,            doors, interactables, items, profiles +
- scripts,           IsoPlayer.save, corpses, curtains,
- Lua loot/zones)    barricades, trees, survival)
+Stock client (RakNet 4 UDP)
+    ↕  datagrams, sequence numbers and ACK/NACK
+barricade-raknet   server.rs: socket and fair flushing
+                   server/session.rs: per-peer frames, ordering and retries
+    ↕  PeerEvent / OutboundPacket
+barricade-server   runtime/engine.rs: tick, limits and dispatch
+    ├─ barricade-protocol: registry and bounded codecs
+    ├─ runtime/session.rs: player identity and login stage
+    ├─ auth/: local accounts, roles and Steam provider contract
+    ├─ handler/ and simulation/: actions and world updates
+    └─ WorldState: map changes, inventories, profiles and snapshots
+         ├─ barricade-formats: local map, loot and scripts
+         └─ storage.rs: world.barricadedb
 ```
 
-1. **Startup:** `barricade-server` validates the fail-closed Steam/NoSteam bind policy before opening sockets or account locks, then loads `ServerConfig` and `accounts.barricadedb` on the blocking thread pool. With `--game-dir`, `barricade-formats` parses `516` `.tiles` sheets (`60,779` sprites), `1,420` procedural + `1,715` room Lua loot tables, `1,004` item script files (`5,093` items in stock Build `42.23.0` Java `HashMap` bucket order), `409` vanilla outfits (`1,495` clothing GUIDs via `OutfitCatalog`), `269` `SandboxOptions` across `5` vanilla presets, and Muldraugh spawnpoints once into memory. (`CraftRecipeCatalog`, `VehicleCatalog`, `CharacterCatalog`, `MapZoneCatalog`, `VehicleZoneDistributions`, and `EntityBuildCatalog` are ready in `barricade-formats` for Sprint 11 / Wave 4 server hookups.)
-2. **Ingress validation, auth/RBAC, and direct per-peer delivery:** `barricade-raknet` enforces per-peer MTU, split limits (`1 MiB` max), connection caps, retry eviction, and idle timeouts before delivering reassembled payloads. `barricade-server` applies per-peer token-bucket rate limiting (`512` pkt/s default, burst `512`, `20` strikes disconnect), validates packets via `PacketRegistry::validate_incoming` (`PreAuthAllowed` -> `AuthenticatedOnly` -> `InWorldOnly`), verifies account passwords off-tick (`100k` PBKDF2 worker pool), enforces optional `0x0000` checksum pins and `0x0130` RBAC capabilities (`handler/admin.rs`), and sends outbound frames through direct per-peer bounded FIFO queues (`runtime/engine/direct.rs` + `outlet.rs`) across Build `42.23.0` channels `0..14`. `0x002B RequestData` streams shared 200-part windows gated by `PartDataACK (type = 4)` up to `50 MiB`.
-3. **Chunk synthesis and loot:** On `0x0029 RequestZipList`, `handler/chunks.rs` schedules per-peer chunk queues (16 per peer / 64 total per tick) backed by a 512-entry compressed terrain LRU cache and `NativeMapChunkProvider` (16-cell LRU). Synthesis (`chunk/synth.rs`) extracts doors, windows, stoves, light switches, containers, per-square rooms, and `zombie_intensity`, rolls deterministic vanilla `ItemPickerJava` loot once per chunk, and replies `SameOnServer` when client CRC-32 matches.
-4. **Timed actions, batch transfers, and survival/combat:** `0x0078` reserves and commits atomic batches of up to 64 distinct items across player inventories, nested bags (`0x08`, 8 levels), corpses (`0x01`), and existing vehicle parts (`0x06`/`0x05`). `0x007A` schedules `26` typed actions covering doors/windows/appliances, eating/drinking, hotbar Back/Belt attach, first aid (`ISApplyBandage`, `ISDisinfect`, `ISRemoveGlass`, `ISStitch`), curtains/sheets/ropes, 4-plank barricades, native tree felling, reading, pills, water, rest, and clothing; `0x00C6` handles stove button commands. When `--zombies` is enabled, `handler/simulation/{zombies,combat,combat_sounds,zombie_hearing}.rs` and `simulation/{combat,combat_armor,zombies}.rs` manage outdoor spawns, single-peer ownership, `3 s` stationary keepalive, `OutfitCatalog` clothed corpses, 14-item clothing armor defense (`0x009F`/`0x0095`), `0x00B4 WorldSound`, hit/ammo/door-thump validation, and lootable corpses.
-5. **Session lifecycle and character resume:** Returning players reload saved slot `0` characters via `0x0004 LoadPlayerProfile` (case-insensitive profile lookup) and skip `0x0005 CreatePlayer`; `0x0006 PlayerConnect` emits `0x0027 ServerMap`, `0x006E MetaData`, channel-0-ordered initial `0x00A8 PlayerStats` behind `0x0007 ConnectedPlayer`, full starter + worn clothing, and persisted hotbar/backpack state. Disconnecting `InWorld` peers trigger `0x0069 PlayerTimeout` and `0x010F PlayerLeaveChat`, FIFO `OnlineId` + `session_generation` fencing, and zombie ownership handoff.
+### Startup and admission
 
-## Persistence (`world.barricadedb` v5)
+`main.rs` loads TOML and applies CLI overrides. The [engine](../crates/barricade-server/src/runtime/engine.rs) checks the Steam and bind policy before opening the UDP listener. With `--steam-auth-required`, the missing Valve adapter returns `SteamAuthNotConfigured`. Without Steam, a non-loopback bind requires the explicit CLI override. Use `127.0.0.1:16261` for tests. The stock transport is unencrypted ([#1](https://github.com/xhthc/Barricade/issues/1)).
 
-- Binary file header (`24` bytes): magic `BARRDB01`, format version `5`, target `BuildVersion` (`42.23.0`), payload length, and IEEE CRC-32.
-- Atomic writes run off the async runtime thread using an OS file lock (`world.barricadedb.lock`), temp file (`world.barricadedb.tmp`), and replace. Corrupt snapshots or mismatched `world_name` halt startup instead of silently wiping state.
-- Persists `world_name`, `world_seed`, `tick`, `doors`, `stoves`, `light_switches`, `windows`, `profiles` (case-insensitive key -> canonical username, last position, health, offline inventory, and bounded `IsoPlayer.save` character blob with stats/equipment/worn items/hotbar/injuries), `items` (including remaining `food_fraction` and bag/body/vehicle tags), `seeded_loot_chunks`, and `WorldDictionary` (`full_type -> i16`, `next_dict_info_id`, tombstones).
-- Backward-compatible reader loads v1–v4 snapshots and upgrades to v5 on save. Optional `CMB1` (`6ee1249`) and `WV21` (`78fb93f`) tails store corpse slots, player health, weapon ammo, door damage, curtains/sheets/ropes, barricades, felled trees, and survival state; snapshots written with these tails cannot be read by older pre-TZ-19 servers.
-- Default autosave runs every 60 seconds (`autosave_interval_secs = 0` limits saves to graceful shutdown); shutdown waits for any active autosave before flushing the final snapshot.
+World loading and file writes use the blocking pool. Account workers check the stock client credential against `accounts.barricadedb` using 100,000 rounds of PBKDF2-HMAC-SHA256. `Open`, `AutoCreate` and `Whitelist` govern enrollment. `--admin-users` can promote a named, credential-verified account. Guests cannot receive that role. The server checks optional `0x0000` checksum pins during bootstrap and gates commands by role (`0x0130`). See [local administrator setup](../SECURITY.md#local-administrators).
 
-## Security invariants and current gaps
+The [packet registry](../crates/barricade-protocol/src/registry.rs) validates direction, session stage and payload bounds. It registers `128 / 306` top-level `0x86` opcodes. RakVoice `0x2C`/`0x2D` and combat targets `0x0099..=0x009E` inside `0x0098` are outside that count. `strict_unknown_packets` defaults to `false`: the server logs unknown opcodes without dispatching them. The default packet limit is 512 per second per peer, with a burst of 512 and disconnect after 20 strikes.
 
-- All network input is untrusted: lengths, collection counts, float finiteness, coordinates (`z` in `-32..=31`), container ownership and bag ancestry, interaction reach, zombie ownership, attack intervals, PvP/safety flags, and chat author binding are checked server-side.
-- `strict_unknown_packets` defaults to `false` (discovery mode logs unknown `0x86` opcodes without dispatching them).
-- **Implemented (`ae438f3`):** fail-closed non-loopback `-nosteam` guard, `AuthProvider` / `SteamTicketVerifier` contract ([STEAM_AUTH.md](STEAM_AUTH.md)), `100k` PBKDF2-HMAC-SHA256 `accounts.barricadedb` + offline CLI, `0x0000` checksum pins, and typed `0x0130` RBAC enforcement (`0x0071`/`0x00E7..=0x00EA`/`0x00DF`).
-- **Not implemented yet:** live Valve `SteamGameServer` SDK backend (`#1`), wire transport encryption, extended admin UI commands, and full movement collision/speed bounds. Keep `bind_addr` on loopback (`127.0.0.1`) until live Steam authentication lands.
+### Sessions and delivery
+
+`0x002B RequestData` sends windows of 200 parts, up to 50 MiB per resource. `PartDataACK` (type 4) advances the window. Returning players use `0x0004 LoadPlayerProfile` to restore slot 0 and skip `0x0005 CreatePlayer`. On `0x0006`, the server sends `0x0027 ServerMap` and `0x006E MetaData`. Channel 0 orders the initial `0x00A8` stats behind `0x0007 ConnectedPlayer`. Disconnects trigger chat departure, timeout broadcasts and zombie ownership transfer. Session generations distinguish recycled `OnlineId` values.
+
+[Direct delivery](../crates/barricade-server/src/runtime/engine/direct.rs) uses a bounded FIFO per peer. [RakNet sessions](../crates/barricade-raknet/src/server/session.rs) pack frames for one peer up to the negotiated MTU. `ReliableOrdered` and sequenced traffic have separate tracking. An ACK covers a datagram; retries carry only reliable frames. The [socket loop](../crates/barricade-raknet/src/server.rs) rotates between peers so chunk bursts cannot monopolize a flush. Game traffic uses channels `0..14`.
+
+Spatial subscriptions limit recipients. With 100 bots in one area each movement still has up to 99 recipients. Coalescing reduced datagrams per second from 80,470.6 to 20,832.8 in the 15-second steady run. See the [A/B measurements and limits](BENCHMARKS.md).
+
+## World coordinates and chunks
+
+A chunk covers 8×8 squares. A cell spans 32×32 chunks (256×256 squares). Levels range from `-32` to `31`. Euclidean division puts square `(-1, 256)` in chunk `(-1, 32)` and cell `(-1, 1)`.
+
+The client negotiates `chunk_grid_width` in `12..=20` (default 13). Crossing a chunk boundary refreshes `0x0027` and subscriptions. [Chunk requests](../crates/barricade-server/src/handler/chunks.rs) (`0x0029`) share a budget of 64 chunks per tick, at most 16 per peer. A 512-entry LRU caches compressed terrain. Matching CRC-32 values yield `SameOnServer` replies. Mutable objects sync separately.
+
+With `--game-dir`, the native map provider reads `.lotheader`, `.lotpack` and `.tiles`. The [synthesizer](../crates/barricade-formats/src/chunk/synth.rs) builds v253 squares with trees, doors, windows, appliances, light switches and containers. Loot rolls use room and container data once per seeded chunk. Class-29 streetlight records carry an active fixed switch; the client decides when to draw light based on time and power.
+
+### Build 42.23.0 catalogs `[UNIT-VERIFIED]`
+
+These are parser results. The server uses selected entries for gameplay; a catalog count alone says nothing about how many recipes, vehicles or entities a player can use.
+
+| Data | Installed definitions |
+| --- | --- |
+| Tiles, `ItemCatalog`, `LootTables` | 516 tilesets, 60,779 sprites, 5,093 items, 1,420 procedural tables and 1,715 room mappings. The item codec handles 5,092 non-`Animal` items. |
+| `OutfitCatalog` | 409 outfits and 1,495 clothing GUIDs |
+| `CraftRecipeCatalog`, `EntityBuildCatalog` | 965 recipes and 219 `BuildRecipe` entities |
+| `VehicleCatalog`, `VehicleZoneDistributions` | 241 vehicles and 55 distribution tables |
+| `CharacterCatalog` | 25 occupations, 97 traits, 24 skillbook series and 35 perks |
+| `MapZoneCatalog` | 37,316 Muldraugh zones including 9,686 parking stalls |
+| `SandboxOptions` | 269/269 settings and five presets. Overrides apply in order: `SandboxVars.lua`, `sandbox.toml`, then `[sandbox]` in the server config. |
+
+## Actions and simulation
+
+The default clock runs at 20 Hz. `0x0078` reserves and revalidates batches of up to 64 items. It checks ownership, reach, bag ancestry and capacity for player bags (`0x08`, eight levels), corpses (`0x01`), direct vehicle parts (`0x06`) and bags inside parts (`0x05`). Cancellation and disconnect release reservations.
+
+The [action codecs](../crates/barricade-protocol/src/packets/actions) support 52 named `NetTimedAction` requests (`0x007A`). `handler/house_actions/` covers curtains, barricades, tree chopping and survival. `handler/player_actions/` validates firearms, crafting, oven heat, treatment and fitness. The 3D bandage projection uses `0x0011`; exercise XP uses `0x00AC`. Foraging (`0x001E..0x0020`) checks the shared pool before granting an item and XP.
+
+`--zombies` enables the [population director](../crates/barricade-server/src/simulation/population/mod.rs). It tracks virtual counts by cell, chunk and room, brings nearby zombies into the active set (default cap 512) and updates migration and respawn. Each active zombie has at most one client owner. Combat checks equipment, range, ammo, cooldown and PvP policy. `0x00B4 WorldSound` supplies hearing events. Virtual counts do not preserve individual health and outfits.
+
+Vehicles load by default with a local catalog. `--no-vehicles` disables the fleet without deleting it. The server checks driver authority, time, motion and wheel bounds. The installed part item supplies cargo and fuel capacity. Timed actions operate doors. `0x00C6` commands control the horn, siren and lightbar. Collision simulation and towing remain open.
+
+## Persistence
+
+[Storage](../crates/barricade-server/src/storage.rs) writes a 24-byte header with `BARRDB01`, format version 5, target build, payload length and IEEE CRC-32. The writer holds `world.barricadedb.lock`, writes `world.barricadedb.tmp` and replaces `world.barricadedb` by same-directory rename. A corrupt file or mismatched `world_name` stops startup. Autosave defaults to 60 seconds. Setting `autosave_interval_secs = 0` leaves the final graceful-shutdown save enabled.
+
+The [snapshot reader](../crates/barricade-server/src/world/snapshot.rs) accepts v1–v4 and writes v5 on the next save. The payload retains the seed, tick, seeded loot, objects, item locations, food fractions, dictionary IDs and tombstones. Profiles include the bounded `IsoPlayer.save` blob, position, stats, wounds and equipment. Optional blocks extend the format:
+
+| Tag | State |
+| --- | --- |
+| `CMB1` | Corpse slots, health, ammunition and door damage |
+| `WV21`, `NCR1` | House and survival state, sheets, ropes, barricades, felled trees and native curtains |
+| `OWV1`, `ITV1` | Outfit items and item appearance overrides |
+| `W3LF`, `COOK` | Generators, firearm state, infection and cooking |
+| `VEH6` | Vehicles, cargo references, fuel, doors, windows, keys, siren and lightbar modes. The reader also accepts `VEH4` and `VEH5`. Occupants and driver authority are transient. |
+| `ZPOP`, `FOR1` | Virtual population and foraging depletion/refill state |
+
+Back up the save directory before changing versions. Older binaries cannot read newer blocks even when the file header still says v5. Account verifiers, roles and bans live separately in `accounts.barricadedb`.
 
 ## Verification baseline
 
-- `464` default unit and headless UDP E2E tests pass via `cargo nextest run --workspace --locked` without game files (`0` failing doctests).
-- `24` `#[ignore]` local Build `42.23.0` / M1 capture tests verify all `5,092` non-`Animal` items, `5,093` `WorldDictionary` IDs, `409` vanilla outfits (`1,495` GUIDs), `965` `craftRecipe` definitions, `241` extended vanilla vehicles, `25` occupations / `97` traits / `24` skillbook series / `35` perks, `37,316` Muldraugh map zones (`9,686` `ParkingStall`) + `55` `VehicleZoneDefinition` tables, `219` `BuildRecipe` entities, `269` `SandboxOptions` across `5` presets, `169 / 169` Muldraugh chunks, 4-town spawn grids, `1,122` real `server-ref` chunks, `0` static overlay grouping diffs across `1,219` `server-ref` chunks (`78,008` squares), native zombie/corpse/armor/door/tree E2E flows, and `6,775` stock M1 server packet deliveries.
-- Static checks: `korsai 0.24.0` (`375` stored / `374` active baselined findings, down from `482`, `0` new, `0` unused notes; `0` `panic-reachable-from-pub` in `barricade-formats`) and `deslop-please` (`41` allow entries, down from `70`, `0` new; `0` module cycles, `0` `long-file`, `0` `wide-directory` across all 6 crates).
-- See [protocol/README.md](protocol/README.md) for the complete 306-opcode reference, [STEAM_AUTH.md](STEAM_AUTH.md) for the Steam adapter contract, [PROTOCOL.md](PROTOCOL.md) for capture notes, and [STATUS.md](STATUS.md) for verification logs.
+`615` tests passed across 31 binaries: `571` offline, `44` serial native `#[ignore]` checks with `PZ_GAME_DIR` and `BARRICADE_SANDBOX_DIR`. All six crates have 0 `unsafe` blocks and 0 module cycles. `korsai`: 350 baselined, 0 new, 0 notes. `deslop-please`: 30 allowed, `ok`, 0 `long-file` and 0 `wide-directory`. See [commands](../CONTRIBUTING.md) and [remaining authority checks](KNOWN_ISSUES.md).

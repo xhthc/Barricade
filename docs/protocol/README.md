@@ -2,6 +2,8 @@
 
 Independent interoperability documentation for Project Zomboid Build `42.23.0` (`WorldVersion 253`); no game source or assets included.
 
+**Barricade coverage (`bda9fe80f6`):** [128 / 306 top-level opcodes](../../crates/barricade-protocol/src/registry.rs). The count excludes two RakVoice negotiation frames (`0x2C`, `0x2D`) and nested targets `0x0099..=0x009E` inside `0x0098`. Typed `NetTimedAction` handlers cover 52 actions. See [verification status](../STATUS.md) for tested behavior.
+
 This reference covers the wire protocol, map and chunk serialization, player replication, inventory codecs, zombie and combat synchronization, vehicles, utilities, farming, animals, and `GameEntity` components used by Build `42.23.0` clients and dedicated servers.
 
 ## Document Index

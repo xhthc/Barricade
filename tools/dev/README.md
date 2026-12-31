@@ -1,10 +1,23 @@
-# Barricade Clean Vanilla PZ 42.23 Dev Harness (`tools/dev/`)
+# Local Project Zomboid 42.23.0 tests on Windows
 
-One-command PowerShell launchers for running an isolated, zero-mod **Project Zomboid Build 42.23** reference server, `barricade-proxy`, `barricade-server`, and 1-2 clean vanilla clients on Windows (works in **Windows PowerShell 5.1** and **PowerShell 7+**).
+Run the scripts from the repository root in Windows PowerShell 5.1 or PowerShell 7+. They use separate profiles for Build `42.23.0 bda9fe80f6` (`WorldVersion 253`). Keep `-nosteam` tests on loopback. The server cannot verify Steam tickets ([#1](https://github.com/xhthc/Barricade/issues/1)).
 
-## Quick Start: One-Click Rust `barricade-server` + Clean Vanilla Clients (`play-barricade.ps1`)
+## Headless checks
 
-Run from the repository root to build & start `barricade-server` (native Muldraugh, isolated save dir) in its own console window and launch 2 clean vanilla PZ `42.23.0` clients automatically:
+The [615 tests](../../docs/STATUS.md) run without opening game windows. The first command runs 571 tests without game files. The other 44 need a licensed installation, the reference saves and the M1 capture in the [test sandbox](../../CONTRIBUTING.md).
+
+```powershell
+cargo nextest run --workspace --locked
+$env:PZ_GAME_DIR = "<path-to-ProjectZomboid>"
+$env:BARRICADE_SANDBOX_DIR = "<sandbox-dir>"
+cargo nextest run --workspace --locked --run-ignored only --test-threads 1
+```
+
+For cold boot and 30 seconds idle with no players, see [bench-compare.ps1 and the results](../../docs/BENCHMARKS.md). Windows ZGC maps shared heap pages more than once, inflating the working set while excluding part of the heap from private memory. The 2/32/100-bot RakNet runs and the WAN simulation are separate tests.
+
+## Start the server and clients
+
+`play-barricade.ps1` builds the server, starts it in a separate console and opens the requested number of stock clients. The default is one client. For two:
 
 ```powershell
 .\tools\dev\play-barricade.ps1 -Players 2
@@ -19,14 +32,14 @@ Other common modes:
 # Mute both clients for this session
 .\tools\dev\play-barricade.ps1 -Players 2 -NoSound
 
-# Maximum speed / minimal RAM (release build) with zombies enabled
+# Release build with zombies enabled
 .\tools\dev\play-barricade.ps1 -Players 2 -Release -Zombies
 
 # Release build with zombies, Outbreak sandbox preset, and a fresh world
 .\tools\dev\play-barricade.ps1 -Players 2 -Release -Zombies -SandboxPreset Outbreak -ResetWorld
 
-# Single-player admin playtest (release, zombies, Outbreak preset, fresh world)
-.\tools\dev\play-barricade.ps1 -Players 1 -Release -Zombies -SandboxPreset Outbreak -AdminUsers dev1 -ResetWorld
+# Use a previously enrolled local account in this sandbox
+.\tools\dev\play-barricade.ps1 -Players 1 -Release -Zombies -SandboxPreset Outbreak -AdminUsers dev1
 
 # Wipe only <SandboxDir>\barricade-world\world.barricadedb* and start a fresh Muldraugh world
 .\tools\dev\play-barricade.ps1 -Players 2 -ResetWorld
@@ -35,17 +48,21 @@ Other common modes:
 - **Connect in-game:** `JOIN -> IP: 127.0.0.1 | Port: 16261 | Username: dev1` (and `dev2` in Slot 2).
 - **Test restart persistence:** Press `Ctrl+C` in the `barricade-server` window (flushes `world.barricadedb`), then re-run `.\tools\dev\play-barricade.ps1 -Players 2` **without** `-ResetWorld` and reconnect.
 - If `<SandboxDir>\env.json` does not exist yet, `play-barricade.ps1` automatically runs `setup-clean-pz.ps1` first.
+- `-AdminUsers dev1` passes `--admin-users dev1`. Only credential-verified accounts can receive the persistent role. A guest in `Open` mode gets no privileges. Follow [local administrator setup](../../SECURITY.md#local-administrators) using the same save directory. The launcher rewrites `barricade.toml` on startup.
+- `-SandboxPreset` selects one of the five installed presets (`Apocalypse` by default). `-Zombies` opts into population simulation. Vehicles load by default with the game catalog; `-NoVehicles` disables them without deleting saved vehicles.
+- Stop the server before `-ResetWorld`. The play launcher removes `world.barricadedb*`, leaving `accounts.barricadedb` intact. Back up the sandbox before changing server versions. Older binaries cannot read `VEH6` saves.
 
 ### Client audio
 
-Both launchers start Slot 1 at **10/10** for effects, music, ambience, vehicle engines, and jump scares. Each launch sets only those five levels in `<SandboxDir>\client-p1\options.ini`. This overrides the quiet setup defaults (`soundVolume=2`, `musicVolume=0`) and any later changes to those levels. Voice and display preferences stay intact.
+`play-barricade.ps1` calls `start-client.ps1`. Each unmuted Slot 1 launch sets effects, music, ambience, vehicle engines and jump scares to **10/10** in `<SandboxDir>\client-p1\options.ini`. This overrides the quiet setup defaults (`soundVolume=2`, `musicVolume=0`) and any later changes to those levels. Voice and display preferences stay intact.
 
 Slot 2 always starts muted to avoid duplicate audio. Use `-NoSound` with `play-barricade.ps1` or `start-client.ps1 -Slot 1` to mute Slot 1 too. Muted clients use the game's `-nosound` flag for that session and skip the volume update. [This flag can also affect voice chat.](https://pzwiki.net/wiki/Startup_parameters)
 
-## Isolation & Safety Guarantee
+## Sandbox paths
 
-- **`%USERPROFILE%\Zomboid` is NEVER touched.** All clean profiles, configs, saves, logs, and `.barricadecap` captures live outside git in `<SandboxDir>` (resolved from `-SandboxDir`, then `$env:BARRICADE_SANDBOX_DIR`, otherwise defaulting to `%LOCALAPPDATA%\barricade-pz-clean`).
-- **Steam Workshop and your Steam `ProjectZomboid` install are NEVER modified.**
+- Use a dedicated directory outside the repository and `%USERPROFILE%\Zomboid`. The scripts look for `-SandboxDir`, then `$env:BARRICADE_SANDBOX_DIR`, then `%LOCALAPPDATA%\barricade-pz-clean`. Client profiles, reference saves, logs and `.barricadecap` captures go there. Keep captures private.
+- `play-barricade.ps1` stores the Rust world and accounts in `<SandboxDir>\barricade-world`. The separate `start-barricade.ps1` launcher runs from the repository root without `--save-dir`, so it uses `data/world`. Its `-SandboxDir` only helps locate the game installation. Use the [direct server command](../../README.md#quick-start) to choose a different save.
+- The launchers read your Steam installation and leave Workshop files in place.
 - If your Steam client `ProjectZomboid64.json` has injected mod VM arguments (such as `-agentlib:zbNative` or `-javaagent:`), `setup-clean-pz.ps1` generates a sanitized copy at `<SandboxDir>\ProjectZomboid64.clean.json` and `start-client.ps1` passes it via `-pzexeconfig` while leaving your Steam install intact.
 
 ---
@@ -66,11 +83,11 @@ To wipe only the reference server's world (`server-ref\Saves`) and reset `barric
 
 ---
 
-## Scenario A: Record Clean 42.23 Traffic Through `barricade-proxy`
+## Scenario A: Record stock 42.23.0 traffic
 
 Open separate PowerShell terminals from the repository root:
 
-1. **Terminal 1 - Official Vanilla Reference Server** (4 GB RAM, localhost `127.0.0.1:16261` / UDP `16262`):
+1. **Terminal 1: stock reference server** (4 GiB maximum heap, localhost `127.0.0.1:16261` / UDP `16262`):
    ```powershell
    .\tools\dev\start-ref-server.ps1
    ```
@@ -100,7 +117,7 @@ Open separate PowerShell terminals from the repository root:
 
 ---
 
-## Scenario B: 1-Click Rust `barricade-server` + 2 Clean Clients
+## Scenario B: Start Barricade and two clients separately
 
 1. **Terminal 1 - Start `barricade-server`** (binds `127.0.0.1:16261` and automatically reads `GameDir`/`clientDir` from `<SandboxDir>\env.json` to pass `--game-dir`):
    ```powershell
@@ -142,8 +159,8 @@ Open separate PowerShell terminals from the repository root:
 3. **Compare Reference vs Candidate Captures (`barricade-proxy diff`)**:
    ```powershell
    .\tools\dev\diff-captures.ps1 `
-       <SandboxDir>\captures\<ref>_ref_2p_m1.barricadecap `
-       <SandboxDir>\captures\<cand>_rust_2p_m1.barricadecap `
+        "<SandboxDir>\captures\<ref>_ref_2p_m1.barricadecap" `
+        "<SandboxDir>\captures\<cand>_rust_2p_m1.barricadecap" `
        -Direction both -Limit 50 -Redact
    ```
    The Markdown diff report highlights handshake parity (`protocol_version`, MTU, `0x2c`/`0x2d`), missing/extra `0x86` packet IDs, and the exact first sequence divergence step.
@@ -164,4 +181,4 @@ Open separate PowerShell terminals from the repository root:
 | `inspect-latest.ps1` | Inspect the newest `.barricadecap` capture in `<SandboxDir>\captures` | `-SandboxDir`, `-Timeline`, `-Hex`, `-PacketId` |
 | `diff-captures.ps1` | Compare Reference vs Candidate `.barricadecap` captures via `barricade-proxy diff` | `Reference`, `Candidate`, `-Direction`, `-Limit`, `-Redact` |
 
-Note: `--no-vehicles` landed on `main` (`9754341`); `--admin-users` targets the matching server CLI flag added on the post-`f25eeb1` server branch. Leave `-AdminUsers` empty and `-NoVehicles` unset when running older `f25eeb1` binaries directly.
+Both `--no-vehicles` (`9754341`) and `--admin-users` (`f2b4eda`) are on `main`. Omit these flags when reproducing the `f25eeb1` benchmarks with the older binary.

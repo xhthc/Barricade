@@ -85,7 +85,7 @@ function telemetry(b) {
   $('#udp').replaceChildren(number(steady.udp[1], 1), drop(steady.udp));
   $('#memory').replaceChildren(`${number(steady.private[1], 1)}–${number(burst.private[1], 1)}`, node('small', text('MiB', 'МиБ')));
   $('#errors').textContent = `${b.errors} ${text('errors', 'ошибок')}`;
-  $('#loss').textContent = text(`WAN test · ${b.lossPercent}% loss`, `Тест WAN · потери ${b.lossPercent}%`);
+  $('#loss').textContent = text(`WAN test · ${number(b.lossPercent, 1)}% loss`, `Тест WAN · потери ${number(b.lossPercent, 1)}%`);
   $('#reliable').textContent = `${b.reliable}/${b.reliable} ${text('reliable', 'доставлено')}`;
 
   // The plot connects measured burst runs only. X is player count, Y is % of one logical core.
@@ -124,10 +124,10 @@ function idleComparison(b) {
   const ram = b.privateMiB;
   const mib = text('MiB', 'МиБ');
   const ratio = pair => `${number(pair[1] / pair[0], 1)}×`;
-  const faster = text(`${ratio(boot)} faster`, `в ${number(boot[1] / boot[0], 1)} раза быстрее`);
-  const lower = text(`${ratio(ram)} lower`, `в ${number(ram[1] / ram[0], 1)} раза меньше`);
-  comparison($('#boot'), text('Cold boot', 'Холодный запуск'), boot, ms => `${number(ms / 1000, 2)} ${text('s', 'с')}`, faster);
-  comparison($('#ram'), text('Idle private RAM', 'Память в простое'), ram, value => `${number(value, 1)} ${mib}`, lower);
+  const bootRatio = text(`Java: ${ratio(boot)} as long`, `Java: в ${number(boot[1] / boot[0], 1)} раза дольше`);
+  const ramRatio = text(`Java: ${ratio(ram)} as much`, `Java: в ${number(ram[1] / ram[0], 1)} раза больше`);
+  comparison($('#boot'), text('Cold boot', 'Холодный запуск'), boot, ms => `${number(ms / 1000, ms < 1000 ? 2 : 3)} ${text('s', 'с')}`, bootRatio);
+  comparison($('#ram'), text('Idle private RAM', 'Частная память'), ram, value => `${number(value, 2)} ${mib}`, ramRatio);
   $('#binary').textContent = `${number(b.binaryMiB, 2)} ${mib}`;
 
   const body = $('#idle tbody');
@@ -136,11 +136,11 @@ function idleComparison(b) {
     body.insertRow().append(node('th', name), ...values.map(value => node('td', value)), node('td', diff));
   }
   const memory = pair => pair.map(value => `${number(value, 2)} ${mib}`);
-  row(text('Cold boot to ready log', 'До сообщения о готовности'), boot.map(ms => `${number(ms, 1)} ${text('ms', 'мс')}`), faster);
-  row(text('Private RAM · 30 s', 'Частная память · 30 с'), memory(ram), `${lower} (−${number(100 * (1 - ram[0] / ram[1]), 1)}%)`);
+  row(text('Cold boot to ready log', 'До сообщения о готовности'), boot.map(ms => `${number(ms, 1)} ${text('ms', 'мс')}`), bootRatio);
+  row(text('Private RAM · 30 s', 'Частная память · 30 с'), memory(ram), ramRatio);
   row(text('Working set · 30 s', 'Рабочий набор · 30 с'), memory(b.workingSetMiB), `${ratio(b.workingSetMiB)} *`);
   row(text('Peak working set', 'Пик рабочего набора'), memory(b.peakWorkingSetMiB), `${ratio(b.peakWorkingSetMiB)} *`);
-  row(text('Release binary', 'Исполняемый файл'), [$('#binary').textContent, text('Full JRE + server', 'JRE и сервер')], '—');
+  row(text('Release binary', 'Исполняемый файл'), [$('#binary').textContent, text('JRE + server', 'JRE и сервер')], text('N/A', 'Нет данных'));
   $('#zgc').textContent = text(
     `* Barricade ${b.commit}, --release. Java ran with -XX:+UseZGC -Xms2g -Xmx4g -nosteam. On Windows, ZGC maps the same heap pages at multiple addresses, inflating the working set. Private RAM excludes part of the shared heap. Neither counter measures the exact physical savings.`,
     `* Barricade ${b.commit}, --release. Параметры Java: -XX:+UseZGC -Xms2g -Xmx4g -nosteam. В Windows ZGC отображает одни и те же страницы кучи по нескольким адресам. Это завышает рабочий набор. Счётчик частной памяти пропускает часть общей кучи. По этим показателям нельзя точно оценить экономию физической памяти.`
@@ -162,8 +162,8 @@ function loadComparison(b) {
     ['p95', 'Join p95, ms', 'Вход p95, мс'],
     ['ws', `Working set, ${unit}`, `Рабочий набор, ${unit}`],
     ['peak', `Peak working set, ${unit}`, `Пик рабочего набора, ${unit}`],
-    ['sent', 'Server → client, MB', 'Сервер → клиент, МБ'],
-    ['received', 'Client → server, MB', 'Клиент → сервер, МБ']
+    ['sent', 'To client, MB', 'Клиенту, МБ'],
+    ['received', 'To server, MB', 'Серверу, МБ']
   ];
   const scenarios = b.load.map(run => `${run.players} · ${run.burst ? text('burst', 'чанки') : text('steady', 'движение')}`);
   table.tHead.replaceChildren();
@@ -197,8 +197,8 @@ function loadComparison(b) {
     `В обеих сборках все клиенты подключились и получили все запрошенные чанки (${counts} по порядку сценариев). Разрывов связи, тайм-аутов и ошибок не было. При загрузке чанков для 100 игроков время входа по p95 выросло со ${before} до ${after} мс.`
   );
   $('#wan').textContent = text(
-    `With ${b.lossPercent}% simulated loss and packet reordering, ${b.reliable}/${b.reliable} reliable messages arrived in order across four channels. This test ran separately from the load benchmarks.`,
-    `Ретранслятор переставлял пакеты и отбрасывал ${b.lossPercent}% из них. Все ${b.reliable} из ${b.reliable} сообщений с гарантией доставки пришли по порядку на четырёх каналах. Нагрузочные тесты проходили отдельно.`
+    `The relay reordered bursts and dropped 15 of 149 datagrams (${number(b.lossPercent, 1)}%, 10% target). Four reliable channels delivered ${b.reliable}/${b.reliable} messages in order per channel with no duplicate deliveries. The unreliable channel had no retransmits. A companion test confirmed in_flight == 0 after ACKs.`,
+    `Ретранслятор менял порядок пакетов в группах и отбросил 15 из 149 датаграмм (${number(b.lossPercent, 1)}% при заданных 10%). На четырёх каналах с гарантией доставки все ${b.reliable} из ${b.reliable} сообщений пришли по порядку внутри каждого канала, без дубликатов. На пятом канале без гарантии доставки повторных отправок не было. Отдельный тест подтвердил in_flight == 0 после обработки подтверждений.`
   );
 }
 
@@ -238,16 +238,20 @@ function translate(next) {
   const c = data.coverage;
   const tests = c.ordinary + c.native;
   $('#spec').textContent = text(
-    `RakNet 4 coalescing · ${c.registered} opcodes · ${c.actions} actions · ${tests} tests · ${c.unsafe} unsafe`,
-    `Объединение пакетов RakNet 4 · ${c.registered} кодов операций · ${c.actions} действия · ${tests} тестов · ${c.unsafe} unsafe`
+    `RakNet 4 · ${c.registered}/${c.total} opcodes · ${c.actions} actions · ${tests} tests · ${c.unsafe} unsafe`,
+    `RakNet 4 · коды операций: ${c.registered}/${c.total} · ${c.actions} действия · ${tests} тестов · ${c.unsafe} unsafe`
   );
   $('#checks').textContent = text(
     `${tests}/${tests} tests passed · ${c.unsafe} unsafe blocks · ${c.cycles} module cycles`,
     `Тесты: ${tests}/${tests} · блоков unsafe: ${c.unsafe} · циклов в модулях: ${c.cycles}`
   );
   $('#coverage').textContent = text(
-    `Barricade registers ${c.registered} of ${c.total} top-level opcodes and handles ${c.actions} named timed actions. Live checks use an unmodified client. E2E tests run over UDP without a game window.`,
-    `Сервер распознаёт ${c.registered} из ${c.total} кодов операций верхнего уровня и обрабатывает ${c.actions} действия с таймером. В игре проверки проводили с обычным клиентом. Тесты E2E работают по UDP без графического интерфейса.`
+    `Build 42.23.0 bda9fe80f6, WorldVersion 253. The registry covers ${c.registered} of ${c.total} top-level opcodes. Two RakVoice frames and nested targets 0x0099..=0x009E count separately. Typed NetTimedAction handlers cover ${c.actions} actions. All ${tests} tests passed: ${c.ordinary} offline and ${c.native} with local game data. Live checks use stock clients. E2E tests run over UDP without a game window.`,
+    `Сборка 42.23.0 bda9fe80f6, WorldVersion 253. В реестре ${c.registered} из ${c.total} кодов операций верхнего уровня. Отдельно учитываются два кадра RakVoice и вложенные типы целей 0x0099..=0x009E. Типизированные обработчики NetTimedAction поддерживают ${c.actions} действия. Прошли все ${tests} тестов: ${c.ordinary} без файлов игры и ${c.native} с локальными данными. В игре использовали штатные клиенты. Тесты E2E идут по UDP без запуска игры.`
+  );
+  $('#gates').textContent = text(
+    `Six crates, ${c.unsafe} unsafe blocks, ${c.cycles} module cycles. korsai: ${c.korsai} baselined, 0 new, 0 notes. deslop-please: ${c.deslop} allowed, ok. No long-file or wide-directory findings.`,
+    `Шесть крейтов, блоков unsafe: ${c.unsafe}, циклов между модулями: ${c.cycles}. У korsai ${c.korsai} записей в исходном списке, 0 новых замечаний и 0 примечаний. У deslop-please ${c.deslop} исключений, результат ok. По правилам long-file и wide-directory замечаний нет.`
   );
   telemetry(data.benchmarks);
   idleComparison(data.benchmarks);

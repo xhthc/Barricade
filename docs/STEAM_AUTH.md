@@ -1,10 +1,12 @@
 # Steam authentication in Build 42.23.0
 
-The server ships with a direct UDP transport. It cannot authenticate a Steam player. The default bind is `127.0.0.1:16261`; `--steam-auth-required` or `steam_auth_required = true` stops startup with `SteamAuthNotConfigured` before the server opens a socket.
+Live `SteamGameServer` ticket verification and revocation remain a P0 blocker for public hosting ([#1](https://github.com/xhthc/Barricade/issues/1)). The direct UDP listener defaults to `127.0.0.1:16261`. `--steam-auth-required` or `steam_auth_required = true` stops startup with `SteamAuthNotConfigured` before the server opens a socket.
+
+`[E2E-VERIFIED]` Local accounts, `0x0000` checksum pins, `0x0130` roles and the loopback guard passed headless checks on the Build `42.23.0` protocol ([#2 closed](https://github.com/xhthc/Barricade/issues/2)). Even an authenticated [local administrator](../SECURITY.md#local-administrators) has no verified Steam identity. The stock UDP traffic is unencrypted.
 
 ## NoSteam binds
 
-Loopback IPv4 and IPv6 work without an override. A LAN, public or wildcard address requires `--allow-insecure-nosteam-bind` and prints a warning. A TOML file cannot enable this switch. The switch does not satisfy `--steam-auth-required`. Do not expose a NoSteam server on the assumption that a Steam ban will protect it. Local account authentication and Steam authentication are separate.
+Loopback IPv4 and IPv6 work without an override. A LAN, public or wildcard address requires `--allow-insecure-nosteam-bind` and prints a warning. A TOML file cannot enable this switch. It cannot bypass `--steam-auth-required`. Keep local tests on loopback.
 
 ## Where identity comes from
 

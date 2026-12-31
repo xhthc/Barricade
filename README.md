@@ -1,12 +1,11 @@
 <div align="center">
 
-<img src="assets/barricade.png" width="144" alt="Pixel art of a watchtower above a lit cabin">
+<img src="assets/logo.svg" width="96" alt="Barricade">
 
 <h1>Barricade</h1>
 
-<p>A native Rust dedicated server for Project Zomboid Build 42.23.0</p>
-
-<p><strong>English</strong> · <a href="README_RU.md">Русский</a></p>
+<p>A Rust dedicated server for Project Zomboid Build 42.23.0</p>
+<p><strong><a href="https://xhthc.github.io/Barricade/">Live Website (xhthc.github.io/Barricade)</a></strong> · <strong>English</strong> · <a href="README_RU.md">Русский</a></p>
 
 <p>
   <a href="https://github.com/xhthc/Barricade/actions/workflows/ci.yml"><img src="https://github.com/xhthc/Barricade/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
@@ -15,186 +14,164 @@
 </p>
 
 <p>
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#quick-start">Quick start</a> ·
   <a href="#what-works-right-now">Status</a> ·
-  <a href="#resource-usage-vs-vanilla-java-42230">Benchmarks</a> ·
-  <a href="#quick-start">Quick Start</a> ·
-  <a href="docs/protocol/README.md">Protocol Reference (306 opcodes)</a> ·
-  <a href="#known-issues-and-missing-features">Known Issues</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="docs/protocol/README.md">Protocol</a> ·
+  <a href="#known-issues">Known issues</a> ·
   <a href="#roadmap">Roadmap</a> ·
-  <a href="docs/ARCHITECTURE.md">Architecture</a> ·
-  <a href="CONTRIBUTING.md">Contributing</a> ·
-  <a href="https://github.com/xhthc/Barricade/issues/new?template=bug_report.yml">Issues</a> ·
-  <a href="https://github.com/xhthc/Barricade/discussions">Discussions</a>
+  <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
 </div>
 
-> [!IMPORTANT]
-> **Early Pre-Alpha (`42.23.0 bda9fe80f6`, `WorldVersion 253`).** Barricade is under active development and is not ready for public production servers. `108 / 306` top-level Build 42.23.0 opcodes are registered (plus `2` RakVoice frames and nested combat targets `0x0099..=0x009E`), with `26` typed `NetTimedAction` handlers. See the [Build 42.23.0 Protocol Reference (306 opcodes)](docs/protocol/README.md) for the complete clean-room wire catalog.
+Barricade reads Muldraugh from your licensed Steam installation and talks to unmodified clients over RakNet 4 UDP. The server checks who owns each item, reserves it during a transfer and saves the result. If two players reach for the same item, only one can take it.
 
 > [!WARNING]
-> **Local test network only (`127.0.0.1`, `-nosteam`).** Non-loopback `-nosteam` binds now fail closed unless `--allow-insecure-nosteam-bind` is passed on the CLI, and `--steam-auth-required` refuses startup with `SteamAuthNotConfigured` until a live Valve `SteamGameServer` adapter is wired ([docs/STEAM_AUTH.md](docs/STEAM_AUTH.md)). Local password hashing (`accounts.barricadedb`), `0x0000` checksums, and core RBAC commands landed in `ae438f3`, but the stock wire protocol has no transport encryption and Steam ticket verification remains a hard blocker before any public release or The Indie Stone forum announcement.
+> **Pre-alpha. Test locally on `127.0.0.1` with `-nosteam`.** The stock protocol is unencrypted. Live Steam ticket verification [#1](https://github.com/xhthc/Barricade/issues/1) blocks public hosting. `--steam-auth-required` stops startup with `SteamAuthNotConfigured`. See [Security](SECURITY.md).
 
-> [!CAUTION]
-> **Clean-room project.** This repository contains zero Project Zomboid Java source code, zero game assets, and zero copyrighted files. Running the server against native Muldraugh requires your own licensed Steam copy of Project Zomboid (`--game-dir`).
-
-## Why Barricade
-
-The stock Project Zomboid Build 42.23.0 Java dedicated server takes roughly 25 seconds to boot and reserves about 788 MB of private memory before a single player joins. On heavily modded roleplay servers, JVM garbage collection pauses, high per-world RAM overhead, and client-trusted state create both hosting costs and item-duplication issues. Barricade rewrites the dedicated server in Rust with bounded wire parsing, zero `unsafe` code, and server-authoritative checks for item ownership, transfers, combat, and world state.
-
-## Resource usage vs vanilla Java (42.23.0)
-
-Measured on Windows 11 Pro (20-core / 28-thread Intel CPU, 32 GiB RAM, `rustc 1.101.0`, PZ `42.23.0 bda9fe80f6`). Full methodology, raw per-run logs, and reproduction commands live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
-
-| Server build and load | Boot time | Private memory | Working set | Peak working set | Status |
-| --- | ---: | ---: | ---: | ---: | --- |
-| Barricade (`barricade-server --release`, 0 players idle, `--game-dir`) | **194 ms** (median, 3 runs) | **58.16 MiB** (`60.98 MB`) | 61.32 MiB (`64.30 MB`) | 61.32 MiB (`64.30 MB`) | `[MEASURED]` |
-| Barricade (`barricade-server --release`, 2 players, 15 s `--chunk-burst`) | n/a | **59.19 MiB** (`62.06 MB`) | 63.64 MiB (`66.73 MB`) | 63.64 MiB (`66.73 MB`) | `[MEASURED]` |
-| Barricade (`barricade-server --release`, 32 players, 15 s `--chunk-burst`) | n/a | **60.73 MiB** (`63.68 MB`) | 64.68 MiB (`67.82 MB`) | 64.92 MiB (`68.08 MB`) | `[MEASURED]` |
-| Barricade (`barricade-server --release`, 100 players, 15 s `--chunk-burst`) | n/a | **63.96 MiB** (`67.06 MB`) | 68.02 MiB (`71.33 MB`) | 68.02 MiB (`71.33 MB`) | `[MEASURED]` |
-| Barricade (`barricade-server` DEBUG, 2 live stock clients in Muldraugh, TZ-11) | n/a | 38.78 MiB (`40.66 MB`) | 42.80 MiB (`44.88 MB`) | 54.08 MiB | `[HISTORICAL]` |
-| Vanilla Java `barricade_ref` (`-nosteam -Xms2g -Xmx4g`, 0 players idle, TZ-05B) | 25.4 s | **787.7 MB** (`~751.2 MiB`) | 4,827.1 MB* | n/a | `[HISTORICAL]` |
-
-*\*On Windows, ZGC maps the same Java heap across multiple virtual address views, which inflates Working Set (`4,827.1 MB`). Compare **Private memory** (`60.98 MB` idle / `67.06 MB` at 100 players vs `787.7 MB` idle) for a fair footprint metric.*
-
-Headless multi-player `--release` load (`barricade-proxy bench`, 15 s on localhost, full Muldraugh `--game-dir`, zombies disabled):
-
-| Clients | Join p50 / p95 | Chunks delivered | S->C pkt/s | Private memory | Server CPU (1 core) | Disconnects / Errors |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **2** | 3.02 / 3.19 ms | 338 / 338 | 134.7 | **59.19 MiB** | 0.81% | 0 / 0 |
-| **32** | 29.62 / 34.44 ms | 5,408 / 5,408 | 9,883.9 | **60.73 MiB** | 14.63% | 0 / 0 |
-| **100** | 110.25 / 155.70 ms | 16,900 / 16,900 | 84,943.0 | **63.96 MiB** (~50 KiB/player) | 110.61% | 0 / 0 |
-
-**Honest CPU caveat:** All 100 bots orbited the same Muldraugh spawn tile on localhost with zombies disabled. Stacking 100 co-located players at 8 Hz triggers `O(N^2)` movement fan-out (~79,200 neighbor updates/s). Commit `ae438f3` replaced the shared `mpsc(4096)` transport forwarder with direct per-peer bounded FIFO queues and verified slow-peer isolation (`100 / 100` admitted, `16,900 / 16,900` chunks, `0` errors, `80.94 MiB` peak private RAM), but 100 co-located peers still reach `132%–154%` of one logical core (`110.61%` on the earlier `b99e945` baseline above) awaiting RakNet MTU packet coalescing (`#13`).
-
-Post-TZ-12B Barricade builds load all 1,420 procedural loot tables, 1,715 room loot mappings, 516 tilesets (60,779 sprites), and 5,093 typed item definitions once at startup (+20 MiB over pre-loot TZ-11 DEBUG), so 98 extra players add only `4.77 MiB` (`~50 KiB/player`). On the same machine in `--release`, `barricade-formats` loads all 516 tilesets in `53.34 ms` and synthesizes and verifies all 169 Muldraugh spawn-grid chunks in `14.08 ms`.
-
-A 32-player 1-hour soak test, a 100-player run with `--zombies` and simulated WAN loss, and active-player vanilla Java benchmarks remain `[PENDING]`.
-
-## What works right now
-
-Every claim below carries its verification level: `[LIVE-VERIFIED]` (tested with unmodified retail `42.23.0` clients in `-nosteam` mode), `[E2E-VERIFIED]` (headless localhost UDP integration tests), or `[UNIT-VERIFIED]` (crate unit tests and offline format checks). Live playtests through `966aaea` confirmed seasonal trees and bushes, expanded Muldraugh highway streaming past `x=10640`, clothed outdoor zombies (`Generic01..05`), stomping kills, clothed zombie corpses and corpse looting, Fire Axe attachment to `Back` (hotbar `1`), bandaging progress bar and `Bandaged` (`Перевязано`) state, non-one-shot bites/scratches/lacerations/bleeding across individual body parts, player and zombie window breaking, and the `0x0016 PlayerDeath` screen. See the checkpoint log in [docs/STATUS.md](docs/STATUS.md).
-
-- **Two-client native Muldraugh multiplayer `[LIVE-VERIFIED]`:** Two unmodified Build `42.23.0 bda9fe80f6` clients connect directly to `barricade-server` over RakNet 4 UDP, stream a 13x13 grid (169 chunks) synthesized from `.lotheader`/`.lotpack`/`.tiles`, spawn clothed inside the Muldraugh spawn house, and see each other move in real time. Zero Java exceptions or protocol errors appeared across both client logs in the 9-minute two-player playtest.
-- **Seasonal trees and expanded highway streaming `[LIVE-VERIFIED]`:** Seasonal `IsoTree` trunk and canopy records render real trees and bushes across Muldraugh (no green placeholder blobs), and moving chunk-grid streaming (`0x0027` recentering + 512-chunk compressed terrain LRU cache) streams the four-lane Muldraugh highway continuously past `x=10640` with no hard black cutoff wall (`093585d`).
-- **Shared doors, windows, appliances, loot tables, and weapon equip `[LIVE-VERIFIED]`:** Single doors sync (`0x00C5`) and persist across restarts; players and zombies smash windows (`0x0059`/`0x009A`/`0x0089`, `07bbe0e`). Muldraugh containers roll deterministic vanilla `ItemPickerJava` tables (`194 / 243` spawn-grid containers stocked with `524` items across `300` types; stoves spawn empty; fridges and freezers spawn food only). Stoves toggle from the inventory panel (`0x007A` `ISToggleStoveAction`), timed single-item transfers (`0x0078`) show the vanilla progress bar with anti-dupe reservation locks, and weapons equip into hands (`0x0013 Equip`).
-- **Live multiplayer chat `[LIVE-VERIFIED]`:** `General` and `Say` messages (`0x0110` / `0x0111`) relay between players with overhead text, range checks, and server-bound author names. `Shout` (`< 60` tiles) and `Whisper` PM rooms (`0x010E` / `0x010F` / `0x0112` / `0x0116`) are `[E2E-VERIFIED]`.
-- **Opt-in M3 zombies, armor defense, corpses, and `0x00B4 WorldSound` (`--zombies`, default off) `[LIVE-VERIFIED]` / `[E2E-VERIFIED]`:** Live playtests confirmed clothed outdoor zombies (`Generic01..05` from `.lotheader` `zombie_intensity`, `512` cap), stomping kills, clothed zombie corpses and corpse looting (`0x0035` + `0x0083`/`0x0085`), per-body-part bites/scratches/lacerations/bleeding (`0x00A9` + `0x012A`), and the `0x0016 PlayerDeath` summary screen. Server-side `OutfitCatalog` corpse resolution, 14-item clothing armor defense (`0x009F` block + `0x0095` garment wear), `3 s` stationary zombie keepalive, `0x00B4 WorldSound` hearing (shout, whisper, window smash), single-peer ownership, melee/firearm validation (`0x0098` + nested `0x0099..=0x009E`), ammo consumption, and PvP/safety flags are `[E2E-VERIFIED]` (`ae438f3`). Intermittent 50/50 corpse clothing/position glitches remain open.
-- **Wave 1 survival loop (`70c9218`): hotbar attach, first aid, corpse pose, and zombie door destruction `[LIVE-VERIFIED]` / `[E2E-VERIFIED]`:** Live playtesting confirmed Fire Axe `Back` attachment (hotbar `1`) and bandaging progress bar + `Bandaged` (`Перевязано`) status. Corpse `Fall` pose coordinates, belt attachments, full first aid (`ISApplyBandage`, `ISDisinfect`, `ISRemoveGlass`, `ISStitch`), and persistent zombie door destruction (`0x00A3` / `0x0038` / `0x0084`) are `[E2E-VERIFIED]`. Pain, health regen, dirty bandages, and trip damage remain open.
-- **Accounts, `0x0000` checksum, RBAC (`#2` closed), and fail-closed Steam boundary (`ae438f3`) `[E2E-VERIFIED]`:** Pure-Rust `100k`-iteration PBKDF2-HMAC-SHA256 `accounts.barricadedb` with offline `account` CLI (`Open` / `AutoCreate` / `Whitelist`, bans, whitelists), `0x0000 Checksum` validation between `RequestData` sections 4 and 5, typed `0x0130 PlayerRole` (`User` / `Moderator` / `Admin`), and capability-gated `0x0071`/`0x00E7..=0x00EA`/`0x00DF` moderation pass localhost UDP tests (`#2` closed). Non-loopback `-nosteam` binds fail closed, and `AuthProvider` / `SteamTicketVerifier` defines the integration boundary in [docs/STEAM_AUTH.md](docs/STEAM_AUTH.md) while the live Valve SDK backend remains open (`#1`).
-- **Wave 2 house survival loop (`78fb93f`): curtains, barricades, trees, reading, pills, water, rest, and backpacks `[E2E-VERIFIED]` / `[UNIT-VERIFIED]`:** `NetTimedAction` covers `26` typed actions, adding door sheets, class-8 window curtains, two-storey sheet ropes, 4-plank window/door barricades, felling native class-28 Muldraugh trees (`ISChopTreeAction`), timed reading, painkillers, bottle/sink water, resting, full starter + worn clothing sync, and persistent backpack (`0x08`) transfers (`WV21` v5 persistence tail). Live GUI sign-off is pending (unwearable watches remain open).
-- **Build 42.23.0 format catalogs and overlay parity (`4e0c2e9`, `6fe6d07`, `448f0bd`, `TZ-30B`) `[UNIT-VERIFIED]`:** `barricade-formats` includes `OutfitCatalog` (`409` vanilla outfits / `1,495` clothing GUIDs, wired into `barricade-server`), `CraftRecipeCatalog` (`965` recipes), `VehicleCatalog` (`241` vehicles with templates, parts, capacities, and 11 physics fields), `CharacterCatalog` (`25` occupations, `97` traits, `24` skillbook series, `35`-perk XP curve `75..150,000`), `MapZoneCatalog` (`37,316` Muldraugh zones incl. `9,686` `ParkingStall`) + `VehicleZoneDistributions` (`55` tables), `EntityBuildCatalog` (`219` Build 42 `BuildRecipe` entities), a modular `chunk/` layout (`0` `panic-reachable-from-pub` in `barricade-formats`), and `0` static `.lotpack` overlay grouping diffs across `1,219` `server-ref` chunks (`78,008` squares, `#9`).
-- **Full Build 42.23.0 `SandboxOptions` and all 5 vanilla presets `[UNIT-VERIFIED]` `[E2E-VERIFIED]`:** Data-driven loader parses `269 / 269` `SandboxOptions` matching the stock `SAND` wire layout and all 5 vanilla Build `42.23.0` presets (`Apocalypse`, `Extinction`, `Outbreak`, `Rising`, `SixMonthsLater`) via `--sandbox-preset`, `SandboxVars.lua`, `sandbox.toml`, and `[sandbox]` config overrides (`f0dfea1`).
-- **Returning-player resume and `world.barricadedb` v5 `[E2E-VERIFIED]`:** `0x0004 LoadPlayerProfile` reloads saved Build `42.23.0` characters (skipping `0x0005 CreatePlayer`) with case-insensitive profile lookup, valid `12..=20` chunk grid widths, `0x0027 ServerMap` + `0x006E MetaData` on `0x0006 PlayerConnect`, channel-0 ordering for initial `0x00A8 PlayerStats` behind `0x0007 ConnectedPlayer`, and full worn-clothing sync. v5 snapshots also persist stove/light/window state, partial food fractions, character stats, equipment, and optional `CMB1` combat and `WV21` house/survival state.
-- **Multi-channel RakNet (`#5`), windowed `0x002B` (`#6`), batch `0x0078` (`#7`), and workspace hygiene (`#12` closed) `[UNIT-VERIFIED]` `[E2E-VERIFIED]`:** Outgoing packets follow Build `42.23.0` channels `0..14` and reliability modes (verified against 6,775 server packets in the stock M1 capture), `barricade-raknet` passes a 16-channel mixed-reliability loopback stress test (`b99e945`), `0x002B RequestData` streams 200-part windows with `PartDataACK (type = 4)` up to `50 MiB`, and `0x0078` executes atomic batches up to 64 items across player bags (`0x08`, 8 levels), corpses (`0x01`), and existing vehicle parts (`0x06`/`0x05`) with recursive `extra_data` dictionary remapping. Issue `#12` is closed (`0` blocking-in-async, `0` crate module cycles, `0` `long-file`, `0` `wide-directory`, `korsai` `375` baselined / `deslop-please` `41` allow entries), and `464` offline unit/E2E tests pass in CI (`+ 24` local `#[ignore]` checks).
-- **Oven settings, hunger metabolism, universal item codec, and 3D ground items `[UNIT-VERIFIED]` `[E2E-VERIFIED]`:** Oven settings button (`0x00C6` `stove.setOvenParamsAndToggle`), passive hunger metabolism + `healthFromFoodTimer` ("Well Fed") in `160 B` `0x00A8`, vanilla `ISEatFoodAction` eat/drink durations (`4,640 / 9,280 / 13,920 ms` food; `3,420 / 6,840 / 10,260 ms` drinks; `3,200 ms` `popcan`; `9,200 ms` 0-hunger; `EatTime > 0` override), `5,092 / 5,092` non-`Animal` items through `0x007D` (`5,093 / 5,093` `WorldDictionary` parity: `Base.Axe = 4360`, `Base.Bandage = 2689`), multi-part double/garage doors, climb/vault relays (`0x0010`..`0x0013`, `0x0057`), 3D ground WorldItems (`0x0081` / `0x0084`, `ContainerId 0x09`), disconnect/shutdown broadcasts (`0x0069`, `0x006C`), FIFO `OnlineId` + `session_generation` fencing, 2 s idle heartbeats, and PowerShell 5.1 ANSI log detection all pass automated checks.
-
-## Known issues and missing features
-
-Summary of current blockers and open work. See [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) for the full P0-P3 tracker with file paths and linter counts.
-
-| Priority | Area | Current state |
-| --- | --- | --- |
-| **P0** | Steam auth (`#1`) & wire security | Local passwords (`100k` PBKDF2 `accounts.barricadedb`), `0x0000` checksums, core RBAC (`#2` closed), and fail-closed non-loopback `-nosteam` guards landed in `ae438f3` ([docs/STEAM_AUTH.md](docs/STEAM_AUTH.md)), but no live Valve `SteamGameServer` backend or wire transport encryption exists yet. |
-| **P1** | Live M3 bugs & Wave 2 sign-off (`#14`) | Live playtest confirmed Fire Axe on `Back` (hotbar `1`), clothed zombie corpses, corpse looting, and bandaging progress bar + `Перевязано`. Open live bugs: 1-tile black forest trail, intermittent 50/50 corpse clothing/positions, unwearable watches, and missing pain/health regen/dirty bandages/trip damage. Wave 2 house actions (`78fb93f`) and `0x00B4` / armor (`ae438f3`) still await full live GUI sign-off. |
-| **P1** | Remaining live checks and `#9` | `#9` has `0` static `.lotpack` overlay grouping diffs across `1,219` `server-ref` chunks (`78,008` squares, `6fe6d07`; remaining `157` road-chunk diffs are runtime erosion/overlays) and stays `[OPEN]` pending visual confirmation. Stove Settings dial (`0x00C6`), vanilla eat durations (`4.6–13.9 s`), `#3` reconnect, `#5`/`#6`/`#7`, `269/269` presets, and `0x09` ground items remain `[E2E-VERIFIED]` awaiting live check. |
-| **P1** | Format and entity gaps | `222 / 1,344` `server-ref` chunks fail strict verifier; `Base.Animal` (`>= 259 B`), Build 42 `GameEntity` (`0x012D`/`0x012E`), `FluidContainer`, and `Durability` components are unimplemented on the wire (`EntityBuildCatalog` parses all `219` definitions offline). |
-| **P2** | 100-player CPU scale (`#13`) | Direct per-peer FIFO and slow-peer isolation landed in `ae438f3` (`100 / 100` admitted, `16,900 / 16,900` chunks, `0` errors), but 100 co-located bots still use `132%–154%` of 1 core awaiting RakNet MTU coalescing (`TZ-26C`). |
-| **P3** | M3 depth and M4-M5 gameplay | Disease/infection progression, firearm reload, zombie migration and living-population save, live vehicles (`VehicleCatalog` + `MapZoneCatalog` + `VehicleZoneDistributions` parsed), crafting execution (`CraftRecipeCatalog` + `EntityBuildCatalog` parsed), character creation/XP runtime (`CharacterCatalog` parsed), utilities, farming, animals, factions, and `mlua` plugins are not implemented yet. |
+Target: `42.23.0 bda9fe80f6`, `WorldVersion 253`. The [registry](crates/barricade-protocol/src/registry.rs) covers `128 / 306` top-level opcodes. This count excludes two RakVoice frames (`0x2C`, `0x2D`) and the nested combat targets `0x0099..=0x009E` inside `0x0098`. Typed `NetTimedAction` handlers cover `52` actions. [Verification log](docs/STATUS.md): `615` tests passed (`571` offline + `44` native).
 
 ## Screenshots
 
-Captured live with unmodified Project Zomboid Build `42.23.0 bda9fe80f6` clients connected directly to `barricade-server` in native Muldraugh. Full index: [assets/screenshots/README.md](assets/screenshots/README.md).
+<table width="100%" style="display:block"><tbody style="display:block">
+  <tr style="display:flex;flex-wrap:wrap">
+    <td width="50%" align="center" style="flex:1 1 260px;min-width:0"><a href="assets/screenshots/01-muldraugh-multiplayer.png"><img width="100%" src="assets/screenshots/01-muldraugh-multiplayer.png" alt="Both clients see the open door and a Say message outside the spawn house"></a><br><sub>Muldraugh co-op: shared door and chat</sub></td>
+    <td width="50%" align="center" style="flex:1 1 260px;min-width:0"><a href="assets/screenshots/02-inventory-timed-transfer.png"><img width="100%" src="assets/screenshots/02-inventory-timed-transfer.png" alt="Green progress bar while taking an item from a kitchen container"></a><br><sub>Timed kitchen transfer with duplicate protection</sub></td>
+  </tr>
+  <tr style="display:flex;flex-wrap:wrap">
+    <td width="50%" align="center" style="flex:1 1 260px;min-width:0"><a href="assets/screenshots/04-muldraugh-trees-zombies.png"><img width="100%" src="assets/screenshots/04-muldraugh-trees-zombies.png" alt="Zombies approaching a player at a chain-link fence in Muldraugh"></a><br><sub>Seasonal trees, bushes and live zombies</sub></td>
+    <td width="50%" align="center" style="flex:1 1 260px;min-width:0"><a href="assets/screenshots/05-highway-streaming-zombies.png"><img width="100%" src="assets/screenshots/05-highway-streaming-zombies.png" alt="Road and shoulders continue past x=10640 with zombies by the roadside"></a><br><sub>Streaming the four-lane Muldraugh highway</sub></td>
+  </tr>
+</tbody></table>
 
-| Two-client Muldraugh session with open shared door and live `Say` chat overhead |
-| :---: |
-| ![Two 42.23.0 clients outside the Muldraugh spawn house with open door and live Say chat](assets/screenshots/01-muldraugh-multiplayer.png) |
+<details>
+<summary>More screenshots</summary>
 
-| Two-client Fire Axe equip sync and live worn inventories |
-| :---: |
-| ![Two 42.23.0 clients outside the Muldraugh spawn house showing synced Fire Axe equip and inventories](assets/screenshots/03-equip-and-inventories.png) |
+<table width="100%" style="display:block"><tbody style="display:block">
+  <tr style="display:flex;flex-wrap:wrap">
+    <td width="50%" align="center" style="flex:1 1 260px;min-width:0"><a href="assets/screenshots/03-equip-and-inventories.png"><img width="100%" src="assets/screenshots/03-equip-and-inventories.png" alt="Two players outside the house with their inventories open"></a><br><sub>Fire Axe equip sync on two clients</sub></td>
+    <td width="50%" align="center" style="flex:1 1 260px;min-width:0"><a href="assets/screenshots/06-first-kill-death-screen.png"><img width="100%" src="assets/screenshots/06-first-kill-death-screen.png" alt="Survived 14 minutes 48 seconds and killed one zombie"></a><br><sub>0x0016 PlayerDeath summary</sub></td>
+  </tr>
+</tbody></table>
 
-| Timed anti-dupe container transfer inside the Muldraugh spawn kitchen |
-| :---: |
-| ![Timed container loot transfer inside the Muldraugh spawn kitchen with green progress bar](assets/screenshots/02-inventory-timed-transfer.png) |
+[Screenshot index, dimensions and playtest revisions](assets/screenshots/README.md)
 
-| Lush seasonal trees and bushes with live opt-in zombies (`--zombies`, `093585d`) |
-| :---: |
-| ![Seasonal trees, bushes, chain-link fence, and live outdoor zombies approaching dev2 armed with a Fire Axe](assets/screenshots/04-muldraugh-trees-zombies.png) |
+</details>
 
-| Expanded four-lane Muldraugh highway streaming past `x=10640` with live zombies (`093585d`) |
-| :---: |
-| ![Expanded four-lane Muldraugh highway streaming past x=10640 with dev1 and live roadside zombies](assets/screenshots/05-highway-streaming-zombies.png) |
-
-| First live zombie kill and `0x0016 PlayerDeath` summary screen (`"Survived 14m 48s, killed 1 zombie"`, `093585d`) |
-| :---: |
-| ![Project Zomboid 42.23.0 death screen for dev2 showing 14 minutes 48 seconds survived and 1 zombie killed](assets/screenshots/06-first-kill-death-screen.png) |
+These captures (TZ-14B `c884cab` and `093585d`) revisit TZ-11 co-op and predate clothed zombies, vehicles and the forest fix. Next: English Build `42.23.0` captures of driving, the forest and the Admin Panel.
 
 ## Quick start
 
-Requires Rust `1.101` or newer and a local Steam installation of Project Zomboid **Build 42.23.0** (`bda9fe80f6`). All `464` offline unit and localhost UDP E2E tests run without game files (`24` local `#[ignore]` tests validate against game files and the local M1 capture).
+Install Git and Rust `1.101` or newer. The default tests run without game files. To play, install Project Zomboid `42.23.0` and replace the path below. Use a fresh save directory or back up your world first. Older servers cannot read `VEH6` saves.
 
 ```sh
 git clone https://github.com/xhthc/Barricade.git
 cd Barricade
 cargo test --workspace --locked
 cargo build --release --locked -p barricade-server
-```
-
-Run the native Muldraugh server on loopback (add `--zombies` to enable opt-in outdoor zombies and combat in a separate save directory, or `--sandbox-preset Outbreak` to select one of the 5 vanilla Build `42.23.0` presets):
-
-```sh
 ./target/release/barricade-server \
-  --bind 127.0.0.1:16261 \
-  --game-dir "<path-to-ProjectZomboid>" \
-  --save-dir "<save-dir>" \
-  --log-level info
+  --bind 127.0.0.1:16261 --game-dir "<path-to-ProjectZomboid>" \
+  --save-dir ./barricade-test --sandbox-preset Outbreak --zombies
 ```
 
-On Windows, the isolated sandbox launcher starts `barricade-server` and two clean `-nosteam` clients without touching `%USERPROFILE%\Zomboid` (pass `-Zombies`, `-SandboxPreset Outbreak`, or `-SandboxDir <sandbox-dir>` as needed):
+Launch a stock client with `-nosteam` and a separate `-cachedir`. Join `127.0.0.1:16261`. Press `Ctrl+C` in the server terminal to save `world.barricadedb` and stop.
+
+- `--sandbox-preset` accepts `Apocalypse` (default), `Extinction`, `Outbreak`, `Rising` or `SixMonthsLater`. Omit `--zombies` to leave zombies off. Vehicles load by default with the game catalog; `--no-vehicles` disables them.
+- `--admin-users dev1` grants a persistent Admin role after local credential verification. Guests in the default `Open` mode cannot claim it. For a fresh local account, see [account setup](SECURITY.md#local-administrators).
+
+On Windows, the [isolated launchers](tools/dev/README.md) can start the server and two clients instead:
 
 ```powershell
-.\tools\dev\play-barricade.ps1 -Players 2 -Release -Zombies -SandboxPreset Outbreak -ResetWorld
+.\tools\dev\play-barricade.ps1 -Players 2 -Release -Zombies -SandboxPreset Outbreak
 ```
 
-Connect from a stock `42.23.0` client started with `-nosteam` and a disposable `-cachedir` to `127.0.0.1:16261`. Press `Ctrl+C` to flush `world.barricadedb` and shut down cleanly.
+## What works right now
+
+### `[LIVE-VERIFIED]` Stock clients
+
+- Two clients explored Muldraugh, opened a shared door, moved loot with a progress bar, toggled a stove and used `General` and `Say` chat. Both logs showed zero Java exceptions in the nine-minute test. Players and zombies broke windows.
+- The four-lane highway streamed past `x=10640`. The player confirmed the forest fix on `9754341` and saw zombies on the rural highway on `149b428`.
+- Outdoor zombies wore clothes. Players could stomp them, loot clothed corpses and carry a Fire Axe on `Back` (hotbar `1`). Bites, scratches and lacerations caused multiple wounds and bleeding. Bandaging showed a progress bar and `Перевязано`; death opened the `0x0016` summary.
+- On `149b428`, the coalesced RakNet session stayed connected. Admin `dev1` used NoClip, invisibility, God Mode and climate controls in the stock Admin Panel. The Sheriff Chevalier Nyala reached fourth gear, its headlights and taillights worked at night, and Mechanics listed 41 parts.
+
+### `[E2E-VERIFIED]` Headless UDP tests
+
+| Area | Tested behavior |
+| --- | --- |
+| Login and saves | PBKDF2 in `accounts.barricadedb`, optional `0x0000` checksums, `0x0130` roles and RBAC, default loopback guard, `0x0004` character resume and v5 saves. The sandbox loader covers `269/269` options and five presets; gameplay effects vary. |
+| House and inventory (Wave 2) | Curtains, sheets, ropes, barricades, tree chopping, books, pills, water, rest and backpack transfers (`0x08`). Later tests covered native class-8 `IsoCurtain`, `LockedHouses` and stable screwdriver model indices (`BH2`) after transfer and restart. |
+| Combat and world (Wave 3) | Eight firearm actions and `0x00AE` empty shots, advancing clock and climate, `WaterShut`, `ElecShut`, `IsoGenerator`, Knox infection and reanimation. |
+| Crafting and cooking (Wave 4) | `MakeMeatPatty`, `RipSheets`, `OpenCannedFood` and `DisinfectBandage`. Oven updates (`0x0088`) track food from raw to cooked to burnt. |
+| Vehicles | Seat and trunk capacity, fuel gauge data, door sync, horn, lightbar, siren, `WorldSound` and `VEH6` persistence. Dashboard readings and audio still need a client check. |
+| Health and exploration | 3D bandage data (`0x0011`), healing, seven `ISFitnessAction` exercises and XP (`0x00AC`), server-validated foraging (`0x001E..0x0020`) and the `ZombiePopulationDirector` moving zombies between virtual counts and active spawns (`ZPOP`). |
+
+### `[UNIT-VERIFIED]` Game data and local checks
+
+`barricade-formats` reads 5,093 items (5,092 non-`Animal` wire round trips), 409 outfits with 1,495 clothing GUIDs, 965 recipes and 241 vehicles. Character data covers 25 occupations, 97 traits, 24 skillbook series and 35 perks. Muldraugh has 37,316 zones including 9,686 parking stalls. The build catalog contains 219 `BuildRecipe` entities.
+
+Five class-29 streetlight records match the reference save. The launcher sets Slot 1 volume to 10 and mutes Slot 2. Night lighting and sound playback still need a live check.
+
+## Benchmarks
+
+### Cold boot and idle: Rust vs stock Java 42.23.0
+
+The servers ran one at a time on an uncontended Windows 11 Pro host, with fresh saves and **no players**. Boot ends at the ready log. Memory readings follow 30 seconds idle. Java ran with `-XX:+UseZGC -Xms2g -Xmx4g -nosteam`.
+
+| Server | Cold boot | Private | Working set | Peak working set | Release binary |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Barricade `f25eeb1` | 342.2 ms (0.34 s) | 73.72 MiB | 77.32 MiB | 82.84 MiB | 5.79 MiB |
+| Stock Java | 34.322 s | 464.59 MiB | 4,191.86 MiB | 4,851.30 MiB | JRE + server |
+
+Java took 100.3× as long to start and reported 6.3× the private memory. On Windows, ZGC maps the same heap pages at multiple addresses, inflating the working set. Private memory excludes part of that shared heap. Neither counter gives exact physical savings. There is no Java comparison under player load.
+
+### RakNet 4 MTU coalescing
+
+`fe1a90a` (off) to `f25eeb1` (on), `--release`, 15 seconds per run. Bots moved together on localhost without zombies or simulated loss. Burst runs also requested 169 chunks per bot. CPU uses one logical core as 100%. Memory and frame density below are for coalescing on.
+
+| Bots and workload | Chunks delivered | CPU off → on | UDP datagrams/s off → on | Frames/data datagram | Peak private |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2 burst | 338/338 | 1.22% → 1.31% | 136.8 → 136.7 | 1.00 | 76.43 MiB |
+| 32 burst | 5,408/5,408 | 19.80% → 15.89% | 9,997.5 → 9,538.2 | 1.05 | 79.10 MiB |
+| 100 burst | 16,900/16,900 | 151.42% → 55.25% (−63.5%) | 85,542.8 → 24,258.8 (−71.6%) | 3.59 | 82.82 MiB |
+| 100 steady | 0 requested | 134.92% → 30.19% (−77.6%) | 80,470.6 → 20,832.8 (−74.1%) | 4.05 | 80.60 MiB |
+
+All bots joined with zero disconnects, timeouts or errors. At 100 bots, burst join p95 rose from 159.28 to 287.15 ms. [Method, raw results and commands](docs/BENCHMARKS.md).
+
+In the recorded [WAN simulation](crates/barricade-raknet/tests/adversarial.rs), the relay dropped 15 of 149 datagrams (10.1%, deterministic 10% target) and reordered bursts. Four reliable channels delivered `240 / 240` messages in order per channel, with zero duplicate deliveries. The fifth, unreliable channel had zero retransmits. A [companion test](crates/barricade-raknet/src/server/tests.rs) verified `in_flight == 0` after ACKs.
+
+## Known issues
+
+[11 issues closed](https://github.com/xhthc/Barricade/issues?q=is%3Aissue%20is%3Aclosed), including local authentication and RBAC (#2), module cycles and file size (#12), and the 100-bot CPU target (#13). Three remain open:
+
+- [#1](https://github.com/xhthc/Barricade/issues/1) **P0:** verify live `SteamGameServer` tickets and revocations before public hosting.
+- [#9](https://github.com/xhthc/Barricade/issues/9) Check the road shadow in game. Static overlay grouping matched across 1,219 chunks.
+- [#14](https://github.com/xhthc/Barricade/issues/14) Check zombie population, ownership changes and corpse placement in longer stock-client sessions.
+
+See [known limitations](docs/KNOWN_ISSUES.md) for movement checks, unsupported entities and remaining client tests.
 
 ## Roadmap
 
-Full subsystem matrix: [docs/ROADMAP.md](docs/ROADMAP.md).
-
-| Milestone | Scope | Status |
-| --- | --- | --- |
-| **M0** | Six-crate workspace, RakNet 4 UDP transport, capture proxy, Build `42.23.0` login handshake | `[LIVE-VERIFIED]` |
-| **M1** | Native Muldraugh v253 chunks, 2-client movement, shared doors, anti-dupe transfers, `world.barricadedb` | `[LIVE-VERIFIED]` |
-| **M2** | Universal 5,092-item codec, vanilla loot, appliances, timed actions, chat, ground items, `0x0004` resume, v5 save, `269/269` `SandboxOptions`, multi-channel `#5`, windowed `#6`, batch `#7` | `[LIVE-VERIFIED]` (core, trees, highway streaming, window breaking) / `[E2E-VERIFIED]` (`#3` resume, `#5`/`#6`/`#7`, `SandboxOptions`, stove dial, eat durations) |
-| **M3** | Opt-in zombies/combat/corpses (`--zombies`), multi-part wounds/bleeding, Wave 1 first aid/hotbar/door destruction, Wave 2 house survival (curtains, barricades, trees, reading, pills, water, rest, backpacks), accounts/checksum/RBAC (`#2`), Steam auth (`#1`) | `[LIVE-VERIFIED]` (clothed zombies & corpses, corpse loot, stomp kills, Fire Axe on Back/hotbar `1`, bandaging & `Перевязано`, per-part bites/bleeding, `0x0016` death screen) / `[E2E-VERIFIED]` (accounts/PBKDF2/checksum/RBAC `#2`, 14-item armor, `0x00B4`, Wave 2) / `[IN-PROGRESS]` (50/50 corpses, watches, forest trail, moodles, Steam adapter `#1`) / `[PLANNED]` (infection progression, migration) |
-| **M4** | Vehicles, carpentry/metalworking, crafting (`0x012D`), utilities, erosion, farming, animals, fluids | `[IN-PROGRESS]` (`barricade-formats` `CraftRecipeCatalog` `965` recipes, `VehicleCatalog` `241` vehicles, `CharacterCatalog` `25`/`97`/`24`/`35`, `MapZoneCatalog` `9,686` parking stalls + `55` vehicle tables, `EntityBuildCatalog` `219` entities `[UNIT-VERIFIED]`) / `[PLANNED]` (server gameplay & `0x012D`) |
-| **M5** | Workshop Lua mod loading, `mlua` server plugin API, 32-player and 100-player load verification | `[IN-PROGRESS]` (direct per-peer FIFO + slow-peer isolation landed; 100p headless `0` errors at `132%–154%` CPU) / `[PLANNED]` (RakNet MTU coalescing `< 1` core, 32p 1 h soak, WAN/`--zombies`, mods, `mlua`) |
+M0–M2 cover login, native multiplayer and inventory. M3 needs the zombie and Steam checks above. M4 extends the tested recipes and driving to more workstations, towing and collision damage. M5 includes Workshop mods, `mlua` plugins, a 32-player one-hour soak and a 100-bot run combining zombies with simulated WAN loss. [Subsystem roadmap](docs/ROADMAP.md).
 
 ## Repository layout and protocol coverage
 
-The workspace is organized into six `barricade-*` crates:
-
 | Crate | Responsibility |
 | --- | --- |
-| [barricade-core](crates/barricade-core) | Pure domain types: `BuildVersion`, IDs, ticks, coordinates, delivery modes (zero I/O or async) |
-| [barricade-raknet](crates/barricade-raknet) | RakNet 4 UDP transport, framing, ACK/NACK, split reassembly, per-peer rate and size limits |
-| [barricade-protocol](crates/barricade-protocol) | Bounded Build `42.23.0` wire codecs, 16-class `InventoryItem` encoder, packet registry |
-| [barricade-formats](crates/barricade-formats) | `.lotheader`/`.lotpack`/`.tiles` map readers, modular `chunk/` v253 synthesizer, `SandboxOptions`, `OutfitCatalog`, `CraftRecipeCatalog`, `VehicleCatalog`, `CharacterCatalog`, `EntityBuildCatalog`, `MapZoneCatalog`, `VehicleZoneDistributions`, items, and Lua loot |
-| [barricade-proxy](crates/barricade-proxy) | Local MITM capture, offline inspector, diffing, structural M1 auditor, and multi-player load benchmark driver (dev only) |
-| [barricade-server](crates/barricade-server) | Fixed-tick authoritative game loop, `accounts.barricadedb` PBKDF2/RBAC/Steam boundary, direct per-peer FIFO transport, 26-action timed scheduler, Wave 1/2 survival & combat/armor, `world.barricadedb` v5 |
+| [barricade-core](crates/barricade-core) | IDs, coordinates, ticks and delivery modes |
+| [barricade-raknet](crates/barricade-raknet) | UDP sessions, ordering, retries, split reassembly and MTU coalescing |
+| [barricade-protocol](crates/barricade-protocol) | Packet registry, bounded codecs and typed actions |
+| [barricade-formats](crates/barricade-formats) | Map chunks, game catalogs, loot and sandbox presets |
+| [barricade-proxy](crates/barricade-proxy) | Local capture, inspection, comparisons and benchmark bots |
+| [barricade-server](crates/barricade-server) | Accounts, gameplay, per-peer queues and world saves |
 
-**Protocol coverage:** `108 / 306` top-level Build `42.23.0` `0x86` opcodes registered in [crates/barricade-protocol/src/registry.rs](crates/barricade-protocol/src/registry.rs), plus `2` RakVoice (`0x2C` / `0x2D`) negotiation frames and nested `0x0099..=0x009E` combat targets inside `0x0098`.
+All six crates have zero `unsafe` blocks and zero module cycles. `korsai`: 350 baselined, 0 new, 0 notes. `deslop-please`: 30 allowed, `ok`, 0 `long-file` or `wide-directory` findings. The 44 native `#[ignore]` tests use `PZ_GAME_DIR` and `BARRICADE_SANDBOX_DIR`; see [Contributing](CONTRIBUTING.md).
 
-**Build 42.23.0 Protocol Reference (306 opcodes):** [docs/protocol/README.md](docs/protocol/README.md) documents all 306 game opcodes, packet channels, v253 chunks, player state, inventory codecs, combat, vehicles, and `GameEntity` components.
-
-More docs: [Protocol Reference](docs/protocol/README.md) · [Architecture](docs/ARCHITECTURE.md) · [Steam Auth Contract](docs/STEAM_AUTH.md) · [Capture notes](docs/PROTOCOL.md) · [Known issues](docs/KNOWN_ISSUES.md) · [Status log](docs/STATUS.md) · [Benchmarks](docs/BENCHMARKS.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md).
-
-For Q&A, protocol RFCs, and testing notes, join [Welcome Discussion #15](https://github.com/xhthc/Barricade/discussions/15).
+[Architecture](docs/ARCHITECTURE.md) · [306-opcode reference](docs/protocol/README.md) · [Capture notes](docs/PROTOCOL.md) · [Steam authentication](docs/STEAM_AUTH.md) · [Changelog](CHANGELOG.md) · [Report a bug](https://github.com/xhthc/Barricade/issues/new?template=bug_report.yml) · [Discussions](https://github.com/xhthc/Barricade/discussions/15)
 
 ## Clean room and license
 
-Barricade is an independent clean-room project with no affiliation with The Indie Stone or Project Zomboid. Project Zomboid is a trademark of The Indie Stone.
+Barricade is an independent clean-room implementation. The Indie Stone owns the Project Zomboid trademark and has no affiliation with this project. The repository includes no game source or extracted game assets. The screenshots document interoperability and will be removed at the rights holder’s request.
 
-Original code in this repository is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Neither license grants rights to Project Zomboid or its assets.
+Choose [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) for the original code. Neither license grants rights to Project Zomboid or its assets.
