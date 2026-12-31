@@ -5,7 +5,7 @@ on:
     branches: [main]
     paths:
       - 'site/**'
-      - 'assets/logo.svg'
+      - 'assets/barricade.png'
   workflow_dispatch:
 
 permissions:
@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/configure-pages@v5
       - name: Use the current brand mark
-        run: cp assets/logo.svg site/favicon.svg
+        run: cp assets/barricade.png site/barricade.png
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site

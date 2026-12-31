@@ -1,11 +1,12 @@
 <div align="center">
 
-<img src="assets/logo.svg" width="96" alt="Barricade">
+<img src="assets/barricade.png" width="128" alt="Barricade">
 
 <h1>Barricade</h1>
 
 <p>A Rust dedicated server for Project Zomboid Build 42.23.0</p>
-<p><strong><a href="https://xhthc.github.io/Barricade/">Live Website (xhthc.github.io/Barricade)</a></strong> · <strong>English</strong> · <a href="README_RU.md">Русский</a></p>
+<p><strong><a href="https://xhthc.github.io/Barricade/">Website (xhthc.github.io/Barricade)</a></strong></p>
+<p><strong>English</strong> · <a href="README_RU.md">Русский</a></p>
 
 <p>
   <a href="https://github.com/xhthc/Barricade/actions/workflows/ci.yml"><img src="https://github.com/xhthc/Barricade/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
