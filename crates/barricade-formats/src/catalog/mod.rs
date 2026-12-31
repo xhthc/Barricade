@@ -2,6 +2,8 @@
 
 pub mod characters;
 pub mod entities;
+pub mod fluids;
+pub mod radio;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -17,6 +19,10 @@ pub use characters::{
     CharacterCatalog, OccupationDef, PerkCategory, PerkDef, SkillBookDef, TraitDef,
 };
 pub use entities::{EntityBuildCatalog, EntityBuildDef, EntityBuildInput};
+pub use fluids::{FluidCatalog, FluidDef, FluidPoisonLevel};
+pub use radio::{
+    AEBS_CHANNEL_UUID, RadioBroadcastDef, RadioCatalog, RadioChannelDef, RadioLineDef,
+};
 
 const MAX_DIR_WALK_DEPTH: usize = 32;
 const MAX_SCANNED_FILES: usize = 65_536;

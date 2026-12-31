@@ -1,7 +1,6 @@
-//! Headless RakNet 4 UDP load-benchmark driver (`barricade-proxy bench`).
+//! Headless RakNet 4 benchmark client state machine with optional WAN impairment simulation.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
@@ -12,14 +11,14 @@ use barricade_raknet::{
     DecodedDatagram, DecodedMessage, EncapsulatedFrame, ID_NO_FREE_INCOMING_CONNECTIONS,
     ID_USER_PACKET_ENUM, OfflinePacket, OpenConnectionRequest1, OpenConnectionRequest2,
     PassiveRakNetDecoder, RakNetConfig, SplitHeader, U24, WireReliability, coalesce_sequences,
-    default_internal_addresses, encode_ack,
+    default_internal_addresses, encode_ack, encode_nack, seq_lt,
 };
 use bytes::Bytes;
 use tokio::net::UdpSocket;
-use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 
-use crate::capture::ProxyError;
+use super::BenchConfig;
+use super::impairment::{DelayQueue, WanDecision, WanImpairment};
 
 const PZ_LOGIN: u16 = 0x0001;
 const PZ_LOGIN_QUEUE_REQUEST: u16 = 0x0002;
@@ -47,6 +46,9 @@ const RTO_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_RTO_RETRIES: u8 = 24;
 const ACK_FLUSH_THRESHOLD: usize = 16;
 const ACK_FLUSH_INTERVAL: Duration = Duration::from_millis(10);
+const MAX_GAP_TRACK_PER_JUMP: u32 = 256;
+const MAX_CLIENT_NACK_ROUNDS: u8 = 6;
+const MAX_CLIENT_NACKS_PER_TICK: usize = 64;
 const MULDRAUGH_BENCH_SQUARE: SquareCoord = SquareCoord {
     x: 10695,
     y: 9383,
@@ -54,28 +56,10 @@ const MULDRAUGH_BENCH_SQUARE: SquareCoord = SquareCoord {
 };
 const CHUNK_BURST_WIDTH: i32 = 13;
 
-/// Configuration for `barricade-proxy bench`.
-#[derive(Debug, Clone)]
-pub struct BenchConfig {
-    pub target: SocketAddr,
-    pub clients: usize,
-    pub duration: Duration,
-    pub chunk_burst: bool,
-}
-
-/// Aggregated metrics collected by `barricade-proxy bench`.
-#[derive(Debug, Clone)]
-pub struct BenchReport {
-    pub target: SocketAddr,
-    pub requested_clients: usize,
-    pub duration_secs: f64,
-    pub chunk_burst: bool,
-    pub admitted: usize,
-    pub join_p50_ms: f64,
-    pub join_p95_ms: f64,
+#[derive(Debug, Default)]
+pub(super) struct ClientOutcome {
+    pub join_ms: Option<f64>,
     pub chunks_received: u64,
-    pub rx_packets_per_sec: f64,
-    pub tx_packets_per_sec: f64,
     pub disconnects: u64,
     pub timeouts: u64,
     pub errors: u64,
@@ -84,218 +68,12 @@ pub struct BenchReport {
     pub udp_datagrams_rx: u64,
     pub data_datagrams_rx: u64,
     pub app_frames_rx: u64,
-    pub avg_frames_per_datagram: f64,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
-}
-
-/// Runs `config.clients` concurrent headless RakNet 4 clients against `config.target`.
-pub async fn run_bench(config: &BenchConfig) -> Result<BenchReport, ProxyError> {
-    if config.clients == 0 {
-        return Err(ProxyError::InvalidArgs(
-            "--clients must be at least 1".to_owned(),
-        ));
-    }
-    if config.duration.is_zero() {
-        return Err(ProxyError::InvalidArgs(
-            "--duration-secs must be at least 1".to_owned(),
-        ));
-    }
-
-    let started = Instant::now();
-    let mut set = JoinSet::new();
-    for index in 0..config.clients {
-        let cfg = config.clone();
-        set.spawn(async move { run_single_client(index, cfg).await });
-    }
-
-    let mut join_latencies_ms = Vec::with_capacity(config.clients);
-    let mut chunks_received = 0u64;
-    let mut disconnects = 0u64;
-    let mut timeouts = 0u64;
-    let mut errors = 0u64;
-    let mut rx_packets = 0u64;
-    let mut tx_packets = 0u64;
-    let mut udp_datagrams_rx = 0u64;
-    let mut data_datagrams_rx = 0u64;
-    let mut app_frames_rx = 0u64;
-    let mut rx_bytes = 0u64;
-    let mut tx_bytes = 0u64;
-
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok(outcome) => {
-                if let Some(ms) = outcome.join_ms {
-                    join_latencies_ms.push(ms);
-                }
-                chunks_received = chunks_received.saturating_add(outcome.chunks_received);
-                disconnects = disconnects.saturating_add(outcome.disconnects);
-                timeouts = timeouts.saturating_add(outcome.timeouts);
-                errors = errors.saturating_add(outcome.errors);
-                rx_packets = rx_packets.saturating_add(outcome.rx_packets);
-                tx_packets = tx_packets.saturating_add(outcome.tx_packets);
-                udp_datagrams_rx = udp_datagrams_rx.saturating_add(outcome.udp_datagrams_rx);
-                data_datagrams_rx = data_datagrams_rx.saturating_add(outcome.data_datagrams_rx);
-                app_frames_rx = app_frames_rx.saturating_add(outcome.app_frames_rx);
-                rx_bytes = rx_bytes.saturating_add(outcome.rx_bytes);
-                tx_bytes = tx_bytes.saturating_add(outcome.tx_bytes);
-            }
-            Err(_) => {
-                errors = errors.saturating_add(1);
-            }
-        }
-    }
-
-    let elapsed_secs = started.elapsed().as_secs_f64().max(1e-6);
-    join_latencies_ms.sort_by(f64::total_cmp);
-    let avg_frames_per_datagram = if data_datagrams_rx > 0 {
-        app_frames_rx as f64 / data_datagrams_rx as f64
-    } else {
-        0.0
-    };
-
-    Ok(BenchReport {
-        target: config.target,
-        requested_clients: config.clients,
-        duration_secs: elapsed_secs,
-        chunk_burst: config.chunk_burst,
-        admitted: join_latencies_ms.len(),
-        join_p50_ms: percentile_ms(&join_latencies_ms, 50),
-        join_p95_ms: percentile_ms(&join_latencies_ms, 95),
-        chunks_received,
-        rx_packets_per_sec: rx_packets as f64 / elapsed_secs,
-        tx_packets_per_sec: tx_packets as f64 / elapsed_secs,
-        disconnects,
-        timeouts,
-        errors,
-        rx_packets,
-        tx_packets,
-        udp_datagrams_rx,
-        data_datagrams_rx,
-        app_frames_rx,
-        avg_frames_per_datagram,
-        rx_bytes,
-        tx_bytes,
-    })
-}
-
-/// Formats a [`BenchReport`] as concise human-readable text.
-#[must_use]
-pub fn format_bench_text(report: &BenchReport) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "Barricade Headless Benchmark Report");
-    let _ = writeln!(out, "  target              : {}", report.target);
-    let _ = writeln!(
-        out,
-        "  clients             : {} requested / {} admitted",
-        report.requested_clients, report.admitted
-    );
-    let _ = writeln!(out, "  chunk_burst         : {}", report.chunk_burst);
-    let _ = writeln!(out, "  elapsed_secs        : {:.2}", report.duration_secs);
-    let _ = writeln!(out, "  join_p50_ms         : {:.2}", report.join_p50_ms);
-    let _ = writeln!(out, "  join_p95_ms         : {:.2}", report.join_p95_ms);
-    let _ = writeln!(out, "  chunks_received     : {}", report.chunks_received);
-    let _ = writeln!(
-        out,
-        "  rx_packets_per_sec  : {:.1} ({} pkts, {} B)",
-        report.rx_packets_per_sec, report.rx_packets, report.rx_bytes
-    );
-    let _ = writeln!(
-        out,
-        "  tx_packets_per_sec  : {:.1} ({} pkts, {} B)",
-        report.tx_packets_per_sec, report.tx_packets, report.tx_bytes
-    );
-    let _ = writeln!(
-        out,
-        "  udp_datagrams_rx    : {} ({:.1}/s, {} data datagrams)",
-        report.udp_datagrams_rx,
-        report.udp_datagrams_rx as f64 / report.duration_secs.max(1e-6),
-        report.data_datagrams_rx
-    );
-    let _ = writeln!(
-        out,
-        "  app_frames_rx       : {} ({:.1}/s)",
-        report.app_frames_rx,
-        report.app_frames_rx as f64 / report.duration_secs.max(1e-6)
-    );
-    let _ = writeln!(
-        out,
-        "  avg_frames_per_dg   : {:.2}",
-        report.avg_frames_per_datagram
-    );
-    let _ = writeln!(out, "  disconnects         : {}", report.disconnects);
-    let _ = writeln!(out, "  timeouts            : {}", report.timeouts);
-    let _ = writeln!(out, "  errors              : {}", report.errors);
-    out
-}
-
-/// Formats a [`BenchReport`] as a machine-readable JSON object.
-#[must_use]
-pub fn format_bench_json(report: &BenchReport) -> String {
-    format!(
-        concat!(
-            "{{\n",
-            "  \"target\": \"{}\",\n",
-            "  \"requested_clients\": {},\n",
-            "  \"admitted\": {},\n",
-            "  \"chunk_burst\": {},\n",
-            "  \"elapsed_secs\": {:.3},\n",
-            "  \"join_p50_ms\": {:.3},\n",
-            "  \"join_p95_ms\": {:.3},\n",
-            "  \"chunks_received\": {},\n",
-            "  \"rx_packets_per_sec\": {:.2},\n",
-            "  \"tx_packets_per_sec\": {:.2},\n",
-            "  \"rx_packets\": {},\n",
-            "  \"tx_packets\": {},\n",
-            "  \"udp_datagrams_rx\": {},\n",
-            "  \"data_datagrams_rx\": {},\n",
-            "  \"app_frames_rx\": {},\n",
-            "  \"avg_frames_per_datagram\": {:.3},\n",
-            "  \"rx_bytes\": {},\n",
-            "  \"tx_bytes\": {},\n",
-            "  \"disconnects\": {},\n",
-            "  \"timeouts\": {},\n",
-            "  \"errors\": {}\n",
-            "}}\n"
-        ),
-        report.target,
-        report.requested_clients,
-        report.admitted,
-        report.chunk_burst,
-        report.duration_secs,
-        report.join_p50_ms,
-        report.join_p95_ms,
-        report.chunks_received,
-        report.rx_packets_per_sec,
-        report.tx_packets_per_sec,
-        report.rx_packets,
-        report.tx_packets,
-        report.udp_datagrams_rx,
-        report.data_datagrams_rx,
-        report.app_frames_rx,
-        report.avg_frames_per_datagram,
-        report.rx_bytes,
-        report.tx_bytes,
-        report.disconnects,
-        report.timeouts,
-        report.errors,
-    )
-}
-
-#[derive(Debug, Default)]
-struct ClientOutcome {
-    join_ms: Option<f64>,
-    chunks_received: u64,
-    disconnects: u64,
-    timeouts: u64,
-    errors: u64,
-    rx_packets: u64,
-    tx_packets: u64,
-    udp_datagrams_rx: u64,
-    data_datagrams_rx: u64,
-    app_frames_rx: u64,
-    rx_bytes: u64,
-    tx_bytes: u64,
+    pub wan_dropped_tx: u64,
+    pub wan_dropped_rx: u64,
+    pub wan_delayed_tx: u64,
+    pub wan_delayed_rx: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -397,6 +175,12 @@ struct ChunkAssembly {
     completed: bool,
 }
 
+struct MissingSeqState {
+    detected_at: Instant,
+    last_nacked_at: Option<Instant>,
+    rounds: u8,
+}
+
 struct BenchClient {
     index: usize,
     username: String,
@@ -411,6 +195,8 @@ struct BenchClient {
     next_split_id: u16,
     in_flight: HashMap<U24, InFlightDatagram>,
     pending_acks: Vec<U24>,
+    rx_highest_seq: Option<U24>,
+    rx_missing: HashMap<U24, MissingSeqState>,
     seen_reliable: HashSet<U24>,
     phase: ClientPhase,
     saved_player: bool,
@@ -419,6 +205,10 @@ struct BenchClient {
     spawn_y: f32,
     move_step: u32,
     chunks: BTreeMap<i32, ChunkAssembly>,
+    impairment: WanImpairment,
+    pending_tx: DelayQueue,
+    pending_rx: DelayQueue,
+    nack_delay: Duration,
     outcome: ClientOutcome,
     join_started: Instant,
     last_handshake_tx: Instant,
@@ -426,8 +216,8 @@ struct BenchClient {
 }
 
 impl BenchClient {
-    async fn bind(index: usize, target: SocketAddr) -> Result<Self, std::io::Error> {
-        let bind_ip = match target.ip() {
+    async fn bind(index: usize, config: &BenchConfig) -> Result<Self, std::io::Error> {
+        let bind_ip = match config.target.ip() {
             IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
         };
@@ -437,12 +227,13 @@ impl BenchClient {
             ^ ((index as u64).wrapping_add(1) << 16)
             ^ u64::from(local_port);
         let now = Instant::now();
+        let nack_delay = Duration::from_millis(config.wan_jitter_ms.saturating_add(30).max(50));
         Ok(Self {
             index,
             username: format!("bot{:03}", index.saturating_add(1)),
             client_guid,
             socket,
-            target,
+            target: config.target,
             decoder: PassiveRakNetDecoder::new(RakNetConfig::default().max_split_packet_bytes),
             mtu: DEFAULT_MTU,
             next_dg_seq: U24::ZERO,
@@ -451,6 +242,8 @@ impl BenchClient {
             next_split_id: 0,
             in_flight: HashMap::new(),
             pending_acks: Vec::new(),
+            rx_highest_seq: None,
+            rx_missing: HashMap::new(),
             seen_reliable: HashSet::new(),
             phase: ClientPhase::WaitReply1,
             saved_player: false,
@@ -459,6 +252,10 @@ impl BenchClient {
             spawn_y: MULDRAUGH_BENCH_SQUARE.y as f32 + 0.5,
             move_step: 0,
             chunks: BTreeMap::new(),
+            impairment: WanImpairment::new(index, config.wan_loss_pct, config.wan_jitter_ms),
+            pending_tx: DelayQueue::default(),
+            pending_rx: DelayQueue::default(),
+            nack_delay,
             outcome: ClientOutcome::default(),
             join_started: now,
             last_handshake_tx: now,
@@ -466,7 +263,12 @@ impl BenchClient {
         })
     }
 
-    async fn send_raw(&mut self, bytes: &[u8]) {
+    fn elapsed_ms(&self, now: Instant) -> u64 {
+        let millis = now.saturating_duration_since(self.join_started).as_millis();
+        u64::try_from(millis).unwrap_or(u64::MAX)
+    }
+
+    async fn send_socket_now(&mut self, bytes: &[u8]) {
         match self.socket.send_to(bytes, self.target).await {
             Ok(sent) => {
                 self.outcome.tx_packets = self.outcome.tx_packets.saturating_add(1);
@@ -476,6 +278,48 @@ impl BenchClient {
                 self.outcome.errors = self.outcome.errors.saturating_add(1);
             }
         }
+    }
+
+    async fn send_raw(&mut self, bytes: &[u8]) {
+        if self.impairment.is_disabled() {
+            self.send_socket_now(bytes).await;
+            return;
+        }
+        match self.impairment.decide_tx() {
+            WanDecision::Drop => {}
+            WanDecision::Deliver { delay_ms: 0 } => {
+                self.send_socket_now(bytes).await;
+            }
+            WanDecision::Deliver { delay_ms } => {
+                let due = self.elapsed_ms(Instant::now()).saturating_add(delay_ms);
+                if !self.pending_tx.push(due, Bytes::copy_from_slice(bytes)) {
+                    self.send_socket_now(bytes).await;
+                }
+            }
+        }
+    }
+
+    async fn flush_due_queues(&mut self, now: Instant, config: &BenchConfig) {
+        let now_ms = self.elapsed_ms(now);
+        while let Some(wire) = self.pending_tx.pop_due(now_ms) {
+            self.send_socket_now(&wire).await;
+        }
+        while !self.stop {
+            let Some(wire) = self.pending_rx.pop_due(now_ms) else {
+                break;
+            };
+            self.handle_datagram(&wire, config).await;
+        }
+    }
+
+    fn next_queue_deadline(&self) -> Option<Instant> {
+        let due_ms = match (self.pending_tx.next_due_ms(), self.pending_rx.next_due_ms()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }?;
+        Some(self.join_started + Duration::from_millis(due_ms))
     }
 
     async fn send_offline(&mut self, packet: OfflinePacket) {
@@ -597,8 +441,65 @@ impl BenchClient {
         }
     }
 
+    async fn flush_nacks(&mut self, now: Instant) {
+        if self.rx_missing.is_empty() {
+            return;
+        }
+        let mut to_nack = Vec::new();
+        for (&seq, state) in &mut self.rx_missing {
+            let ready = match state.last_nacked_at {
+                None => now.saturating_duration_since(state.detected_at) >= self.nack_delay,
+                Some(prev) => now.saturating_duration_since(prev) >= self.nack_delay,
+            };
+            if ready && state.rounds < MAX_CLIENT_NACK_ROUNDS {
+                state.rounds = state.rounds.saturating_add(1);
+                state.last_nacked_at = Some(now);
+                to_nack.push(seq);
+                if to_nack.len() >= MAX_CLIENT_NACKS_PER_TICK {
+                    break;
+                }
+            }
+        }
+        self.rx_missing
+            .retain(|_, state| state.rounds < MAX_CLIENT_NACK_ROUNDS);
+        if to_nack.is_empty() {
+            return;
+        }
+        let ranges = coalesce_sequences(&to_nack);
+        for chunk in ranges.chunks(128) {
+            if let Ok(nack) = encode_nack(chunk) {
+                self.send_raw(&nack).await;
+            }
+        }
+    }
+
+    fn track_rx_sequence(&mut self, sequence: U24, now: Instant) {
+        self.rx_missing.remove(&sequence);
+        match self.rx_highest_seq {
+            None => {
+                self.rx_highest_seq = Some(sequence);
+            }
+            Some(highest) if seq_lt(highest, sequence) => {
+                let mut cursor = highest.next();
+                let mut tracked = 0u32;
+                while cursor != sequence && tracked < MAX_GAP_TRACK_PER_JUMP {
+                    self.rx_missing.entry(cursor).or_insert(MissingSeqState {
+                        detected_at: now,
+                        last_nacked_at: None,
+                        rounds: 0,
+                    });
+                    cursor = cursor.next();
+                    tracked = tracked.saturating_add(1);
+                }
+                self.rx_highest_seq = Some(sequence);
+            }
+            Some(_) => {}
+        }
+    }
+
     async fn poll_timers(&mut self, now: Instant) {
         self.flush_acks().await;
+        self.flush_nacks(now).await;
 
         if matches!(
             self.phase,
@@ -679,6 +580,7 @@ impl BenchClient {
                 for (seq, entry) in &mut self.in_flight {
                     if ranges.iter().any(|range| range.contains(*seq))
                         && entry.retries < MAX_RTO_RETRIES
+                        && now.saturating_duration_since(entry.last_sent) >= self.nack_delay
                     {
                         entry.retries = entry.retries.saturating_add(1);
                         entry.last_sent = now;
@@ -703,6 +605,7 @@ impl BenchClient {
                     .outcome
                     .app_frames_rx
                     .saturating_add(raw_frame_count as u64);
+                self.track_rx_sequence(sequence, Instant::now());
                 self.pending_acks.push(sequence);
                 if self.pending_acks.len() >= ACK_FLUSH_THRESHOLD {
                     self.flush_acks().await;
@@ -983,10 +886,39 @@ impl BenchClient {
         self.send_reliable_ordered(ChannelId(5), pkt).await;
     }
 
-    async fn send_disconnect(&mut self) {
-        self.flush_acks().await;
+    async fn send_disconnect_clean(&mut self) {
+        if !self.pending_acks.is_empty() {
+            let seqs = std::mem::take(&mut self.pending_acks);
+            let ranges = coalesce_sequences(&seqs);
+            for chunk in ranges.chunks(128) {
+                if let Ok(ack) = encode_ack(chunk) {
+                    self.send_socket_now(&ack).await;
+                }
+            }
+        }
         if let Ok(disc) = ConnectedControlPacket::DisconnectionNotification.encode() {
-            self.send_reliable_ordered(ChannelId(0), disc).await;
+            let seq = self.next_dg_seq;
+            let rel = self.next_reliable;
+            let order_idx = self.next_order[0];
+            self.next_dg_seq = seq.next();
+            self.next_reliable = rel.next();
+            self.next_order[0] = order_idx.next();
+            let dg = DataDatagram {
+                flags: DATAGRAM_FLAG_DATA_DEFAULT,
+                sequence: seq,
+                frames: vec![EncapsulatedFrame {
+                    reliability: WireReliability::ReliableOrdered,
+                    reliable_index: Some(rel),
+                    sequencing_index: None,
+                    ordering_index: Some(order_idx),
+                    ordering_channel: Some(ChannelId(0)),
+                    split: None,
+                    payload: disc,
+                }],
+            };
+            if let Ok(wire) = dg.encode() {
+                self.send_socket_now(&wire).await;
+            }
         }
     }
 
@@ -1011,9 +943,13 @@ impl BenchClient {
 
         while !self.stop {
             let now = Instant::now();
+            self.flush_due_queues(now, &config).await;
+            if self.stop {
+                break;
+            }
             match self.phase {
                 ClientPhase::InWorld { until } if now >= until => {
-                    self.send_disconnect().await;
+                    self.send_disconnect_clean().await;
                     break;
                 }
                 ClientPhase::InWorld { .. } => {}
@@ -1024,12 +960,36 @@ impl BenchClient {
                 _ => {}
             }
 
+            let queue_sleep = async {
+                match self.next_queue_deadline() {
+                    Some(deadline) => {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+
             tokio::select! {
                 recv = self.socket.recv_from(&mut buf) => {
                     match recv {
                         Ok((len, src)) if src == self.target => {
                             if let Some(slice) = buf.get(..len) {
-                                self.handle_datagram(slice, &config).await;
+                                if self.impairment.is_disabled() {
+                                    self.handle_datagram(slice, &config).await;
+                                } else {
+                                    match self.impairment.decide_rx() {
+                                        WanDecision::Drop => {}
+                                        WanDecision::Deliver { delay_ms: 0 } => {
+                                            self.handle_datagram(slice, &config).await;
+                                        }
+                                        WanDecision::Deliver { delay_ms } => {
+                                            let due = self.elapsed_ms(Instant::now()).saturating_add(delay_ms);
+                                            if !self.pending_rx.push(due, Bytes::copy_from_slice(slice)) {
+                                                self.handle_datagram(slice, &config).await;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         Ok(_) => {}
@@ -1042,6 +1002,9 @@ impl BenchClient {
                         }
                     }
                 }
+                _ = queue_sleep => {
+                    self.flush_due_queues(Instant::now(), &config).await;
+                }
                 _ = ack_tick.tick() => {
                     self.poll_timers(Instant::now()).await;
                 }
@@ -1053,27 +1016,23 @@ impl BenchClient {
             }
         }
 
+        let stats = self.impairment.stats();
+        self.outcome.wan_dropped_tx = stats.dropped_tx;
+        self.outcome.wan_dropped_rx = stats.dropped_rx;
+        self.outcome.wan_delayed_tx = stats.delayed_tx;
+        self.outcome.wan_delayed_rx = stats.delayed_rx;
         self.outcome
     }
 }
 
-async fn run_single_client(index: usize, config: BenchConfig) -> ClientOutcome {
-    match BenchClient::bind(index, config.target).await {
+pub(super) async fn run_single_client(index: usize, config: BenchConfig) -> ClientOutcome {
+    match BenchClient::bind(index, &config).await {
         Ok(client) => client.run(config).await,
         Err(_) => ClientOutcome {
             errors: 1,
             ..ClientOutcome::default()
         },
     }
-}
-
-fn percentile_ms(sorted: &[f64], pct: usize) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let rank = sorted.len().saturating_mul(pct).div_ceil(100);
-    let idx = rank.saturating_sub(1).min(sorted.len().saturating_sub(1));
-    sorted.get(idx).copied().unwrap_or(0.0)
 }
 
 fn push_pz_header(buf: &mut Vec<u8>, packet_id: u16) {
@@ -1145,7 +1104,7 @@ fn encode_create_player(username: &str) -> Bytes {
     Bytes::from(buf)
 }
 
-fn encode_chunk_burst(center_square: SquareCoord) -> Bytes {
+pub(super) fn encode_chunk_burst(center_square: SquareCoord) -> Bytes {
     let center = center_square.chunk_coord();
     let radius = CHUNK_BURST_WIDTH / 2;
     let total = CHUNK_BURST_WIDTH * CHUNK_BURST_WIDTH;
@@ -1163,7 +1122,7 @@ fn encode_chunk_burst(center_square: SquareCoord) -> Bytes {
     Bytes::from(buf)
 }
 
-fn encode_movement_reliable(x: f32, y: f32, z: f32, dir: f32) -> Bytes {
+pub(super) fn encode_movement_reliable(x: f32, y: f32, z: f32, dir: f32) -> Bytes {
     let mut buf = Vec::with_capacity(37);
     push_pz_header(&mut buf, PZ_PLAYER_UPDATE_RELIABLE);
     buf.extend_from_slice(&0i16.to_be_bytes()); // local player slot
@@ -1242,50 +1201,9 @@ mod tests {
     }
 
     #[test]
-    fn movement_and_percentile_and_formatters_work() {
+    fn encodes_reliable_movement_packet() {
         let pkt = encode_movement_reliable(10695.5, 9383.5, 0.0, 1.0);
         assert_eq!(pkt.len(), 37);
         assert_eq!(&pkt[..3], &[ID_USER_PACKET_ENUM, 0x00, 0x0D]);
-
-        assert_eq!(percentile_ms(&[], 50), 0.0);
-        assert_eq!(percentile_ms(&[10.0, 20.0, 30.0, 40.0], 50), 20.0);
-        assert_eq!(percentile_ms(&[10.0, 20.0, 30.0, 40.0], 95), 40.0);
-
-        let report = BenchReport {
-            target: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 16261),
-            requested_clients: 2,
-            duration_secs: 15.0,
-            chunk_burst: true,
-            admitted: 2,
-            join_p50_ms: 12.5,
-            join_p95_ms: 18.0,
-            chunks_received: 338,
-            rx_packets_per_sec: 120.0,
-            tx_packets_per_sec: 40.0,
-            disconnects: 0,
-            timeouts: 0,
-            errors: 0,
-            rx_packets: 1800,
-            tx_packets: 600,
-            udp_datagrams_rx: 1800,
-            data_datagrams_rx: 1200,
-            app_frames_rx: 3600,
-            avg_frames_per_datagram: 3.0,
-            rx_bytes: 500_000,
-            tx_bytes: 50_000,
-        };
-        let json = format_bench_json(&report);
-        assert!(json.contains("\"admitted\": 2"));
-        assert!(json.contains("\"chunks_received\": 338"));
-        assert!(json.contains("\"udp_datagrams_rx\": 1800"));
-        assert!(json.contains("\"data_datagrams_rx\": 1200"));
-        assert!(json.contains("\"app_frames_rx\": 3600"));
-        assert!(json.contains("\"avg_frames_per_datagram\": 3.000"));
-        let text = format_bench_text(&report);
-        assert!(text.contains("join_p50_ms"));
-        assert!(text.contains("rx_packets_per_sec"));
-        assert!(text.contains("udp_datagrams_rx"));
-        assert!(text.contains("app_frames_rx"));
-        assert!(text.contains("avg_frames_per_dg"));
     }
 }

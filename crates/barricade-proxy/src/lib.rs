@@ -12,7 +12,10 @@ pub mod relay;
 pub use audit::{
     CheckStatus, M1AuditReport, M1CheckItem, PickupLoopAnomaly, audit_m1_capture, format_m1_audit,
 };
-pub use bench::{BenchConfig, BenchReport, format_bench_json, format_bench_text, run_bench};
+pub use bench::{
+    BenchConfig, BenchReport, ProcessSample, SoakTelemetry, format_bench_json, format_bench_text,
+    run_bench,
+};
 pub use capture::{
     BARRICADECAP_HEADER_BYTES, BARRICADECAP_MAGIC, BARRICADECAP_RECORD_HEADER_BYTES,
     BARRICADECAP_VERSION, CaptureHeader, CaptureReader, CaptureRecord, CaptureWriter,

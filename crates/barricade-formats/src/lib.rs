@@ -26,8 +26,10 @@ pub mod zlib;
 pub mod zones;
 
 pub use catalog::{
-    CatalogLoadReport, CatalogLoadWarning, CharacterCatalog, EntityBuildCatalog, EntityBuildDef,
-    EntityBuildInput, ItemCatalog, OccupationDef, PerkCategory, PerkDef, SkillBookDef, TraitDef,
+    AEBS_CHANNEL_UUID, CatalogLoadReport, CatalogLoadWarning, CharacterCatalog, EntityBuildCatalog,
+    EntityBuildDef, EntityBuildInput, FluidCatalog, FluidDef, FluidPoisonLevel, ItemCatalog,
+    OccupationDef, PerkCategory, PerkDef, RadioBroadcastDef, RadioCatalog, RadioChannelDef,
+    RadioLineDef, SkillBookDef, TraitDef,
 };
 pub use chunk::{
     ChunkVerifyStats, DEFAULT_CELL_CACHE_CAPACITY, ISO_CHUNK_OUTER_HEADER_LEN, NativeMapLoader,
