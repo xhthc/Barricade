@@ -16,10 +16,20 @@ use crate::config::DEFAULT_WORLD_SEED;
 #[path = "world/house/barricades.rs"]
 pub(crate) mod barricades;
 mod character;
+#[path = "world/house/construction.rs"]
+pub(crate) mod construction;
+#[path = "world/house/factions.rs"]
+pub(crate) mod factions;
+#[path = "world/house/safehouses.rs"]
+pub(crate) mod safehouses;
+pub use crate::config::SafehouseSettings;
+pub use safehouses::{SafehouseBounds, SafehouseBuilding};
 #[path = "world/house/curtains.rs"]
 pub(crate) mod curtains;
 #[path = "world/house/house_objects.rs"]
 mod house_objects;
+#[path = "world/house/trading.rs"]
+mod trading;
 include!("world/house/interactables.rs");
 #[path = "world/house/cooking.rs"]
 mod cooking;
@@ -433,6 +443,7 @@ impl CharacterSnapshot {
             80.0,
         ];
         pkt.health_from_food_timer = self.health_from_food_timer.max(0.0);
+        self.apply_physiology(&mut pkt);
         pkt
     }
 }
@@ -491,6 +502,10 @@ pub struct WorldState {
     fleet: vehicles::WorldVehicles,
     zombie_population: population::ZombiePopulationDirector,
     foraging: forage_ledger::ForageLedger,
+    factions: factions::Factions,
+    construction: construction::ConstructionStore,
+    safehouses: safehouses::Safehouses,
+    trade_reserved_items: HashSet<ItemId>,
     tick: ServerTick,
     world_revision: u64,
     next_item_id: u64,
@@ -534,6 +549,10 @@ impl Default for WorldState {
             fleet: Default::default(),
             zombie_population: Default::default(),
             foraging: Default::default(),
+            factions: Default::default(),
+            construction: Default::default(),
+            safehouses: Default::default(),
+            trade_reserved_items: HashSet::new(),
             tick: ServerTick(0),
             world_revision: 0,
             next_item_id: 1,
@@ -703,6 +722,41 @@ impl WorldState {
         self.sandbox.as_ref()?.get_f32(key)
     }
 
+    pub(crate) fn sandbox_i32(&self, key: &str) -> Option<i32> {
+        self.sandbox.as_ref()?.get_i32(key)
+    }
+
+    pub(crate) fn sandbox_bool(&self, key: &str) -> Option<bool> {
+        self.sandbox.as_ref()?.get_bool(key)
+    }
+
+    pub(crate) fn safehouse_can_access(&self, actor: OnlineId, container: ContainerKey) -> bool {
+        if self.safehouses.loot_unrestricted() {
+            return true;
+        }
+        match self.container_root(container) {
+            Some(
+                ContainerKey::WorldContainer { square, .. }
+                | ContainerKey::GroundSquare(square)
+                | ContainerKey::DeadBody { square, .. }
+                | ContainerKey::VehiclePart { square, .. },
+            ) => self
+                .safehouses
+                .permits_loot(self.player(actor).map(|p| p.username.as_str()), square),
+            Some(ContainerKey::PlayerInventory(_)) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn safehouse_can_build(&self, actor: OnlineId, square: SquareCoord) -> bool {
+        self.safehouses
+            .permits_build(self.player(actor).map(|p| p.username.as_str()), square)
+    }
+
+    pub(crate) fn trade_item_reserved(&self, id: ItemId) -> bool {
+        self.trade_reserved_items.contains(&id)
+    }
+
     fn door_has_house_attachments(&self, key: ObjectKey) -> bool {
         self.has_barricade(key) || self.curtains.sheets.contains_key(&key)
     }
@@ -726,6 +780,7 @@ impl WorldState {
             .count() as i32
             + self.tree_removed_before(square, base)
             + self.native_curtains_removed_before(square, base)
+            + self.construction.removed_before(square, base)
     }
 
     pub(crate) fn wire_object_index(&self, square: SquareCoord, base: u8) -> i16 {
@@ -823,9 +878,13 @@ impl WorldState {
             return false;
         }
         let key = profile_key(&username);
+        let respawn = self.safehouse_respawn_position(&username);
         let (canonical_username, pos) = if let Some(profile) = self.profiles.get_mut(&key) {
             if profile.health == 0.0 {
                 profile.health = 100.0;
+                if let Some(respawn) = respawn {
+                    profile.last_pos = respawn;
+                }
             }
             let canonical = profile.username.clone();
             let pos = profile.last_pos;
@@ -1255,7 +1314,8 @@ impl WorldState {
     }
 
     pub fn set_food_fraction(&mut self, item_id: ItemId, fraction: f32) {
-        if fraction.is_finite()
+        if !self.trade_item_reserved(item_id)
+            && fraction.is_finite()
             && let Some(item) = self.items.get_mut(&item_id)
             && (fraction > 0.0 || (fraction == 0.0 && item.full_type == "Base.BlowTorch"))
         {
@@ -1275,6 +1335,11 @@ impl WorldState {
     ) -> Result<ItemRecord, WorldError> {
         self.validate_destination(ContainerKey::PlayerInventory(actor))?;
         self.validate_source(item_id, expected_container, actor)?;
+        if self.trade_item_reserved(item_id)
+            || !self.safehouse_can_access(actor, expected_container)
+        {
+            return Err(WorldError::InventoryUnavailable);
+        }
         if self
             .container_index
             .contains_key(&ContainerKey::Bag(item_id))
@@ -1292,11 +1357,15 @@ impl WorldState {
         self.survival_items.remove(&item_id);
         self.outfit_items.remove(&item_id);
         self.item_appearances.remove(&item_id);
+        self.construction_forget_item(item_id);
         self.changed();
         Ok(removed)
     }
 
     pub(crate) fn wear_item(&mut self, id: ItemId) -> Option<u16> {
+        if self.trade_item_reserved(id) {
+            return None;
+        }
         let item = self.items.get_mut(&id)?;
         item.condition = item.condition.checked_sub(1)?;
         let c = item.condition;
@@ -1413,45 +1482,6 @@ impl WorldState {
             to,
             world_revision: self.world_revision,
         })
-    }
-
-    #[cfg(test)]
-    pub fn assert_invariants(&self) {
-        let mut seen = BTreeSet::new();
-        for (&key, ids) in &self.container_index {
-            assert!(!ids.is_empty());
-            for &id in ids {
-                assert!(seen.insert(id));
-                assert_eq!(self.items[&id].id, id);
-                assert_eq!(self.items[&id].location, key);
-                assert!(id.0 > 0 && id.0 < self.next_item_id);
-            }
-            if matches!(
-                key,
-                ContainerKey::PlayerInventory(_) | ContainerKey::OfflinePlayer(_)
-            ) {
-                let owner = self.inventory_owner(key).unwrap();
-                assert_eq!(&self.profile(owner).unwrap().inventory_items, ids);
-            }
-        }
-        assert_eq!(seen.len(), self.items().len());
-        for corpse in self.corpses.iter().flatten() {
-            let items = self
-                .container_items(corpse.key())
-                .map(|i| i.id)
-                .collect::<BTreeSet<_>>();
-            assert_eq!(items.len(), corpse.container_items.len());
-            assert_eq!(items, corpse.container_items.iter().copied().collect());
-        }
-        for (key, profile) in &self.profiles {
-            assert_eq!(key, &profile_key(&profile.username));
-            for id in &profile.inventory_items {
-                assert_eq!(
-                    self.inventory_owner(self.items[id].location),
-                    Some(profile.username.as_str())
-                );
-            }
-        }
     }
 }
 

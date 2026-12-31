@@ -1,10 +1,17 @@
 use std::collections::HashSet;
 
-use barricade_core::{OnlineId, SquareCoord};
+use barricade_core::{OnlineId, PeerId, SquareCoord};
 
 use super::{ContainerKey, ItemId, WorldError, WorldState};
 
 impl WorldState {
+    pub(crate) fn online_for_peer(&self, peer: PeerId) -> Option<OnlineId> {
+        self.players
+            .values()
+            .find(|player| player.peer_id == peer)
+            .map(|player| player.online_id)
+    }
+
     pub(crate) fn restore_weapon_part(
         &mut self,
         part: super::life::SavedPart,
@@ -124,7 +131,9 @@ impl WorldState {
             return Err(WorldError::InventoryUnavailable);
         }
         match key {
-            ContainerKey::Bag(_) if self.container_root(key).is_none() => {
+            ContainerKey::Bag(id)
+                if self.trade_item_reserved(id) || self.container_root(key).is_none() =>
+            {
                 Err(WorldError::InventoryUnavailable)
             }
             ContainerKey::VehiclePart {
@@ -161,7 +170,9 @@ impl WorldState {
         key: ContainerKey,
         actor: OnlineId,
     ) -> bool {
-        self.validate_source(id, key, actor).is_ok()
+        !self.trade_item_reserved(id)
+            && self.safehouse_can_access(actor, key)
+            && self.validate_source(id, key, actor).is_ok()
             && !self.container_index.contains_key(&ContainerKey::Bag(id))
     }
 
@@ -263,7 +274,26 @@ impl WorldState {
                 return Err(WorldError::InvalidItemId(id));
             }
             self.validate_source(id, from, actor)?;
+            if self.trade_item_reserved(id) {
+                return Err(WorldError::InventoryUnavailable);
+            }
             for key in [from, to] {
+                if !self.safehouse_can_access(actor, key) {
+                    return Err(WorldError::InventoryUnavailable);
+                }
+                let mut ancestor = key;
+                for _ in 0..8 {
+                    let ContainerKey::Bag(bag_id) = ancestor else {
+                        break;
+                    };
+                    if self.trade_item_reserved(bag_id) {
+                        return Err(WorldError::InventoryUnavailable);
+                    }
+                    ancestor = self
+                        .get_item(bag_id)
+                        .ok_or(WorldError::InventoryUnavailable)?
+                        .location;
+                }
                 if let Some(root @ ContainerKey::VehiclePart { .. }) = self.container_root(key)
                     && !self.vehicle_cargo_access(actor, root)
                 {
@@ -322,7 +352,7 @@ impl WorldState {
         Ok(())
     }
 
-    fn move_item(&mut self, id: ItemId, from: ContainerKey, to: ContainerKey) {
+    pub(super) fn move_item(&mut self, id: ItemId, from: ContainerKey, to: ContainerKey) {
         self.unindex_item(id, from);
         if let Some(item) = self.items.get_mut(&id) {
             item.location = to;

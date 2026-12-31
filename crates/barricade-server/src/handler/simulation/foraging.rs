@@ -699,6 +699,7 @@ impl ProtocolHandler {
         actor: OnlineId,
         selected: ContainerKey,
         appearance: &CreatePlayerResponse,
+        character: &crate::world::CharacterSnapshot,
         icon: &ForageIcon,
     ) -> Option<ContainerKey> {
         if matches!(selected, ContainerKey::GroundSquare(_)) {
@@ -717,24 +718,13 @@ impl ProtocolHandler {
                 .items
                 .typed_stats(&world.get_item(id)?.full_type)?
                 .capacity;
-            if weight_now(selected) + weight <= cap as f32 {
+            if weight_now(selected) + weight <= character.container_capacity(cap as f32) {
                 return Some(selected);
             }
         }
         let strength = appearance.perk_level("Strength").ok().unwrap_or(5) as usize;
         let base = *[6.0, 7.0, 8.0, 9.0, 11.0, 12.0, 14.0, 15.0, 16.0, 18.0, 20.0].get(strength)?;
-        let modifier = if appearance.has_trait("strong") {
-            1.5
-        } else if appearance.has_trait("stout") {
-            1.25
-        } else if appearance.has_trait("feeble") {
-            0.9
-        } else if appearance.has_trait("weak") {
-            0.75
-        } else {
-            1.0
-        };
-        if weight_now(own) + weight <= base * modifier {
+        if weight_now(own) + weight <= character.carry_capacity(base).floor() {
             return Some(own);
         }
         let pos = world.player(actor)?.pos;
@@ -771,7 +761,11 @@ impl ProtocolHandler {
         let Some(mut appearance) = sessions.get(peer).and_then(|s| s.appearance.clone()) else {
             return Ok(false);
         };
-        let Some(destination) = self.forage_destination(world, actor, selected, &appearance, &icon)
+        let Some(character) = sessions.get(peer).map(|s| &s.character) else {
+            return Ok(false);
+        };
+        let Some(destination) =
+            self.forage_destination(world, actor, selected, &appearance, character, &icon)
         else {
             return Ok(false);
         };
@@ -782,7 +776,11 @@ impl ProtocolHandler {
             .max(1.0);
         appearance.award_perk_xp(
             "PlantScavenging",
-            amount * world.perk_xp_multiplier("PlantScavenging"),
+            amount
+                * world.perk_xp_multiplier("PlantScavenging")
+                * sessions
+                    .get(peer)
+                    .map_or(1.0, |s| s.character.xp_multiplier("PlantScavenging")),
         )?;
         let xp = appearance.player_xp_frame(actor)?;
         let condition = self.items.default_condition(&icon.item_type);

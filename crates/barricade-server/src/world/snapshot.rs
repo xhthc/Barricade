@@ -330,6 +330,9 @@ pub(crate) fn encode(world: &WorldState, world_name: &str) -> Result<PacketWrite
     world.write_native_curtains(&mut w)?;
     world.write_forage(&mut w)?;
     world.write_item_appearances(&mut w, LIMITS.max_bytes_len)?;
+    world.write_safehouses(&mut w)?;
+    world.write_factions(&mut w)?;
+    world.write_construction(&mut w)?;
     if w.len() > LIMITS.max_bytes_len {
         return Err(StorageError::InvalidLength);
     }
@@ -690,7 +693,8 @@ pub(crate) fn decode(payload: &[u8], version: u16) -> Result<LoadedWorld, Storag
                 .get(r.position()..)
                 .is_some_and(|tail| tail.starts_with(tag))
         };
-        if next_is(&r, b"WV21") {
+        let had_house_extension = next_is(&r, b"WV21");
+        if had_house_extension {
             world.read_house_extension(&mut r)?;
             world.validate_characters()?;
         }
@@ -718,6 +722,19 @@ pub(crate) fn decode(payload: &[u8], version: u16) -> Result<LoadedWorld, Storag
         }
         if next_is(&r, b"ITV1") {
             world.read_item_appearances(&mut r)?;
+        }
+        if next_is(&r, b"SFH1") {
+            world.read_safehouses(&mut r)?;
+        }
+        if next_is(&r, b"FAC1") {
+            world.read_factions(&mut r)?;
+        }
+        let had_construction = next_is(&r, super::construction::BLD_TAG);
+        if had_construction {
+            world.read_construction(&mut r)?;
+        }
+        if had_house_extension || had_construction {
+            world.validate_house_order()?;
         }
     }
     r.ensure_eof()?;

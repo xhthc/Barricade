@@ -247,6 +247,9 @@ impl ProtocolHandler {
                     player.resolve_starter_alarms(|id| self.items.is_alarm_watch(id))?;
                     player.bind_session(online_id, pos)?;
                     if !saved.dead {
+                        session
+                            .character
+                            .restore_traits(self.character_catalog.as_ref(), &player)?;
                         session.parts = player.body_state()?;
                         let missing = crate::combat::overall(&session.parts) - profile.health;
                         if missing > 0.001 {
@@ -332,10 +335,13 @@ impl ProtocolHandler {
                 {
                     return Err(invalid().into());
                 }
-                let request = CreatePlayerRequest::decode(body)?;
+                let mut request = CreatePlayerRequest::decode(body)?;
                 if request.slot != 0 {
                     return Err(invalid().into());
                 }
+                session
+                    .character
+                    .initialize_traits(self.character_catalog.as_ref(), &mut request)?;
                 let pos = session.spawn_pos(world, self.spawn);
                 let mut player = CreatePlayerResponse::from_request(
                     &request,
@@ -346,8 +352,14 @@ impl ProtocolHandler {
                 )?;
                 player.resolve_worn(|id| self.items.worn_metadata(id))?;
                 player.resolve_starter_alarms(|id| self.items.is_alarm_watch(id))?;
+                session.character.initialize_perks(&mut player)?;
+                let created = if session.character.has_live_physiology() {
+                    player.encode_with_stats(&session.character.stats_packet(online_id))?
+                } else {
+                    player.encode()?
+                };
                 let result = vec![
-                    game(peer, player.encode()?),
+                    game(peer, created),
                     game(peer, MetaDataPacket.encode()?),
                     game(peer, world.climate_packet().encode()?),
                 ];
@@ -483,6 +495,8 @@ impl ProtocolHandler {
                     "PlayerConnect: InWorld"
                 );
                 self.resync_survival(sessions, world, online_id, &mut out)?;
+                self.sync_safehouses(peer, world, &mut out)?;
+                self.sync_factions_on_connect(sessions, world, peer, &mut out)?;
                 return Ok(out);
             }
             LOGIN_QUEUE_DONE => {

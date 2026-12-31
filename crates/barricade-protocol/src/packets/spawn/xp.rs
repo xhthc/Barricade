@@ -97,7 +97,12 @@ fn thresholds(perk: &str) -> Option<[f32; 10]> {
         "Fitness" | "Strength" => [
             1000, 2000, 4000, 6000, 12000, 20000, 40000, 60000, 80000, 100000,
         ],
-        "PlantScavenging" => [50, 100, 200, 500, 1000, 2000, 3000, 4000, 5000, 6000],
+        "Axe" | "Blunt" | "SmallBlunt" | "LongBlade" | "SmallBlade" | "Spear" | "Maintenance"
+        | "Aiming" | "Reloading" | "Woodwork" | "Carving" | "Cooking" | "Electricity"
+        | "Glassmaking" | "FlintKnapping" | "Masonry" | "Blacksmith" | "Mechanics" | "Pottery"
+        | "Tailoring" | "MetalWelding" | "Doctor" | "Fishing" | "PlantScavenging" | "Tracking"
+        | "Trapping" | "Lightfoot" | "Nimble" | "Sprinting" | "Sneak" | "Farming" | "Husbandry"
+        | "Butchering" => [50, 100, 200, 500, 1000, 2000, 3000, 4000, 5000, 6000],
         _ => return None,
     };
     let mut total = 0.0;
@@ -145,6 +150,50 @@ impl PlayerXpPacket {
 }
 
 impl Experience {
+    fn initialize_levels(
+        &mut self,
+        levels: &std::collections::BTreeMap<String, i32>,
+    ) -> Result<(), ProtocolError> {
+        self.values.clear();
+        self.levels.clear();
+        for (perk, level) in levels {
+            require((0..=10).contains(level), "starting skill level")?;
+            let costs =
+                thresholds(perk).ok_or(ProtocolError::InvalidField("starting skill perk"))?;
+            if *level > 0 {
+                let index = usize::try_from(*level - 1)
+                    .map_err(|_| ProtocolError::InvalidField("starting skill level"))?;
+                let xp = costs
+                    .get(index)
+                    .copied()
+                    .ok_or(ProtocolError::InvalidField("starting skill level"))?;
+                self.values.push((perk.clone(), xp));
+                self.levels.push((perk.clone(), *level));
+            }
+        }
+        Ok(())
+    }
+
+    fn set_book_multiplier(
+        &mut self,
+        perk: &str,
+        multiplier: f32,
+        low: i8,
+        high: i8,
+    ) -> Result<(), ProtocolError> {
+        require(
+            thresholds(perk).is_some()
+                && (1.0..=16.0).contains(&multiplier)
+                && (1..=9).contains(&low)
+                && high == low + 1,
+            "book multiplier",
+        )?;
+        self.multipliers.retain(|(id, _, _, _)| id != perk);
+        self.multipliers
+            .push((perk.to_owned(), multiplier, low, high));
+        Ok(())
+    }
+
     fn award(&mut self, perk: &str, amount: f32) -> Result<f32, ProtocolError> {
         require(amount.is_finite() && amount >= 0.0, "experience award")?;
         let limits = thresholds(perk).ok_or(ProtocolError::InvalidField("experience perk"))?;
@@ -154,8 +203,43 @@ impl Experience {
             .and_then(|i| limits.get(i))
             .copied()
             .unwrap_or(0.0);
-        let old = self.perk_xp(perk).clamp(baseline, limits[9]);
-        let new = (old + amount).min(limits[9]);
+        let cap = limits
+            .last()
+            .copied()
+            .ok_or(ProtocolError::InvalidField("experience perk thresholds"))?;
+        let old = self.perk_xp(perk).clamp(baseline, cap);
+        let book_factor = self
+            .multipliers
+            .iter()
+            .find(|(id, _, _, _)| id == perk)
+            .and_then(|(_, factor, lo, hi)| {
+                if (1..=9).contains(lo) && *hi == *lo + 1 && (0.0..=16.0).contains(factor) {
+                    let minimum = usize::try_from(*lo)
+                        .ok()
+                        .and_then(|n| n.checked_sub(2))
+                        .and_then(|i| limits.get(i))
+                        .copied()
+                        .unwrap_or(0.0);
+                    let maximum = usize::try_from(*hi)
+                        .ok()
+                        .and_then(|n| n.checked_sub(1))
+                        .and_then(|i| limits.get(i))
+                        .copied()?;
+                    (old >= minimum && old < maximum).then_some(factor.max(1.0))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(1.0);
+        let new = (old + amount * book_factor).min(cap);
+        self.multipliers.retain(|(id, _, _, hi)| {
+            id != perk
+                || usize::try_from(*hi)
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|i| limits.get(i))
+                    .is_some_and(|maximum| new < *maximum)
+        });
         let delta = new - old;
         let new_level = limits.iter().take_while(|n| **n <= new).count() as i32;
         self.total = (self.total + delta).min(f32::MAX);
@@ -173,6 +257,42 @@ impl Experience {
     }
 }
 impl CreatePlayerResponse {
+    /// Set authoritative starting skill levels derived from the server character catalog.
+    pub fn set_starting_perk_levels(
+        &mut self,
+        levels: &std::collections::BTreeMap<String, i32>,
+    ) -> Result<(), ProtocolError> {
+        let mut state = Experience::decode(&self.xp)?;
+        state.initialize_levels(levels)?;
+        self.xp = state.encode()?;
+        Ok(())
+    }
+
+    /// Save a server-verified book reading multiplier in the native XP record.
+    pub fn set_skill_book_multiplier(
+        &mut self,
+        perk: &str,
+        multiplier: f32,
+        low: i8,
+        high: i8,
+    ) -> Result<(), ProtocolError> {
+        let mut state = Experience::decode(&self.xp)?;
+        state.set_book_multiplier(perk, multiplier, low, high)?;
+        self.xp = state.encode()?;
+        Ok(())
+    }
+
+    /// Same native CreatePlayer body, including authoritative initial nutrition and stats.
+    pub fn encode_with_stats(
+        &self,
+        stats: &super::PlayerStatsPacket,
+    ) -> Result<GamePacketFrame, ProtocolError> {
+        let mut w = PacketWriter::new();
+        w.write_u8(self.slot);
+        self.write_character(&mut w, stats)?;
+        Ok(frame(packet_id::CREATE_PLAYER, w))
+    }
+
     /// Apply server-computed XP to the saved stock XP collections, preserving other perks
     /// and book multipliers. Thresholds include the stock 1.5 registration multiplier.
     pub fn award_perk_xp(&mut self, perk: &str, amount: f32) -> Result<f32, ProtocolError> {

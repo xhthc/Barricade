@@ -219,7 +219,7 @@ impl ServerEngine {
                     let mut due = self.protocol.poll_pending(now, &mut self.sessions, &mut self.world);
                     let logouts = self.finish_combat_logouts(now);
                     outlet.extend(logouts, None);
-                    self.protocol.advance_stats(&mut self.sessions, self.world.tick(), self.config.tick_rate_hz, &mut due);
+                    self.protocol.advance_stats(&mut self.sessions, &self.world, self.world.tick(), self.config.tick_rate_hz, &mut due);
                     for command in &due {
                         if let ServerCommand::Send(packet) = command
                             && let Some(session) = self.sessions.get_mut(packet.peer)
@@ -821,15 +821,20 @@ mod tests {
             for tick in 1..200 {
                 engine.protocol.advance_stats(
                     &mut engine.sessions,
+                    &engine.world,
                     ServerTick(tick),
                     20,
                     &mut updates,
                 );
             }
             assert!(updates.is_empty());
-            engine
-                .protocol
-                .advance_stats(&mut engine.sessions, ServerTick(200), 20, &mut updates);
+            engine.protocol.advance_stats(
+                &mut engine.sessions,
+                &engine.world,
+                ServerTick(200),
+                20,
+                &mut updates,
+            );
             if state == SessionState::InWorld {
                 let [ServerCommand::Send(stats)] = updates.as_slice() else {
                     panic!("expected one stats update")
@@ -844,6 +849,7 @@ mod tests {
                 for tick in 201..450 {
                     engine.protocol.advance_stats(
                         &mut engine.sessions,
+                        &engine.world,
                         ServerTick(tick),
                         20,
                         &mut updates,

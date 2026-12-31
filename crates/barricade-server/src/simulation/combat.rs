@@ -226,6 +226,7 @@ impl Attack {
     ) -> bool {
         pvp && target.online_id != self.actor
             && !(safety_system && self.safety && target.safety_enabled)
+            && world.faction_pvp_allowed(self.actor, target.online_id, self.cycle.is_none())
             && live_pos(target, world).is_some_and(|pos| self.in_range(pos))
     }
 
@@ -368,7 +369,52 @@ fn severity(strength: i32, roll: u64) -> i32 {
         }
 }
 
-fn wound(part: &mut BodyPartState, strength: i32, transmission: i32, roll: u64) {
+/// The native zombie-wound roll first checks an avoidance threshold. The threshold
+/// starts at 15 plus the melee perk adjustment (unarmed -5), then skin traits
+/// multiply or divide it by 1.3, truncating as the native integer conversion does.
+fn skin_threshold(base: i32, thick: bool, thin: bool) -> i32 {
+    let modified = if thick {
+        (f64::from(base) * 1.3) as i32
+    } else {
+        base
+    };
+    if thin {
+        (f64::from(modified) / 1.3) as i32
+    } else {
+        modified
+    }
+}
+
+fn wound_time(
+    roll: u64,
+    normal: f32,
+    ranges: [(f32, f32); 3],
+    healer: Option<i8>,
+    injury: f32,
+) -> f32 {
+    let Some(healer) = healer else {
+        return normal;
+    };
+    let [fast, usual, slow] = ranges;
+    let (lo, hi) = if healer < 0 {
+        fast
+    } else if healer > 0 {
+        slow
+    } else {
+        usual
+    };
+    let fraction = ((roll >> 40) & 0xffff) as f32 / 65_536.0;
+    (lo + (hi - lo) * fraction) * injury
+}
+
+fn wound(
+    part: &mut BodyPartState,
+    strength: i32,
+    transmission: i32,
+    roll: u64,
+    healer: Option<i8>,
+    injury: f32,
+) {
     if part.bandaged {
         // SetBitten/setCut/setScratched remove any existing dressing before a new wound.
         part.bandaged = false;
@@ -391,17 +437,35 @@ fn wound(part: &mut BodyPartState, strength: i32, transmission: i32, roll: u64) 
     let (base, risk, bleed) = match severity {
         ..=49 => {
             part.scratched = true;
-            part.scratch_time = 10.0;
+            part.scratch_time = wound_time(
+                roll,
+                10.0,
+                [(4.0, 10.0), (7.0, 15.0), (15.0, 25.0)],
+                healer,
+                injury,
+            );
             (5.0, 7, 4.0)
         }
         50..=79 => {
             part.cut = true;
-            part.cut_time = 15.0;
+            part.cut_time = wound_time(
+                roll,
+                15.0,
+                [(5.0, 10.0), (10.0, 20.0), (20.0, 30.0)],
+                healer,
+                injury,
+            );
             (9.0, 25, 8.0)
         }
         _ => {
             part.bitten = true;
-            part.bite_time = 30.0;
+            part.bite_time = wound_time(
+                roll,
+                30.0,
+                [(30.0, 50.0), (50.0, 80.0), (80.0, 150.0)],
+                healer,
+                1.0,
+            );
             (14.0, 100, 12.0)
         }
     };
@@ -419,6 +483,7 @@ fn wound(part: &mut BodyPartState, strength: i32, transmission: i32, roll: u64) 
 
 #[derive(Debug)]
 pub(crate) enum Contact {
+    Evaded { part: usize },
     Blocked { part: usize, gear: ItemId },
     Wound { part: usize, death: Option<i16> },
 }
@@ -552,6 +617,55 @@ pub(crate) fn bite(
         .ok_or(WorldError::InvalidDamage)?;
     let (_, transmission) = world.zombie_attack_settings();
     let strength = world.zombie_strength_for(zombie.id.0);
+    let native_profile = target.character.has_catalog_profile();
+    let thick = target.character.has_trait("thickskinned");
+    let thin = target.character.has_trait("thinskinned");
+    // Preserve the established neutral contact path; only explicit skin traits
+    // enable the native trait-adjusted avoidance roll.
+    if thick || thin {
+        // Only authoritative owned equipment participates. Unarmed or unclassified weapons
+        // use the stock unarmed melee adjustment; equipped skill categories are handled below.
+        let level = target
+            .character
+            .primary_hand
+            .and_then(|id| world.get_item(id))
+            .and_then(|item| items.catalog().get(&item.full_type))
+            .and_then(|def| def.property("Categories"))
+            .and_then(|categories| {
+                target.appearance.as_ref().map(|appearance| {
+                    categories
+                        .split(';')
+                        .filter_map(|category| {
+                            let category = category.trim().rsplit(':').next()?;
+                            let perk = match category.to_ascii_lowercase().as_str() {
+                                "axe" => "Axe",
+                                "spear" => "Spear",
+                                "smallblade" | "small_blade" => "SmallBlade",
+                                "longblade" | "long_blade" => "LongBlade",
+                                "blunt" => "Blunt",
+                                "smallblunt" | "small_blunt" => "SmallBlunt",
+                                _ => return None,
+                            };
+                            appearance.perk_level(perk).ok().map(i32::from)
+                        })
+                        .sum::<i32>()
+                })
+            })
+            .unwrap_or(0);
+        let adjustment = match level {
+            1 => -2,
+            2 => 0,
+            3..=6 => level - 2,
+            7..=8 => 5,
+            9 => 6,
+            10.. => 7,
+            _ => -5,
+        };
+        let threshold = skin_threshold(15 + adjustment, thick, thin);
+        if (barricade_formats::loot::mix64(random ^ 0x7a21) % 100) as i32 <= threshold {
+            return Ok(Contact::Evaded { part: index });
+        }
+    }
     if let Some(gear) = armor::guard(
         items,
         world,
@@ -566,7 +680,21 @@ pub(crate) fn bite(
     ) {
         return Ok(Contact::Blocked { part: index, gear });
     }
-    wound(part, strength, transmission, random >> 8);
+    let healer = if target.character.has_trait("fasthealer") {
+        Some(-1)
+    } else if target.character.has_trait("slowhealer") {
+        Some(1)
+    } else if native_profile {
+        Some(0)
+    } else {
+        None
+    };
+    let injury = match world.sandbox_f32("InjurySeverity") {
+        Some(1.0) => 0.5,
+        Some(3.0) => 1.5,
+        _ => 1.0,
+    };
+    wound(part, strength, transmission, random >> 8, healer, injury);
     let initial = if part.bitten {
         25.0
     } else if part.scratched {
@@ -583,6 +711,40 @@ pub(crate) fn bite(
 pub(crate) enum ThumpEffect {
     Opening(Vec<ObjectKey>),
     Barricade(crate::world::barricades::BarricadeUpdate),
+    Construction(
+        barricade_core::SquareCoord,
+        barricade_protocol::GamePacketFrame,
+    ),
+}
+
+pub(crate) fn thump_construction(
+    world: &mut WorldState,
+    sender: PeerId,
+    zombie: &ZombieEntity,
+    square: barricade_core::SquareCoord,
+    object: u64,
+    surrounding: i32,
+) -> Result<ThumpEffect, WorldError> {
+    if !can_hit(
+        zombie,
+        sender,
+        object_pos(ObjectKey {
+            square,
+            object_index: 0,
+        }),
+    ) || world.sandbox_bool("ZombieLore.ThumpOnConstruction") == Some(false)
+    {
+        return Err(WorldError::InvalidDamage);
+    }
+    let damage = match world.zombie_strength_for(zombie.id.0) {
+        1 => 5 + 2 * surrounding,
+        3 => 1,
+        _ => 3,
+    };
+    world
+        .damage_construction(square, object, damage)
+        .map(|frame| ThumpEffect::Construction(square, frame))
+        .ok_or(WorldError::InvalidDamage)
 }
 
 /// `0xa3` uses the server zombie's position, owner and strength.
@@ -920,6 +1082,17 @@ mod tests {
     }
 
     #[test]
+    fn native_skin_threshold_and_healer_wound_ranges() {
+        assert_eq!(skin_threshold(15, true, false), 19);
+        assert_eq!(skin_threshold(15, false, true), 11);
+        for (healer, range) in [(-1, 30.0..50.0), (0, 50.0..80.0), (1, 80.0..150.0)] {
+            let mut part = BodyPartState::default();
+            wound(&mut part, 2, 4, 90, Some(healer), 1.0);
+            assert!(part.bitten && range.contains(&part.bite_time));
+        }
+    }
+
+    #[test]
     fn new_wound_removes_dressing_and_resumes_bleeding() {
         let mut p = BodyPartState {
             bandaged: true,
@@ -928,7 +1101,7 @@ mod tests {
             bite_time: 3.0,
             ..Default::default()
         };
-        wound(&mut p, 2, 4, 0);
+        wound(&mut p, 2, 4, 0, None, 1.0);
         assert!(p.bitten && p.scratched && p.bleeding && p.needs_wound_tick());
         assert!(!p.bandaged && p.bandage_type.is_none() && p.bandage_life == 0.0);
     }
@@ -982,7 +1155,7 @@ mod tests {
         assert!(outcomes[0] < outcomes[1]);
         for (mode, infected) in [(1, true), (2, true), (3, true), (4, false)] {
             let mut part = BodyPartState::default();
-            wound(&mut part, 2, mode, 90);
+            wound(&mut part, 2, mode, 90, None, 1.0);
             assert!(part.bitten);
             assert_eq!(part.infected, infected);
         }

@@ -3,8 +3,12 @@
 //! Client-visible Wave 2 transitions on a bound localhost server. The fixture
 //! supplies an explicit tiny map; these tests do not boot the game's renderer.
 mod common;
+#[path = "common/scenarios/tz35/mod.rs"]
+mod tz35;
 #[path = "common/udp.rs"]
 pub mod udp;
+#[path = "common/wave.rs"]
+pub mod wave;
 
 use barricade_core::{ChunkCoord, OnlineId, PeerId, SquareCoord, WorldPos};
 use barricade_formats::{ExtractedDoor, ExtractedWindow};

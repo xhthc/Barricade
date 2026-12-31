@@ -447,12 +447,14 @@ impl ProtocolHandler {
                     sess.character.calories = (sess.character.calories
                         + stats.calories * eaten_frac)
                         .clamp(-2200.0, 3700.0);
-                    sess.character.proteins =
-                        (sess.character.proteins + stats.proteins * eaten_frac).max(0.0);
+                    sess.character.proteins = (sess.character.proteins
+                        + stats.proteins * eaten_frac)
+                        .clamp(-500.0, 1000.0);
                     sess.character.lipids =
-                        (sess.character.lipids + stats.lipids * eaten_frac).max(0.0);
-                    sess.character.carbohydrates =
-                        (sess.character.carbohydrates + stats.carbohydrates * eaten_frac).max(0.0);
+                        (sess.character.lipids + stats.lipids * eaten_frac).clamp(-500.0, 1000.0);
+                    sess.character.carbohydrates = (sess.character.carbohydrates
+                        + stats.carbohydrates * eaten_frac)
+                        .clamp(-500.0, 1000.0);
                     sess.character.unhappiness = (sess.character.unhappiness
                         + stats.unhappy_change * eaten_frac)
                         .clamp(0.0, 100.0);
@@ -546,6 +548,7 @@ impl ProtocolHandler {
     ) -> Result<Vec<ServerCommand>, DispatchError> {
         if let &[transaction_id, 0, ..] = body {
             self.cancel_action(peer, transaction_id);
+            self.cancel_construction(peer, Some(transaction_id));
             return Ok(self.cancel_house(peer, transaction_id)?);
         }
         let &[transaction_id, 1, _, _, ..] = body else {
@@ -625,7 +628,7 @@ impl ProtocolHandler {
         if let TimedAction::Handcraft(a) = &request.action {
             return self.start_craft(sessions, world, peer, actor, transaction_id, a);
         }
-        if self.craft_pending(peer) {
+        if self.craft_pending(peer) || self.construction_pending(peer) {
             return reject();
         }
         if let TimedAction::House(action) = &request.action {
@@ -868,16 +871,18 @@ impl ProtocolHandler {
             } => {
                 let id = ItemId(item_id as u64);
                 if character_id != actor.0
+                    || self.reserved_items.contains(&id)
                     || world.get_item(id).is_none_or(|r| r.location != owner_inv)
                 {
                     return reject();
                 }
+                self.reserved_items.insert(id);
                 let dur = max_time_init
                     .map(|t| (t.saturating_mul(20)).clamp(250, 1000))
                     .unwrap_or(350);
                 (
                     dur,
-                    None,
+                    Some(id),
                     ScheduledActionKind::EquipWeapon {
                         item_id: id,
                         primary,

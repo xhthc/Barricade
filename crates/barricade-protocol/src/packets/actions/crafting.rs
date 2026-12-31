@@ -2,7 +2,7 @@
 use super::{ContainerId, PacketReader, PacketWriter, ProtocolError, require, write_char_kv};
 use crate::{
     GamePacketFrame,
-    packets::{LuaValue, chunks::write_table, frame, packet_id},
+    packets::{LuaValue, chunks::write_table, frame, packet_id, write_argument_key as key},
 };
 use std::collections::{BTreeMap, HashSet};
 
@@ -173,12 +173,6 @@ fn count(r: &mut PacketReader<'_>, max: usize) -> Result<usize> {
     let n = r.read_u32_be()? as usize;
     require(n <= max, "craft collection limit")?;
     Ok(n)
-}
-fn key(w: &mut PacketWriter, k: &str, t: u8) -> Result<()> {
-    w.write_u8(1);
-    w.write_pz_string_i16(k)?;
-    w.write_u8(t);
-    Ok(())
 }
 fn read_items(r: &mut PacketReader<'_>) -> Result<Vec<ItemRef>> {
     let mut list = Vec::new();

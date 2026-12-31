@@ -32,7 +32,7 @@ fn read_section<'a>(r: &mut PacketReader<'a>) -> Result<PacketReader<'a>, Storag
 }
 
 impl WorldState {
-    fn validate_house_order(&self) -> Result<(), StorageError> {
+    pub(super) fn validate_house_order(&self) -> Result<(), StorageError> {
         let expected = self
             .curtains
             .expected_objects()
@@ -41,6 +41,7 @@ impl WorldState {
                 self.barricade_expected_objects()
                     .ok_or(StorageError::InvalidData("invalid barricade owner"))?,
             )
+            .chain(self.construction.expected_objects())
             .collect::<HashSet<_>>();
         let actual = self
             .appended_objects()
@@ -157,7 +158,6 @@ impl WorldState {
         self.house_objects = order;
         self.square_object_counts.extend(counts);
         body.ensure_eof()?;
-        self.validate_house_order()?;
         let mut body = read_section(r)?;
         let count = body.read_u32_be()? as usize;
         if count > self.profiles.len() || count > LIMITS.max_collection_len {

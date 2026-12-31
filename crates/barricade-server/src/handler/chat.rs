@@ -3,9 +3,9 @@ use barricade_protocol::ProtocolError;
 use barricade_protocol::packets::*;
 use std::time::{Duration, Instant};
 
-use super::{DispatchError, PmChatRoom, ProtocolHandler, ServerCommand, game};
+use super::{DispatchError, PmChatRoom, ProtocolHandler, ServerCommand, game, game_ordered_ch0};
 use crate::session::{SessionManager, SessionState};
-use crate::world::WorldState;
+use crate::world::{WorldState, factions::FIRST_FACTION_CHAT};
 
 const CHAT_SAY_RANGE: f64 = 30.0;
 const CHAT_SHOUT_RANGE: f64 = 60.0;
@@ -92,7 +92,10 @@ impl ProtocolHandler {
             existing.chat_id
         } else {
             let id = self.next_pm_chat_id;
-            self.next_pm_chat_id = self.next_pm_chat_id.saturating_add(1);
+            if id >= FIRST_FACTION_CHAT {
+                return Err(ProtocolError::InvalidField("PM chat capacity").into());
+            }
+            self.next_pm_chat_id = id + 1;
             self.pm_chats.insert(
                 id,
                 PmChatRoom {
@@ -122,6 +125,19 @@ impl ProtocolHandler {
             CHAT_ID_SAY => (CHAT_TYPE_SAY, None),
             CHAT_ID_SHOUT => (CHAT_TYPE_SHOUT, None),
             CHAT_ID_RADIO => (CHAT_TYPE_RADIO, None),
+            other
+                if world
+                    .factions()
+                    .for_player(
+                        sessions
+                            .get(peer)
+                            .and_then(|s| s.username.as_deref())
+                            .unwrap_or_default(),
+                    )
+                    .is_some_and(|faction| faction.chat_id == other) =>
+            {
+                (CHAT_TYPE_FACTION, None)
+            }
             other => match self.pm_chats.get(&other) {
                 Some(room) if room.peer_a == peer => (CHAT_TYPE_WHISPER, Some(room.peer_b)),
                 Some(room) if room.peer_b == peer => (CHAT_TYPE_WHISPER, Some(room.peer_a)),
@@ -182,6 +198,18 @@ impl ProtocolHandler {
                         let dist = xy_distance(sender_pos, other.pos);
                         if dist < max_range {
                             out.push(game(s.peer_id, out_frame.clone()));
+                        }
+                    }
+                }
+            }
+            CHAT_TYPE_FACTION => {
+                if let Some(faction) = world.factions().for_player(&msg.author) {
+                    for s in sessions.in_world().filter(|s| s.peer_id != peer) {
+                        if s.username
+                            .as_deref()
+                            .is_some_and(|name| faction.contains(name))
+                        {
+                            out.push(game_ordered_ch0(s.peer_id, out_frame.clone()));
                         }
                     }
                 }

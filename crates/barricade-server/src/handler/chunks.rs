@@ -529,7 +529,11 @@ impl ProtocolHandler {
         }
         self.corpse_views.retain(peer, subscribed);
         self.sync_corpses(out, peer, world, visible)?;
+        let actor = world.online_for_peer(peer).unwrap_or(OnlineId(-1));
         for key in world.occupied_containers() {
+            if !world.safehouse_can_access(actor, key) {
+                continue;
+            }
             match key {
                 ContainerKey::WorldContainer { square, index } if visible(square.chunk_coord()) => {
                     if out.len() >= 4096 {
@@ -583,6 +587,14 @@ fn replay_native_removals(
     }
     for (key, open) in world.native_curtains() {
         if open.is_none() && visible(key.square.chunk_coord()) {
+            if out.len() + removed.len() >= 4096 {
+                return Err(DispatchError::Denied("world update too large"));
+            }
+            removed.push((key.square, key.object_index));
+        }
+    }
+    for key in world.construction_native_removals() {
+        if visible(key.square.chunk_coord()) {
             if out.len() + removed.len() >= 4096 {
                 return Err(DispatchError::Denied("world update too large"));
             }
