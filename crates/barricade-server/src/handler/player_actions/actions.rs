@@ -16,6 +16,8 @@ use crate::world::{ContainerKey, ItemId, ObjectKey, WorldState};
 const MAX_PENDING_ACTIONS_PER_PEER: usize = 8;
 pub(super) enum ScheduledActionKind {
     Maintenance(MaintenanceAction),
+    Fitness(super::fitness::FitnessSession),
+    Forage(super::foraging::ForageClaim),
     Vehicle(crate::world::vehicle_authority::VehicleControl),
     ClothingExtra {
         item_id: ItemId,
@@ -57,6 +59,53 @@ pub(super) enum ScheduledActionKind {
 }
 
 impl ProtocolHandler {
+    pub(super) fn poll_fitness(
+        &mut self,
+        mut pending: PendingTimedAction,
+        now: Instant,
+        sessions: &mut SessionManager,
+        world: &WorldState,
+        out: &mut Vec<ServerCommand>,
+    ) {
+        let Some(s) = sessions.get_mut(pending.peer) else {
+            return;
+        };
+        if s.online_id != pending.online_id
+            || s.session_generation != pending.session_generation
+            || s.character.dead
+        {
+            return;
+        }
+        let ScheduledActionKind::Fitness(active) = &mut pending.kind else {
+            return;
+        };
+        let done = match active.step(s, world, out) {
+            Ok(super::fitness::FitnessStep::Continue(delay)) => {
+                pending.due_at = now + delay;
+                self.pending_actions.push(pending);
+                return;
+            }
+            Ok(super::fitness::FitnessStep::Done) => true,
+            Ok(super::fitness::FitnessStep::Reject) => false,
+            Err(error) => {
+                debug!(%error,"fitness repetition rejected");
+                false
+            }
+        };
+        let packet = NetTimedActionPacket {
+            transaction_id: pending.transaction_id,
+            player_ref: pending.online_id.0,
+            action: if done {
+                TimedAction::Done
+            } else {
+                TimedAction::Reject
+            },
+        };
+        if let Ok(frame) = packet.encode() {
+            out.push(game(pending.peer, frame));
+        }
+    }
+
     pub(super) fn poll_maintenance_action(
         &mut self,
         mut pending: PendingTimedAction,
@@ -164,6 +213,14 @@ impl ProtocolHandler {
 
         let relevant = |s: &&PeerSession| player_relevant(world, s.online_id, action.online_id);
         match action.kind {
+            ScheduledActionKind::Fitness(_) => send_reject(out),
+            ScheduledActionKind::Forage(claim) => {
+                if self.commit_forage(sessions, world, action.online_id, claim, out)? {
+                    send_done(out)
+                } else {
+                    send_reject(out)
+                }
+            }
             ScheduledActionKind::Vehicle(vehicle) => {
                 if let Some((id, mask)) = world.apply_vehicle_action(action.online_id, &vehicle) {
                     out.extend(self.sync_vehicle_control(sessions, world, id, mask)?);
@@ -519,6 +576,52 @@ impl ProtocolHandler {
             return reject();
         };
 
+        if self
+            .pending_actions
+            .iter()
+            .any(|a| a.peer == peer && matches!(a.kind, ScheduledActionKind::Fitness(_)))
+        {
+            return reject();
+        }
+        if let TimedAction::Fitness {
+            character_id,
+            action,
+        } = request.action
+        {
+            if character_id != actor.0 {
+                return reject();
+            }
+            if self.craft_pending(peer)
+                || self.house_pending_count(peer) > 0
+                || self.pending_actions.iter().any(|a| a.peer == peer)
+            {
+                return reject();
+            }
+            let Some(s) = sessions.get(peer) else {
+                return reject();
+            };
+            if s.online_id != actor {
+                return reject();
+            }
+            let Some((active, duration_ms)) =
+                super::fitness::FitnessSession::prepare(s, world, action, self.day_seconds)
+            else {
+                return reject();
+            };
+            let due_at = Instant::now() + active.delay();
+            self.pending_actions.push(PendingTimedAction {
+                peer,
+                online_id: actor,
+                session_generation,
+                transaction_id,
+                reserved_item: None,
+                kind: ScheduledActionKind::Fitness(active),
+                due_at,
+            });
+            return Ok(vec![reply(TimedAction::Accept {
+                duration_ms: duration_ms as i64,
+            })?]);
+        }
         if let TimedAction::Handcraft(a) = &request.action {
             return self.start_craft(sessions, world, peer, actor, transaction_id, a);
         }
@@ -601,6 +704,16 @@ impl ProtocolHandler {
 
         let owner_inv = ContainerKey::PlayerInventory(actor);
         let (duration_ms, reserved_item, kind) = match request.action {
+            TimedAction::Forage(action) => {
+                let Some(claim) = self.plan_forage(world, actor, session_generation, &action)
+                else {
+                    return reject();
+                };
+                if self.pending_actions.iter().any(|a| matches!(&a.kind, ScheduledActionKind::Forage(pending) if claim.same_resource(pending))) {
+                    return reject();
+                }
+                (1000, None, ScheduledActionKind::Forage(claim))
+            }
             TimedAction::Vehicle {
                 character_id,
                 action,

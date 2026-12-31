@@ -19,6 +19,12 @@ mod curtains;
 mod delivery;
 #[path = "player_actions/firearms.rs"]
 mod firearms;
+#[path = "player_actions/fitness.rs"]
+mod fitness;
+#[path = "simulation/forage_zones.rs"]
+mod forage_zones;
+#[path = "simulation/foraging.rs"]
+mod foraging;
 #[path = "player_actions/hotbar.rs"]
 mod hotbar;
 #[path = "house_actions/house.rs"]
@@ -118,6 +124,7 @@ struct PmChatRoom {
 
 pub(crate) struct ProtocolHandler {
     accounts: crate::auth::AccountStore,
+    admin_users: Vec<String>,
     crafting: crafting::CraftingState,
     corpse_views: combat::CorpseViews,
     auth_policy: crate::auth::AuthPolicy,
@@ -140,6 +147,7 @@ pub(crate) struct ProtocolHandler {
     pending_data: HashMap<PeerId, (DataSection, usize)>,
     pending_chunks: HashMap<PeerId, Vec<ZipRequest>>,
     items: ItemFactory,
+    foraging: foraging::ForageState,
     pending_transactions: Vec<PendingTransfer>,
     pending_actions: Vec<PendingTimedAction>,
     pending_house: Vec<house::PendingHouse>,
@@ -168,6 +176,23 @@ pub(crate) fn player_relevant(world: &WorldState, viewer: OnlineId, subject: Onl
         .player(subject)
         .and_then(|player| world.subscribers_for_chunk(player.chunk()))
         .is_some_and(|ids| ids.contains(&viewer))
+}
+
+pub(super) fn broadcast(
+    sessions: &SessionManager,
+    world: &WorldState,
+    square: barricade_core::SquareCoord,
+    frame: GamePacketFrame,
+    out: &mut Vec<ServerCommand>,
+) {
+    if let Some(subscribers) = world.subscribers_for_chunk(square.chunk_coord()) {
+        for s in sessions
+            .in_world()
+            .filter(|s| subscribers.contains(&s.online_id))
+        {
+            out.push(game(s.peer_id, frame.clone()));
+        }
+    }
 }
 
 fn door_sync(
@@ -273,11 +298,16 @@ impl ProtocolHandler {
         world
             .reconcile_world_dictionary(ordered_base.iter().map(String::as_str))
             .map_err(StorageError::from)?;
-        let items = ItemFactory::from_catalog_and_world_dict(
+        let mut items = ItemFactory::from_catalog_and_world_dict(
             catalog,
             world.world_dict(),
             world.next_dict_info_id(),
         )?;
+        if let Some(game) = config.game_dir.as_deref() {
+            items
+                .load_clothing_choices(game)
+                .map_err(StorageError::from)?;
+        }
         let (sandbox, pvp) = world.configure_sandbox(config)?;
         let minutes_per_page = sandbox
             .get_f32("MinutesPerPage")
@@ -384,6 +414,7 @@ impl ProtocolHandler {
         let spawn_enabled = sandbox.get_i32("CarSpawnRate") != Some(1);
         let handler = Self {
             accounts,
+            admin_users: config.admin_users.clone(),
             crafting: crafting::CraftingState::load(config.game_dir.as_deref())?,
             corpse_views: Default::default(),
             auth_policy,
@@ -406,6 +437,7 @@ impl ProtocolHandler {
             pending_data: HashMap::new(),
             pending_chunks: HashMap::new(),
             items,
+            foraging: foraging::ForageState::load(config.game_dir.as_deref())?,
             pending_transactions: Vec::new(),
             pending_actions: Vec::new(),
             pending_house: Vec::new(),
@@ -493,6 +525,9 @@ impl ProtocolHandler {
                 self.reserved_items.remove(&item);
             }
         }
+        if let Some(session) = sessions.get(peer) {
+            self.foraging.disconnect(session.online_id);
+        }
         let mut out = self.close_chats(peer, sessions);
         match self.release_peer_vehicle(sessions, world, peer) {
             Ok(commands) => out.extend(commands),
@@ -531,6 +566,10 @@ impl ProtocolHandler {
             .extract_if(.., |action| action.due_at <= now)
             .collect();
         for action in due_actions {
+            if matches!(&action.kind, ScheduledActionKind::Fitness(_)) {
+                self.poll_fitness(action, now, sessions, world, &mut out);
+                continue;
+            }
             if matches!(&action.kind, ScheduledActionKind::Maintenance(_)) {
                 self.poll_maintenance_action(action, now, sessions, world, &mut out);
                 continue;
@@ -549,7 +588,9 @@ impl ProtocolHandler {
         self.poll_house(now, sessions, world, &mut out);
         if let Some(zombies) = &mut self.zombies {
             let elapsed = now.saturating_duration_since(self.started);
-            if let Err(error) = zombies.tick(elapsed, sessions, world, &mut out) {
+            if let Err(error) =
+                zombies.tick(elapsed, sessions, world, self.chunks.as_ref(), &mut out)
+            {
                 warn!(%error, "failed to encode zombie update");
             }
         }
@@ -588,6 +629,9 @@ impl ProtocolHandler {
             return Ok(Vec::new());
         }
         let reply = match frame.id {
+            FORAGE_REQUEST_ZONE | FORAGE_SPOT | GLOBAL_MOD_DATA | GLOBAL_MOD_DATA_REQUEST => {
+                return self.handle_forage_packet(sessions, world, peer, frame);
+            }
             VEHICLE_REQUEST
             | VEHICLE_PHYSICS_RELIABLE
             | VEHICLE_PHYSICS_UNRELIABLE
@@ -647,6 +691,7 @@ impl ProtocolHandler {
                 return self.handle_chunks(sessions, world, peer, frame);
             }
             PLAYER_DATA_REQUEST
+            | PLAYER_XP
             | CHANGE_SAFETY
             | HUMAN_VISUAL
             | SYNC_CLOTHING
@@ -657,6 +702,8 @@ impl ProtocolHandler {
             | PLAYER_UPDATE_UNRELIABLE => {
                 return self.handle_player_sync(sessions, world, peer, frame);
             }
+            CHEATS => return self.handle_cheats(sessions, world, peer, frame),
+            CLIMATE_MANAGER => return self.handle_admin_climate(sessions, world, peer, frame),
             RECEIVE_COMMAND
             | NETWORK_USER_ACTION
             | BAN_UNBAN_USER_ACTION
@@ -679,6 +726,9 @@ impl ProtocolHandler {
                 return self.handle_timed_action(sessions, world, peer, online_id, body);
             }
             CLIENT_COMMAND => {
+                if let Some(out) = self.handle_admin_health_command(sessions, world, peer, body)? {
+                    return Ok(out);
+                }
                 return self.handle_client_command(sessions, world, online_id, body);
             }
             SYNC_ISO_OBJECT => {

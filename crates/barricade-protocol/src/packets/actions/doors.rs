@@ -20,6 +20,12 @@ pub use crafting::HandcraftAction;
 #[path = "vehicle.rs"]
 mod vehicle;
 pub use vehicle::VehicleTimedAction;
+#[path = "forage_action.rs"]
+mod forage_action;
+pub use forage_action::ForageAction;
+#[path = "fitness.rs"]
+mod fitness;
+pub use fitness::{FitnessAction, FitnessExercise};
 
 const DOOR_ACTION: &str = "ISOpenCloseDoor";
 const WINDOW_ACTION: &str = "ISOpenCloseWindow";
@@ -87,6 +93,11 @@ pub struct NetTimedActionPacket {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TimedAction {
     Medical(MedicalAction),
+    Forage(ForageAction),
+    Fitness {
+        character_id: i16,
+        action: FitnessAction,
+    },
     Vehicle {
         character_id: i16,
         action: VehicleTimedAction,
@@ -181,11 +192,13 @@ enum ArgVal {
     Float(f64),
     Bool(bool),
     Item(ContainerId, i32),
+    Container(ContainerId),
     Object(SquareCoord, i16),
     Character(i16, u8),
     BodyPart(i16, u8, u8),
     Vehicle(i16),
     VehiclePart(i16, String),
+    VehicleWindow(i16, String),
     Null,
     Table(super::LuaTable),
     Other,
@@ -231,7 +244,9 @@ fn read_arg_table(
                 require(v.is_finite(), "action number")?;
                 ArgVal::Float(v)
             }
-            3 if key == "slotDef" => ArgVal::Table(super::chunks::read_table(&mut r, 0)?),
+            3 if matches!(key.as_str(), "slotDef" | "exeData" | "itemDataList") => {
+                ArgVal::Table(super::chunks::read_table(&mut r, 0)?)
+            }
             5 => ArgVal::Bool(r.read_bool()?),
             6 => {
                 let container = ContainerId::read(&mut r)?;
@@ -266,10 +281,7 @@ fn read_arg_table(
                 )?;
                 ArgVal::Character(id, slot)
             }
-            9 => {
-                let _c = ContainerId::read(&mut r)?;
-                ArgVal::Other
-            }
+            9 => ArgVal::Container(ContainerId::read(&mut r)?),
             10 => {
                 let id = r.read_i16_be()?;
                 let slot = r.read_u8()?;
@@ -293,6 +305,12 @@ fn read_arg_table(
                 let _y = r.read_i32_be()?;
                 require(SquareCoord::is_valid_z(r.read_i8()?), "action tile z")?;
                 ArgVal::Other
+            }
+            24 => {
+                let id = r.read_i16_be()?;
+                let part = r.read_string_limited(MAX_NAME)?;
+                require(id >= 0 && !part.is_empty(), "vehicle window argument")?;
+                ArgVal::VehicleWindow(id, part)
             }
             27 => ArgVal::Null,
             28 => {
@@ -402,7 +420,20 @@ fn parse_named_action(
     let strict_door = name == DOOR_ACTION;
     let (_ctor, pairs) = read_arg_table(args, player_ref, strict_door)?;
     let parsed = match name {
-        name if vehicle::known(name) => {
+        "ISForageAction" => {
+            require(_ctor.is_empty(), "forage constructor")?;
+            Some(forage_action::parse(&pairs, player_ref)?)
+        }
+        "ISFitnessAction" => {
+            require(_ctor.is_empty(), "fitness constructor")?;
+            Some(fitness::parse(&pairs, player_ref)?)
+        }
+        name if vehicle::known(name)
+            || (name == "ISSmashWindow"
+                && pairs.iter().any(|(key, v)| {
+                    key == "vehiclePart" && matches!(v, ArgVal::VehiclePart(..))
+                })) =>
+        {
             require(_ctor.is_empty(), "vehicle constructor")?;
             Some(vehicle::parse(name, &pairs, player_ref)?)
         }
@@ -605,6 +636,8 @@ impl NetTimedActionPacket {
             | TimedAction::Unequip { .. }
             | TimedAction::WearClothing { .. }
             | TimedAction::ClothingExtra { .. }
+            | TimedAction::Fitness { .. }
+            | TimedAction::Forage(_)
             | TimedAction::Vehicle { .. }
             | TimedAction::Maintenance(_)
             | TimedAction::Handcraft(_)
@@ -879,6 +912,11 @@ impl NetTimedActionPacket {
                 character_id,
                 action,
             } => action.write(&mut w, self.player_ref as u8, *character_id)?,
+            TimedAction::Fitness {
+                character_id,
+                action,
+            } => action.write(&mut w, self.player_ref as u8, *character_id)?,
+            TimedAction::Forage(a) => a.write(&mut w, self.player_ref as u8)?,
             TimedAction::Maintenance(a) => a.write(&mut w, self.player_ref as u8)?,
             TimedAction::Handcraft(a) => a.write(&mut w, self.player_ref)?,
             TimedAction::House(action) => action.write(&mut w, self.player_ref as u8)?,
@@ -906,6 +944,8 @@ impl NetTimedActionPacket {
                             | "ISAttachItemHotbar"
                             | "ISClothingExtraAction"
                             | "ISHandcraftAction"
+                            | "ISForageAction"
+                            | "ISFitnessAction"
                     ),
                     "other action name",
                 )?;

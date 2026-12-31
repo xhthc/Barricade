@@ -235,6 +235,22 @@ impl CharacterSnapshot {
 }
 
 impl WorldState {
+    pub(crate) fn perk_xp_multiplier(&self, perk: &str) -> f32 {
+        let global = self
+            .sandbox
+            .as_ref()
+            .and_then(|cfg| {
+                cfg.get_bool("MultiplierConfig.GlobalToggle")
+                    .or_else(|| cfg.get_bool("GlobalToggle"))
+            })
+            .unwrap_or(false);
+        let key = if global { "Global" } else { perk };
+        self.sandbox_f32(&format!("MultiplierConfig.{key}"))
+            .or_else(|| self.sandbox_f32(key))
+            .unwrap_or(1.0)
+            .clamp(0.0, 1000.0)
+    }
+
     /// Replace the connected player's snapshot only after validating all item references.
     pub(crate) fn set_character(
         &mut self,

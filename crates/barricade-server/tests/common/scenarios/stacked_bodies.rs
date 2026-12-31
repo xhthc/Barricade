@@ -351,8 +351,30 @@ async fn looted_classic_watch_wears_on_each_wrist_and_keeps_final_slot_on_rejoin
         assert_eq!(add.items[0].condition, Some(9));
         let raw = add.items[0].to_raw_blob().unwrap();
         let mut saved = barricade_protocol::PacketReader::new(&raw[7..]);
-        assert_eq!(saved.read_u8().unwrap(), 0x44); // condition + extended item fields
+        // Current server includes the durable ItemVisual rather than letting each pickup
+        // choose a new random skin. Parse the exact prefix, then retain the original
+        // strict assertion over the complete clothing/17-byte AlarmClock trailer.
+        assert_eq!(saved.read_u8().unwrap(), 0x4c); // condition, ItemVisual, extended fields
         assert_eq!(saved.read_u8().unwrap(), 9);
+        let flags = saved.read_u8().unwrap();
+        assert_ne!(flags & 1, 0);
+        assert_eq!(flags & !0x0f, 0);
+        assert_eq!(saved.read_pz_string_i16().unwrap(), side);
+        assert!(saved.read_pz_string_i16().unwrap().is_empty());
+        assert!(!saved.read_pz_string_i16().unwrap().is_empty());
+        saved.read_bytes_exact(3).unwrap();
+        for bit in [2, 4] {
+            if flags & bit != 0 {
+                saved.read_u8().unwrap();
+            }
+        }
+        if flags & 8 != 0 {
+            assert!((-1.0..=1.0).contains(&saved.read_f32_be().unwrap()));
+        }
+        for _ in 0..6 {
+            let len = usize::from(saved.read_u8().unwrap());
+            saved.read_bytes_exact(len).unwrap();
+        }
         assert_eq!(saved.read_u32_be().unwrap(), MANDATORY_ITEM_BH2);
         assert_eq!(saved.read_u8().unwrap(), 0); // Clothing.save
         assert_eq!(saved.read_i32_be().unwrap(), -1); // AlarmClockClothing.save

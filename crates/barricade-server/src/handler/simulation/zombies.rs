@@ -1,8 +1,10 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 #[path = "zombie_hearing.rs"]
 mod hearing;
+#[path = "zombie_population.rs"]
+mod population;
 
 use barricade_core::{ChunkCoord, OnlineId, PeerId, WorldPos};
 use barricade_protocol::packet_id::*;
@@ -13,7 +15,10 @@ use tokio::sync::mpsc;
 use super::{ServerCommand, game};
 use crate::chunks::ChunkProvider;
 use crate::session::SessionManager;
-use crate::world::WorldState;
+use crate::world::{
+    WorldState,
+    population::{PopulationKey, PopulationSettings},
+};
 use crate::zombies::{
     ZombieAuthorityManager, ZombieEntity, ZombieEvent, ZombieId, ZombiePeer, ZombieSimulation,
 };
@@ -31,10 +36,26 @@ pub(super) struct Replication {
     last_hit: HashMap<ZombieId, u64>,
     heard: HashMap<ZombieId, (barricade_core::SquareCoord, Duration)>,
     capacity: usize,
-    density: f32,
-    toughness: Option<i32>,
+    settings: PopulationSettings,
+    tracked: HashMap<ZombieId, population::Tracked>,
+    live: HashMap<PopulationKey, u16>,
+    requested: HashSet<ChunkCoord>,
+    loaded: HashSet<ChunkCoord>,
+    centers: HashMap<OnlineId, (ChunkCoord, i8)>,
+    scan: Vec<ChunkCoord>,
+    scan_cursor: usize,
+    checked_rooms: HashSet<ChunkCoord>,
+    attempts: HashMap<ChunkCoord, Duration>,
+    positions: HashMap<ChunkCoord, Vec<(WorldPos, i32)>>,
+    actor_scratch: Vec<(ZombieId, population::Tracked)>,
+    player_scratch: Vec<WorldPos>,
+    sounds: VecDeque<(WorldSoundPacket, Duration)>,
+    last_rally: Duration,
+    last_sound: Duration,
+    legacy_density: f32,
+    now: Duration,
+    spawn_origins: HashMap<OnlineId, (WorldPos, Duration)>,
     combat: Option<mpsc::Receiver<ZombieEvent>>,
-    seeded: HashSet<ChunkCoord>,
     views: HashMap<PeerId, View>,
 }
 
@@ -117,11 +138,27 @@ impl Replication {
             last_hit: HashMap::new(),
             heard: HashMap::new(),
             capacity,
-            density: factor("ZombieConfig.PopulationMultiplier")
+            settings: PopulationSettings::new(sandbox),
+            legacy_density: factor("ZombieConfig.PopulationMultiplier")
                 * factor("ZombieConfig.PopulationStartMultiplier"),
-            toughness: sandbox.get_i32("ZombieLore.Toughness"),
+            tracked: HashMap::new(),
+            live: HashMap::new(),
+            requested: HashSet::new(),
+            loaded: HashSet::new(),
+            centers: HashMap::new(),
+            scan: Vec::new(),
+            scan_cursor: 0,
+            checked_rooms: HashSet::new(),
+            attempts: HashMap::new(),
+            positions: HashMap::new(),
+            actor_scratch: Vec::new(),
+            player_scratch: Vec::new(),
+            sounds: VecDeque::new(),
+            last_rally: Duration::ZERO,
+            last_sound: Duration::ZERO,
+            now: Duration::ZERO,
+            spawn_origins: HashMap::new(),
             combat: None,
-            seeded: HashSet::new(),
             views: HashMap::new(),
         }
     }
@@ -175,11 +212,17 @@ impl Replication {
             .filter(|z| self.authority.relevant(peer, z.pos))
     }
 
-    pub(super) fn damage(&mut self, id: ZombieId, amount: f32) -> Option<ZombieEntity> {
+    pub(super) fn damage(
+        &mut self,
+        world: &mut WorldState,
+        id: ZombieId,
+        amount: f32,
+    ) -> Option<ZombieEntity> {
         let mut zombie = self.authority.snapshot(id)?;
         if crate::combat::damage_zombie(&mut zombie, amount)? {
             self.last_hit.remove(&id);
             self.heard.remove(&id);
+            self.population_death(world, id);
         }
         self.authority.set_health(id, zombie.health);
         Some(zombie)
@@ -196,33 +239,9 @@ impl Replication {
         &mut self,
         coord: ChunkCoord,
         provider: &dyn ChunkProvider,
-        world: &WorldState,
+        world: &mut WorldState,
     ) {
-        let remaining = self.remaining_capacity();
-        if remaining == 0 || self.seeded.contains(&coord) {
-            return;
-        }
-        for (pos, outfit) in provider
-            .scaled_zombie_spawns(coord, self.density)
-            .into_iter()
-            .take(remaining)
-        {
-            let Some(id) = self.authority.spawn_zombie(pos, outfit) else {
-                tracing::warn!(?coord, "cannot place zombie");
-                break;
-            };
-            if let Some(level) = self.toughness {
-                let roll = barricade_formats::loot::mix64(world.world_seed() ^ id.0 as u64);
-                let base = match level {
-                    1 => 3500,
-                    2 => 1800,
-                    3 => 500,
-                    _ => 500 + ((roll >> 32) % 3000) as i16,
-                };
-                self.authority.set_health(id, base + (roll % 300) as i16);
-            }
-            self.seeded.insert(coord);
-        }
+        self.population_load_chunk(coord, provider, world);
     }
 
     pub(super) fn disconnect(&mut self, peer: PeerId) {
@@ -235,6 +254,7 @@ impl Replication {
         elapsed: Duration,
         sessions: &SessionManager,
         world: &mut WorldState,
+        provider: &dyn ChunkProvider,
         out: &mut Vec<ServerCommand>,
     ) -> Result<(), ProtocolError> {
         self.heard.retain(|_, (_, until)| elapsed < *until);
@@ -242,6 +262,7 @@ impl Replication {
         self.authority
             .update_authority(elapsed.as_millis() as u64, peers);
         self.apply_events(sessions, world, out)?;
+        self.population_tick(elapsed, sessions, world, provider);
         for session in sessions.in_world() {
             self.sync_view(session.peer_id, elapsed, out)?;
         }
@@ -505,7 +526,12 @@ impl Replication {
                 state: r.state.unwrap_or(0),
                 target: r
                     .target
-                    .filter(|t| t.player_id >= 0)
+                    .filter(|t| {
+                        t.player_id >= 0
+                            && !sessions
+                                .in_world()
+                                .any(|s| s.online_id.0 == t.player_id && s.cheats.contains(&1))
+                    })
                     .map(|t| OnlineId(t.player_id)),
             };
             if let Some(z) = self.authority.apply_simulation(peer, update) {

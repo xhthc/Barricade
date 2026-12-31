@@ -1,4 +1,5 @@
 mod house_tiles;
+pub(crate) mod native_curtains;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -47,7 +48,47 @@ pub struct RopeOpening {
     pub accepts_sheet: bool,
 }
 
+/// Indoor room fragment from trusted native cell metadata.
+pub struct PopulationRoom {
+    pub room_id: i32,
+    pub building_id: u64,
+    pub z: i8,
+    pub area: u32,
+    pub local_area: u32,
+    pub rooms_in_building: usize,
+    pub raw_intensity: u8,
+    pub positions: Vec<WorldPos>,
+}
+
 pub trait ChunkProvider: Send + Sync {
+    fn native_population(&self) -> bool {
+        false
+    }
+
+    /// The complete native x-major 32x32 intensity grid, or None for explicit fixtures.
+    fn population_cell(&self, _coord: ChunkCoord) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Walkable outside positions for virtual population materialization.
+    fn population_positions(
+        &self,
+        coord: ChunkCoord,
+        wanted: usize,
+        _seed: u64,
+    ) -> Vec<(WorldPos, i32)> {
+        self.zombie_spawns(coord).into_iter().take(wanted).collect()
+    }
+
+    fn population_rooms(&self, _coord: ChunkCoord) -> Vec<PopulationRoom> {
+        Vec::new()
+    }
+
+    /// Identity of the authored building containing this interior square, by cell and building index.
+    fn building_at(&self, _square: SquareCoord) -> Option<u64> {
+        None
+    }
+
     fn open_door_sheet_inside(
         &self,
         _key: crate::world::ObjectKey,
@@ -239,9 +280,12 @@ impl NativeMapChunkProvider {
             .loader
             .lock()
             .map_err(|_| std::io::Error::other("native map loader lock poisoned"))?;
-        let Some(chunk) = loader.load_chunk(coord)? else {
+        let Some(mut chunk) = loader.load_chunk(coord)? else {
             return Ok(None);
         };
+        if let Some(defs) = loader.tile_defs() {
+            native_curtains::normalize(&mut chunk, defs)?;
+        }
         let rooms = loader.load_chunk_rooms(coord)?.unwrap_or_default();
         let square_rooms = loader.load_chunk_square_rooms(coord)?.unwrap_or_default();
         Ok(Some(LoadedChunk {
@@ -318,7 +362,7 @@ impl NativeMapChunkProvider {
     }
 }
 
-fn zombie_outfit(roll: u32) -> i32 {
+pub(crate) fn zombie_outfit(roll: u32) -> i32 {
     // 42.23 PersistentOutfits registers sorted female names first. Generic01..05 fit both sexes.
     let female = (roll & 1) << 31;
     let outfit = 64 + (roll / 2) % 5;
@@ -326,7 +370,179 @@ fn zombie_outfit(roll: u32) -> i32 {
     (female | (outfit << 16) | seed) as i32
 }
 
+pub(super) fn building_key(cell: barricade_core::CellCoord, index: usize) -> u64 {
+    let packed = (u64::from(cell.x as u32) << 32) | u64::from(cell.y as u32);
+    barricade_formats::loot::mix64(packed) ^ index as u64
+}
+
 impl ChunkProvider for NativeMapChunkProvider {
+    fn native_population(&self) -> bool {
+        true
+    }
+
+    fn population_cell(&self, coord: ChunkCoord) -> Option<Vec<u8>> {
+        self.with_tiles(coord, |_, header, _, _| {
+            if header.zombie_intensity.len() == 1024 {
+                header.zombie_intensity.clone()
+            } else {
+                vec![0; 1024]
+            }
+        })
+        .ok()
+        .flatten()
+    }
+
+    fn population_positions(
+        &self,
+        coord: ChunkCoord,
+        wanted: usize,
+        seed: u64,
+    ) -> Vec<(WorldPos, i32)> {
+        self.with_tiles(coord, |tiles, header, defs, _| {
+            let hash = barricade_formats::loot::mix64(
+                seed ^ ((coord.x as u32 as u64) << 32 | coord.y as u32 as u64),
+            );
+            let mut out = Vec::new();
+            for i in 0..64 {
+                let slot = (hash as u32).wrapping_add(i * 37) % 64;
+                let (lx, ly) = ((slot % 8) as u8, (slot / 8) as u8);
+                if !tiles.is_outdoor_walkable(header, defs, lx, ly, 0) {
+                    continue;
+                }
+                let x = coord
+                    .x
+                    .saturating_mul(CHUNK_SIZE_SQUARES)
+                    .saturating_add(i32::from(lx));
+                let y = coord
+                    .y
+                    .saturating_mul(CHUNK_SIZE_SQUARES)
+                    .saturating_add(i32::from(ly));
+                let roll = barricade_formats::loot::mix64(hash ^ u64::from(slot));
+                out.push((
+                    WorldPos {
+                        x: x as f32 + 0.5,
+                        y: y as f32 + 0.5,
+                        z: 0,
+                    },
+                    zombie_outfit(roll as u32),
+                ));
+                if out.len() >= wanted {
+                    break;
+                }
+            }
+            out
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+    }
+
+    fn population_rooms(&self, coord: ChunkCoord) -> Vec<PopulationRoom> {
+        self.with_tiles(coord, |tiles, header, defs, intensity| {
+            use barricade_formats::room_index_for_square;
+            let mut result = std::collections::BTreeMap::<i32, PopulationRoom>::new();
+            let cell = coord.cell_coord();
+            for square in &tiles.squares {
+                let Some(room_id) =
+                    room_index_for_square(header, tiles, square.local_x, square.local_y, square.z)
+                else {
+                    continue;
+                };
+                let Some(room) = usize::try_from(room_id)
+                    .ok()
+                    .and_then(|i| header.rooms.get(i))
+                else {
+                    continue;
+                };
+                let building = header
+                    .buildings
+                    .iter()
+                    .enumerate()
+                    .find(|(_, b)| b.room_ids.contains(&room_id));
+                let (building_id, rooms) = building.map_or_else(
+                    || {
+                        (
+                            building_key(
+                                cell,
+                                header.buildings.len().saturating_add(room_id as usize),
+                            ),
+                            1,
+                        )
+                    },
+                    |(i, b)| (building_key(cell, i), b.room_ids.len()),
+                );
+                let area = room
+                    .rects
+                    .iter()
+                    .map(|r| (r.width.max(0) as u32).saturating_mul(r.height.max(0) as u32))
+                    .fold(0u32, u32::saturating_add);
+                let r = result.entry(room_id).or_insert_with(|| PopulationRoom {
+                    room_id,
+                    building_id,
+                    z: square.z,
+                    area,
+                    local_area: 0,
+                    rooms_in_building: rooms,
+                    raw_intensity: room.rects.iter().map(|r| (r.x, r.y)).min().map_or(
+                        intensity,
+                        |(x, y)| {
+                            header.chunk_zombie_intensity(
+                                x.div_euclid(8) as u8,
+                                y.div_euclid(8) as u8,
+                            )
+                        },
+                    ),
+                    positions: Vec::new(),
+                });
+                r.local_area = r.local_area.saturating_add(1);
+                let mut floor = false;
+                let mut blocked = false;
+                for &tid in &square.tile_indices {
+                    let Some(def) = header
+                        .tile_names
+                        .get(tid)
+                        .and_then(|name| defs.get_by_name(name))
+                    else {
+                        blocked = true;
+                        break;
+                    };
+                    blocked |= def.is_door()
+                        || def.is_window()
+                        || def.wall_edges != 0
+                        || def.tree_logs.is_some()
+                        || self.house_tiles.find(&def.name).is_some_and(|f| f.blocked);
+                    floor |= def.is_solid_floor;
+                }
+                if floor && !blocked {
+                    r.positions.push(WorldPos {
+                        x: (coord.x * CHUNK_SIZE_SQUARES + i32::from(square.local_x)) as f32 + 0.5,
+                        y: (coord.y * CHUNK_SIZE_SQUARES + i32::from(square.local_y)) as f32 + 0.5,
+                        z: square.z,
+                    });
+                }
+            }
+            result.into_values().collect()
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+    }
+
+    fn building_at(&self, square: SquareCoord) -> Option<u64> {
+        self.with_tiles(square.chunk_coord(), |tiles, header, _, _| {
+            let lx = square.x.rem_euclid(CHUNK_SIZE_SQUARES) as u8;
+            let ly = square.y.rem_euclid(CHUNK_SIZE_SQUARES) as u8;
+            let room = barricade_formats::room_index_for_square(header, tiles, lx, ly, square.z)?;
+            let index = header
+                .buildings
+                .iter()
+                .position(|b| b.room_ids.contains(&room))?;
+            Some(building_key(square.cell_coord(), index))
+        })
+        .ok()
+        .flatten()
+        .flatten()
+    }
     fn open_door_sheet_inside(
         &self,
         key: crate::world::ObjectKey,

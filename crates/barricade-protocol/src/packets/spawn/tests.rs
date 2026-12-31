@@ -228,6 +228,23 @@ fn saved_injuries_and_xp_survive_a_checkpoint_and_remote_join() {
 }
 
 #[test]
+fn fitness_profile_trailer_roundtrips_pending_exercises() {
+    let mut p =
+        CreatePlayerResponse::from_request(&request(), 31, POS, "test", |_| Some(7)).unwrap();
+    let fitness = PlayerFitness {
+        pending_stiffness: vec![("legs".into(), 2.0)],
+        stiffness_timer: vec![("legs".into(), 72)],
+        regularity: vec![("burpees".into(), 0.08)],
+        exe_timer: vec![("burpees".into(), 742201200000)],
+        ..Default::default()
+    };
+    p.set_fitness(fitness.clone()).unwrap();
+    let blob = p.encode_saved(&fresh_stats()).unwrap();
+    let restored = CreatePlayerResponse::decode_saved(p.slot, &blob, &fresh_stats()).unwrap();
+    assert_eq!(restored.fitness_snapshot(), fitness);
+}
+
+#[test]
 fn fresh_record_resolves_every_worn_item_and_indexes_inventory() {
     let req = request();
     let mut seen = Vec::new();

@@ -3,9 +3,9 @@ use super::{ProtocolHandler, ServerCommand, can_access, door_sync, game, within_
 use crate::session::{PeerSession, SessionManager};
 use crate::world::barricades::{BarricadeSide, Layers, Material};
 use crate::world::{ContainerKey, HouseObjectKey, ItemId, ObjectKey, WorldState};
-use barricade_core::{PeerId, SquareCoord};
+use barricade_core::PeerId;
+use barricade_protocol::ProtocolError;
 use barricade_protocol::packets::*;
-use barricade_protocol::{GamePacketFrame, ProtocolError};
 
 struct ChopTarget {
     key: ObjectKey,
@@ -21,20 +21,7 @@ struct BuildPlan {
     refund: Option<(Material, u16)>,
     torch_use: f32,
 }
-fn broadcast(
-    s: &SessionManager,
-    w: &WorldState,
-    square: SquareCoord,
-    frame: GamePacketFrame,
-    out: &mut Vec<ServerCommand>,
-) {
-    let Some(ids) = w.subscribers_for_chunk(square.chunk_coord()) else {
-        return;
-    };
-    for player in s.in_world().filter(|p| ids.contains(&p.online_id)) {
-        out.push(game(player.peer_id, frame.clone()))
-    }
-}
+use super::broadcast;
 fn skill(s: &PeerSession, name: &str) -> u8 {
     s.appearance
         .as_ref()

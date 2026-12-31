@@ -10,6 +10,7 @@ pub struct VehicleRunningWire {
     pub horn: bool,
     pub hotwired: bool,
     pub keys_in_ignition: bool,
+    pub ignition_key: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -68,6 +69,8 @@ impl VehicleSave253 {
             horn: controls.horn,
             hotwired: controls.hotwired,
             keys_in_ignition: controls.keys_in_ignition,
+            key: controls.ignition_key,
+            key_spawned: i8::from(controls.keys_in_ignition),
             parts,
             ..Self::parked(script, key_id)
         }

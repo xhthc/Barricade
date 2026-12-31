@@ -260,3 +260,6 @@ async fn fallback_catalog_cannot_reload_a_weapon_without_ammo_metadata() {
     let world = WorldStore::new(&dir.0).load().unwrap().unwrap().world;
     assert_eq!(world.profile(wave::NAME).unwrap().inventory_items.len(), 2);
 }
+
+#[path = "common/tz31/foraging.rs"]
+mod foraging31;

@@ -1,4 +1,6 @@
 mod command;
+#[path = "admin/world_actions.rs"]
+mod world_actions;
 
 use barricade_core::{OnlineId, PeerId};
 use barricade_protocol::packets::{
@@ -34,6 +36,12 @@ fn capabilities(role: AccountRole) -> &'static [Cap] {
             Cap::MANIPULATE_WHITELIST,
             Cap::CHANGE_ACCESS_LEVEL,
             Cap::MODIFY_NETWORK_USERS,
+            Cap::ADD_ITEM,
+            Cap::HORDE,
+            Cap::VEHICLES,
+            Cap::MEDICAL,
+            Cap::TELEPORT_COORDS,
+            Cap::CLIMATE,
         ],
     }
 }
@@ -67,7 +75,11 @@ pub(super) fn wire_role(role: AccountRole) -> WireRole {
         description: description.into(),
         color,
         position: position(role),
-        capabilities: capabilities(role).to_vec(),
+        capabilities: if role == AccountRole::Admin {
+            Cap::all()
+        } else {
+            capabilities(role).to_vec()
+        },
         read_only: true,
     }
 }
@@ -161,6 +173,12 @@ impl ProtocolHandler {
         peer: PeerId,
         frame: GamePacketFrame,
     ) -> Result<Vec<ServerCommand>, DispatchError> {
+        if frame.id == packet_id::RECEIVE_COMMAND {
+            let command = ReceiveCommandPacket::decode(&frame.payload)?;
+            if let Some(action) = world_actions::Request::parse(&command.0) {
+                return self.admin_world_action(sessions, world, peer, action);
+            }
+        }
         Administration {
             accounts: &mut self.accounts,
             sessions,
@@ -286,6 +304,9 @@ impl Administration<'_> {
                         .filter(|s| s.account_verified)
                     {
                         target.account_role = role;
+                        if role != AccountRole::Admin {
+                            target.cheats.clear();
+                        }
                         if target.state == SessionState::InWorld {
                             let id = target.online_id;
                             let packet = PlayerRolePacket {
@@ -358,7 +379,20 @@ fn relocate(
     else {
         return Ok(false);
     };
-    let Some(s) = moving.and_then(|p| sessions.get_mut(p)).filter(|s| live(s)) else {
+    let Some(peer) = moving else {
+        return Ok(false);
+    };
+    relocate_to(sessions, world, peer, to, out)
+}
+
+fn relocate_to(
+    sessions: &mut SessionManager,
+    world: &mut WorldState,
+    peer: PeerId,
+    to: barricade_core::WorldPos,
+    out: &mut Vec<ServerCommand>,
+) -> Result<bool, ProtocolError> {
+    let Some(s) = sessions.get_mut(peer).filter(|s| live(s)) else {
         return Ok(false);
     };
     let id = s.online_id;

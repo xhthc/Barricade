@@ -197,7 +197,7 @@ impl Candidates<'_> {
             )?;
             required -= take;
             if required == 0. {
-                return Some(self.inputs.first()?.id);
+                return Some(id);
             }
         }
         None
@@ -276,7 +276,8 @@ impl ProtocolHandler {
                 c.water(1, vessel, fluid.count, name == "DisinfectBandage")?;
             }
             ("MakeMeatPatty", [meat]) => {
-                inherit = Some(c.food_units(0, meat)?);
+                c.food_units(0, meat)?;
+                inherit = Some(c.inputs.first()?.id);
                 let level = s
                     .appearance
                     .as_ref()
@@ -302,8 +303,7 @@ impl ProtocolHandler {
             let full = if o.item.starts_with("mapper:") {
                 c.inputs
                     .iter()
-                    .filter_map(|input| rule.mapping.get(&w.get_item(input.id)?.full_type))
-                    .next()?
+                    .find_map(|input| rule.mapping.get(&w.get_item(input.id)?.full_type))?
                     .clone()
             } else {
                 o.item.clone()
@@ -391,25 +391,29 @@ impl Candidates<'_> {
         Some((lower + (roll as usize % (max - lower + 1)) + usize::from(level / 2)).min(max))
     }
 }
-pub(super) fn inherited_thermal(w: &WorldState, plan: &Plan) -> FoodThermal {
+pub(super) fn inherited_thermal(
+    w: &WorldState,
+    plan: &Plan,
+    catalog: &ItemCatalog,
+) -> Option<FoodThermal> {
     let Some(id) = plan.inherit else {
-        return FoodThermal::default();
+        return Some(FoodThermal::default());
     };
     let t = w.food_thermal(id);
-    // Both meat scripts use 50/70 minutes. Burnt inputs scale against the burn time.
-    let progress = if t.burnt {
-        t.cooking_time / 70. * 50.
-    } else {
-        t.cooking_time
-    };
+    let (from_cook, from_burn) =
+        WorldState::cooking_thresholds(catalog.get(&w.get_item(id)?.full_type)?);
+    let (cook, burn) = WorldState::cooking_thresholds(catalog.get(plan.outputs.first()?)?);
+    // Food.copyCookedBurntFrom always scales to the output's cook time, even for burnt food.
+    let progress = cook * (t.cooking_time / if t.burnt { from_burn } else { from_cook });
     let copy = if t.burnt {
-        progress >= 70.
+        progress >= burn
     } else {
-        t.cooked == (progress >= 50.)
+        t.cooked == (progress >= cook)
     };
-    FoodThermal {
+    let out = FoodThermal {
         heat: 1.,
         cooking_time: if copy { progress } else { 0. },
         ..t
-    }
+    };
+    out.valid().then_some(out)
 }

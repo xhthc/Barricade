@@ -76,6 +76,96 @@ fn step(square: SquareCoord) -> PlayerUpdateReliable {
     }
 }
 
+/// Compare the complete walked wire chunk with the independent formats synthesizer.
+/// Only stock curtain promotion is allowed to differ; verify every original byte
+/// and the exact opening/orientation/health/alternate tail. Length and CRC are
+/// independently checked by the v253 verifier before this comparison.
+fn assert_only_authored_curtain_changes(
+    raw: &[u8],
+    stock: &[u8],
+    defs: &barricade_formats::TileDefinitions,
+) -> usize {
+    assert_eq!(&raw[..5], &stock[..5]);
+    assert!(raw.len() >= stock.len());
+    assert_eq!(&raw[17..36], &stock[17..36]);
+    let (mut original, mut delivered) = (36, 36);
+    let mut curtains = 0;
+    while original < stock.len() {
+        let old = &stock[original..];
+        let new = &raw[delivered..];
+        let promotion = old.len() >= 8
+            && new.len() >= 8
+            && old[0] & !2 == 0
+            && old[1..3] == [1, 0]
+            && new[..3] == [2, 1, 8]
+            && old[3..7] == new[3..7];
+        if promotion {
+            let sprite = i32::from_be_bytes(old[3..7].try_into().unwrap());
+            let name = &defs
+                .get_by_id(sprite)
+                .expect("known stock curtain sprite")
+                .name;
+            let (sheet, variant) = name
+                .rsplit_once('_')
+                .expect("numeric curtain sprite variant");
+            assert!(sheet.starts_with("fixtures_windows_curtains_"));
+            let n = variant.parse::<u32>().unwrap();
+            let open = n % 8 >= 4;
+            let alternate = defs
+                .sprite_id_by_name(&format!("{sheet}_{}", if open { n - 4 } else { n + 4 }))
+                .unwrap();
+            let mut reader = barricade_protocol::PacketReader::new(&old[7..]);
+            let h = reader.read_u8().unwrap();
+            let attached = match h & 3 {
+                0 => 0,
+                3 => 1,
+                1 => reader.read_u8().unwrap(),
+                _ => panic!("invalid native attached sprite count"),
+            };
+            for _ in 0..attached {
+                reader.read_i32_be().unwrap();
+                assert_eq!(reader.read_u8().unwrap(), 8);
+            }
+            if h & 4 != 0 {
+                assert_eq!(reader.read_u8().unwrap(), 8);
+                reader.read_bytes_u16_be().unwrap();
+            }
+            if h & 0x40 != 0 {
+                assert_eq!(reader.read_u16_be().unwrap(), 2);
+                for _ in 0..reader.read_u8().unwrap() {
+                    reader.read_bytes_u16_be().unwrap();
+                    reader.read_bytes_exact(8).unwrap();
+                }
+            }
+            let end = 7 + reader.position();
+            assert_eq!(
+                &old[3..end],
+                &new[3..end],
+                "only curtain class/flags may change original object bytes"
+            );
+            let mut actual = barricade_protocol::PacketReader::new(&new[end..end + 14]);
+            assert_eq!(actual.read_bool().unwrap(), open);
+            assert_eq!(actual.read_bool().unwrap(), n % 4 >= 2);
+            assert_eq!(actual.read_i32_be().unwrap(), 1000);
+            assert_eq!(actual.read_i32_be().unwrap(), 0);
+            assert_eq!(actual.read_i32_be().unwrap(), alternate);
+            curtains += 1;
+            original += end;
+            delivered += end + 14;
+        } else {
+            assert_eq!(
+                old[0], new[0],
+                "unexpected chunk change at stock offset {original}"
+            );
+            original += 1;
+            delivered += 1;
+        }
+    }
+    assert_eq!(delivered, raw.len());
+    assert_eq!(raw.len() - stock.len(), 14 * curtains);
+    curtains
+}
+
 #[tokio::test]
 #[ignore = "requires installed Build 42.23.0: PZ_GAME_DIR"]
 async fn native_walk_delivers_complete_muldraugh_chunks_past_a_cell_edge() {
@@ -93,6 +183,7 @@ async fn native_walk_delivers_complete_muldraugh_chunks_past_a_cell_edge() {
         .await;
     let mut cells = BTreeSet::new();
     let mut trees = 0;
+    let mut curtains = 0;
     for i in 1..=17 {
         let square = SquareCoord {
             x: SPAWN.x + 8 * i,
@@ -113,8 +204,12 @@ async fn native_walk_delivers_complete_muldraugh_chunks_past_a_cell_edge() {
             .load_chunk(coord)
             .unwrap()
             .expect("Muldraugh lotpack");
-        assert_eq!(geometry, expected.raw_iso_chunk, "walked chunk {coord:?}");
         let record = verify_iso_chunk_42_23(&geometry).unwrap();
+        curtains += assert_only_authored_curtain_changes(
+            &geometry,
+            &expected.raw_iso_chunk,
+            source.tile_defs().unwrap(),
+        );
         assert!(
             record.populated_squares >= 64,
             "missing ground squares at {coord:?}"
@@ -125,8 +220,12 @@ async fn native_walk_delivers_complete_muldraugh_chunks_past_a_cell_edge() {
     }
     assert!(cells.len() >= 2, "walk must cross a cell");
     assert!(trees > 0, "walk must cross wooded chunks");
+    assert!(
+        curtains > 0,
+        "the original path crosses authored building curtains"
+    );
     eprintln!(
-        "walk=136x5 tiles; cells={}, chunks=17, trees={trees}",
+        "walk=136x5 tiles; cells={}, chunks=17, trees={trees}, exact curtain promotions={curtains}",
         cells.len()
     );
     server.stop().await;

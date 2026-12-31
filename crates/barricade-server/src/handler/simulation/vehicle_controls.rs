@@ -15,7 +15,18 @@ impl ProtocolHandler {
         actor: OnlineId,
         reader: PacketReader<'_>,
     ) -> Result<Vec<ServerCommand>, ProtocolError> {
-        let Some(command) = decode_command(reader)? else {
+        // The native VehicleWindow.damage animation path sends this table even
+        // before the timed action completion. Handle it idempotently.
+        let mut reader = reader;
+        let name = reader.read_bytes_u16_be()?;
+        if name == b"damageWindow" {
+            let (id, part, amount) = decode_window_damage(reader)?;
+            return match world.damage_vehicle_window(actor, id, &part, amount) {
+                Some((id, mask)) => self.sync_vehicle_control(sessions, world, id, mask),
+                None => Ok(Vec::new()),
+            };
+        }
+        let Some(command) = decode_named_command(name, reader)? else {
             return Ok(Vec::new());
         };
         let Some((id, mask)) = world.vehicle_command(actor, command) else {
@@ -25,8 +36,10 @@ impl ProtocolHandler {
     }
 }
 
-fn decode_command(mut r: PacketReader<'_>) -> Result<Option<Control>, ProtocolError> {
-    let name = r.read_bytes_u16_be()?;
+fn decode_named_command(
+    name: &[u8],
+    mut r: PacketReader<'_>,
+) -> Result<Option<Control>, ProtocolError> {
     let invalid = || ProtocolError::InvalidField("vehicle command arguments");
     if name == b"startEngine" {
         if r.read_bool()? && r.read_i32_be()? != 0 {
@@ -57,9 +70,57 @@ fn decode_command(mut r: PacketReader<'_>) -> Result<Option<Control>, ProtocolEr
     Ok(Some(control))
 }
 
+fn decode_window_damage(mut r: PacketReader<'_>) -> Result<(i16, String, i8), ProtocolError> {
+    let invalid = || ProtocolError::InvalidField("window damage arguments");
+    if !r.read_bool()? || r.read_i32_be()? != 3 {
+        return Err(invalid());
+    }
+    let (mut vehicle, mut part, mut amount) = (None, None, None);
+    for _ in 0..3 {
+        if r.read_u8()? != 0 {
+            return Err(invalid());
+        }
+        let key = r.read_bytes_u16_be()?;
+        match (key, r.read_u8()?) {
+            (b"vehicle", 1) if vehicle.is_none() => {
+                let n = r.read_f64_be()?;
+                if !(0.0..32767.0).contains(&n) || n.fract() != 0. {
+                    return Err(invalid());
+                }
+                vehicle = Some(n as i16);
+            }
+            (b"part", 0) if part.is_none() => {
+                let name = r.read_pz_string_i16()?;
+                if name.is_empty() || name.len() > 128 {
+                    return Err(invalid());
+                }
+                part = Some(name);
+            }
+            (b"amount", 1) if amount.is_none() => {
+                let n = r.read_f64_be()?;
+                if !(1.0..=100.).contains(&n) || n.fract() != 0. {
+                    return Err(invalid());
+                }
+                amount = Some(n as i8);
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    r.ensure_eof()?;
+    Ok((
+        vehicle.ok_or_else(invalid)?,
+        part.ok_or_else(invalid)?,
+        amount.ok_or_else(invalid)?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn decode_command(mut r: PacketReader<'_>) -> Result<Option<Control>, ProtocolError> {
+        let name = r.read_bytes_u16_be()?;
+        decode_named_command(name, r)
+    }
     #[test]
     fn stock_vehicle_commands_are_bounded_and_do_not_accept_forged_target() {
         let cases: [(&[u8], Control); 5] = [

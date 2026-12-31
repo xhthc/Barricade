@@ -208,3 +208,185 @@ async fn wound_hurts_then_heals_after_bandaging_and_the_dirty_dressing_can_be_wa
         .collect::<Vec<_>>();
     assert_eq!(names, ["Base.Bandage"]);
 }
+
+fn visible_bandage(packet: &SyncClothingPacket, player: i16) -> bool {
+    packet.player_id == player
+        && packet.items.iter().any(|i| {
+            i.full_type == "Base.Bandage_LeftLowerArm" && i.body_location == "base:bandage"
+        })
+}
+
+#[tokio::test]
+async fn bandage_model_replicates_to_observer_and_rejoined_owner_and_scratch_clears() {
+    let (dir, items) = wave::seed(&["Base.Bandage"]);
+    let server = wave::start(ServerConfig::default(), dir, FlatWorldChunkProvider).await;
+    let (_client, _) = wave::join(&server, false, wave::NAME).await;
+    let (_, dir) = server.shutdown_and_save().await;
+    edit_wound(&dir, 2, |p| {
+        p.health = 96.;
+        p.scratched = true;
+        p.scratch_time = 5.;
+        p.bleeding = true;
+        p.bleeding_time = 2.;
+    });
+    let server = wave::start(ServerConfig::default(), dir, FlatWorldChunkProvider).await;
+    let (mut owner, id) = wave::join(&server, false, wave::NAME).await;
+    let (mut observer, _) = wave::join(&server, false, "bandage-observer").await;
+    let (_, updates) = wave::run_action(&mut owner, 102, treatment(id, 2, Some(items[0]))).await;
+    assert!(updates.iter().any(|f| f.id == BODY_PART_SYNC));
+    assert!(
+        updates
+            .iter()
+            .filter(|f| f.id == SYNC_CLOTHING)
+            .any(|f| visible_bandage(&SyncClothingPacket::decode(&f.payload).unwrap(), id)),
+        "model item is required; medical UI flags alone cannot draw a bandage"
+    );
+    let other = wave::frame(&mut observer, SYNC_CLOTHING).await;
+    assert!(visible_bandage(
+        &SyncClothingPacket::decode(&other.payload).unwrap(),
+        id
+    ));
+    let (_, dir) = server.shutdown_and_save().await;
+    edit_wound(&dir, 2, |p| {
+        assert!(p.bandaged && p.scratch_time > 0.);
+        assert!(
+            !p.scratched,
+            "stock bandaging masks the scratch display flag"
+        );
+        p.scratch_time = 0.001;
+        p.bleeding_time = 0.;
+        p.bleeding = false;
+    });
+    let server = wave::start(
+        ServerConfig {
+            day_length_seconds: 60,
+            ..Default::default()
+        },
+        dir,
+        FlatWorldChunkProvider,
+    )
+    .await;
+    let (mut owner, id) = wave::join(&server, false, wave::NAME).await;
+    assert!(
+        visible_bandage(owner.joined_clothing.get(&id).unwrap(), id),
+        "persisted injury drives login projection"
+    );
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let frame = wave::frame(&mut owner, BODY_PART_SYNC).await;
+            if frame.payload[2] != 2 {
+                continue;
+            }
+            let mut reader = frame.reader();
+            assert_eq!(reader.read_i16_be().unwrap(), id);
+            reader.read_u8().unwrap();
+            let mask = reader.read_i64_be().unwrap();
+            if mask & (1 << 12) != 0 {
+                for bit in [2, 3, 6, 8] {
+                    if mask & (1 << bit) != 0 {
+                        let flag = reader.read_bool().unwrap();
+                        if bit == 6 {
+                            assert!(!flag);
+                        }
+                    }
+                }
+                if mask & (1 << 11) != 0 {
+                    reader.read_f32_be().unwrap();
+                }
+                if reader.read_f32_be().unwrap() == 0. {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("scratch clears on actual simulation tick");
+    let (_, dir) = server.shutdown_and_save().await;
+    edit_wound(&dir, 2, |p| {
+        assert_eq!(p.scratch_time, 0.);
+        assert!(!p.scratched);
+    });
+}
+
+#[tokio::test]
+async fn burpees_award_real_xp_drain_endurance_and_cause_delayed_stiffness() {
+    let server = wave::start(
+        ServerConfig {
+            day_length_seconds: 60,
+            ..Default::default()
+        },
+        TestDir::new(),
+        FlatWorldChunkProvider,
+    )
+    .await;
+    let (mut athlete, id) = wave::join(&server, false, "athlete").await;
+    let start = TimedAction::Fitness {
+        character_id: id,
+        action: FitnessAction {
+            exercise: FitnessExercise::Burpees,
+            minutes: 60,
+        },
+    };
+    wave::send_action(&mut athlete, 110, start).await;
+    let TimedAction::Accept { duration_ms } = wave::action_reply(&mut athlete, 110).await else {
+        panic!("stock burpees rejected")
+    };
+    assert!(duration_ms > 0);
+    // Fitness is measured by real XP snapshots and replicated stat/body deltas, not an action receipt.
+    let updates = wave::finish(
+        &mut athlete,
+        110,
+        Duration::from_millis(duration_ms.try_into().unwrap()),
+    )
+    .await;
+    let xp = updates
+        .iter()
+        .filter(|f| f.id == PLAYER_XP)
+        .map(|f| PlayerXpPacket::decode(&f.payload).unwrap())
+        .last()
+        .expect("exercise XP snapshot");
+    assert_eq!(xp.player_id, id);
+    assert!(xp.perk_xp("Fitness").unwrap() > 37_500.);
+    assert!(xp.perk_xp("Strength").unwrap() > 37_500.);
+    assert!(
+        updates
+            .iter()
+            .filter(|f| f.id == SYNC_PLAYER_FIELDS && f.payload.get(2) == Some(&32))
+            .any(|f| SyncFitnessPacket::decode(&f.payload)
+                .unwrap()
+                .fitness
+                .regularity
+                .iter()
+                .any(|(name, amount)| name == "burpees" && *amount > 0.)),
+        "real regularity state advances"
+    );
+    let depleted = updates
+        .iter()
+        .filter(|f| f.id == PLAYER_STATS)
+        .any(|f| PlayerStatsPacket::decode(&f.payload).unwrap().stats[3] < 1.);
+    assert!(depleted, "exercise drains authoritative endurance");
+    let stiff = tokio::time::timeout(Duration::from_secs(45), async {
+        let mut limbs = std::collections::BTreeSet::new();
+        loop {
+            let barricade_protocol::WireEnvelope::Game(f) = athlete.receive_app().await else {
+                continue;
+            };
+            if f.id != BODY_PART_SYNC {
+                continue;
+            }
+            let mask = i64::from_be_bytes(f.payload[3..11].try_into().unwrap());
+            if mask == (1 << 40) && f32::from_be_bytes(f.payload[11..15].try_into().unwrap()) > 0. {
+                limbs.insert(f.payload[2]);
+                if limbs.iter().any(|x| (2..=5).contains(x))
+                    && limbs.iter().any(|x| (11..=14).contains(x))
+                {
+                    return limbs;
+                }
+            }
+        }
+    })
+    .await
+    .expect("burpees create delayed arm and leg stiffness");
+    assert!(stiff.len() >= 2);
+    server.stop().await;
+}

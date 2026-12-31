@@ -54,10 +54,28 @@ impl ProtocolHandler {
         let session = sessions
             .get_mut(peer)
             .ok_or(ProtocolError::InvalidField("missing login peer"))?;
-        let (role, verified) = self
+        let (mut role, verified) = self
             .accounts
             .complete(&self.auth_policy, &name, proof)
             .map_err(|why| DispatchError::AccessDenied(why.into()))?;
+        // The operator's explicit allowlist never grants authority to a guest. Reuse
+        // the persistent verifier-backed role transaction, which rejects empty credentials.
+        if verified
+            && self
+                .admin_users
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(&name))
+            && role != crate::auth::AccountRole::Admin
+        {
+            self.accounts
+                .set_role(&name, crate::auth::AccountRole::Admin)
+                .map_err(|_| DispatchError::AccessDenied("AdminCredentialRequired".into()))?;
+            role = crate::auth::AccountRole::Admin;
+            tracing::info!(
+                peer_id = peer.0,
+                "configured authenticated administrator promoted"
+            );
+        }
         let canonical = self.accounts.display_name(&name).unwrap_or(&name);
         session.username = Some(canonical.to_owned());
         session.account_role = role;
@@ -417,7 +435,7 @@ impl ProtocolHandler {
                         out.push(game(peer, equip.encode()?));
                     }
                 }
-                let newcomer_clothing = Self::clothing_frame(session)?;
+                let newcomer_clothing = Self::clothing_frame(session, &session.parts)?;
                 out.push(game(peer, newcomer_clothing.clone()));
                 if !world.spawn_player(online_id, peer, username, pos) {
                     return Err(invalid().into());
@@ -446,7 +464,7 @@ impl ProtocolHandler {
                     existing.role = super::admin::wire_role(other.account_role);
                     existing.attachments = other.connected_attachments(world)?;
                     out.push(game(peer, existing.encode()?));
-                    out.push(game(peer, Self::clothing_frame(other)?));
+                    out.push(game(peer, Self::clothing_frame(other, &other.parts)?));
                     out.push(game(other.peer_id, newcomer.clone()));
                     out.push(game(other.peer_id, newcomer_clothing.clone()));
                 }

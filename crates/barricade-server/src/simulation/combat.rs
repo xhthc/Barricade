@@ -429,6 +429,9 @@ fn injure(
     target: &mut PeerSession,
     parts: [BodyPartState; 17],
 ) -> Result<Option<i16>, WorldError> {
+    if target.god_mode() {
+        return Ok(None);
+    }
     let hp = world
         .player_health(target.online_id)
         .ok_or(WorldError::InvalidDamage)?;
@@ -449,22 +452,31 @@ pub(crate) fn bleed(
     world: &mut WorldState,
     target: &mut PeerSession,
     now: u64,
+    day_seconds: u32,
 ) -> Result<Option<i16>, WorldError> {
     let mut parts = target.parts.clone();
-    // Batch the default 30 Hz world clock into one second. DamageUpdate's multipliers
-    // are not wall-clock seconds: GameTime.getMultiplier includes the stock 0.8 bias.
-    let updates = 30.0 * 0.8;
+    // GameTime.getTimeDeltaFromMultiplier divides by 0.8 and 60, so one wall-clock
+    // second has 48 normal-speed update units, independent of server tick rate.
+    let updates = 60.0 * 0.8;
+    // Preserve native wound constants while scaling their progression to the
+    // configured game-day duration. Food-assisted healing also accelerates recovery.
+    let wound_updates = updates * 3600.0 / day_seconds.max(1) as f32
+        * if target.character.health_from_food_timer > 0.0 {
+            1.5
+        } else {
+            1.0
+        };
     let mut loss = 0.0;
     for (index, p) in parts.iter_mut().enumerate() {
         if p.bleeding_time > 0.0 && !p.bandaged && p.bleeding {
             // BodyPart.DamageUpdate @203..250; only the neck has the 5x scaler.
             let scaler = if index == 9 { 5.0 } else { 1.0 };
             loss += 0.2857143 * 0.0057142857 * scaler * updates * p.bleeding_time / 10.0;
-            p.bleeding_time = (p.bleeding_time - 0.00002 * updates).max(0.0);
+            p.bleeding_time = (p.bleeding_time - 0.00002 * wound_updates).max(0.0);
             p.bleeding = p.bleeding_time > 0.0;
         }
         if p.infected_wound && p.alcohol_level > 0.0 {
-            let treat = (0.0002 * updates).min(p.alcohol_level);
+            let treat = (0.0002 * wound_updates).min(p.alcohol_level);
             p.alcohol_level -= treat;
             p.wound_infection_level = (p.wound_infection_level - treat).max(0.0);
             if p.wound_infection_level == 0.0 {
@@ -472,10 +484,11 @@ pub(crate) fn bleed(
             }
         }
         if p.stitch_time > 0.0 && p.stitch_time < 50.0 {
-            p.stitch_time =
-                (p.stitch_time + updates * if p.bandaged { 0.0004 } else { 0.0001 }).min(50.0);
+            p.stitch_time = (p.stitch_time
+                + wound_updates * if p.bandaged { 0.0005 } else { 0.0002 })
+            .min(50.0);
             if p.bandaged {
-                p.bandage_life = (p.bandage_life - 0.0001 * updates).max(0.0);
+                p.bandage_life = (p.bandage_life - 0.0001 * wound_updates).max(0.0);
             }
         }
         if !p.bandaged {
@@ -497,12 +510,12 @@ pub(crate) fn bleed(
             (&mut p.cut_time, 0.00005, 0.00001),
         ] {
             if *timer > 0.0 {
-                *timer = (*timer - rate * updates).max(0.0);
-                p.bandage_life = (p.bandage_life - wear * updates).max(0.0);
+                *timer = (*timer - rate * wound_updates).max(0.0);
+                p.bandage_life = (p.bandage_life - wear * wound_updates).max(0.0);
             }
         }
     }
-    body_damage::update(world, target, &mut parts, updates);
+    body_damage::update(world, target, &mut parts, updates, wound_updates);
     general_damage(&mut parts, loss);
     let death = injure(world, target, parts)?;
     target.next_bleed_ms = target
@@ -537,11 +550,8 @@ pub(crate) fn bite(
         .filter(|(_, p)| p.health > 0.0)
         .nth(random as usize % count.max(1))
         .ok_or(WorldError::InvalidDamage)?;
-    let (strength, transmission) = world.zombie_attack_settings();
-    let strength = match strength {
-        4 => 1 + ((random >> 48) % 3) as i32,
-        n => n,
-    };
+    let (_, transmission) = world.zombie_attack_settings();
+    let strength = world.zombie_strength_for(zombie.id.0);
     if let Some(gear) = armor::guard(
         items,
         world,
@@ -586,14 +596,10 @@ pub(crate) fn thump(
     if !can_hit(zombie, sender, object_pos(key)) {
         return Err(WorldError::InvalidDamage);
     }
-    let (lore, _) = world.zombie_attack_settings();
+    let lore = world.zombie_strength_for(zombie.id.0);
     let strength = match lore {
         1 => 5,
         3 => 1,
-        4 => {
-            let seed = world.world_seed() ^ u64::from(zombie.id.0 as u16);
-            1 + (barricade_formats::loot::mix64(seed) % 4) as i32
-        }
         _ => 3,
     };
     if let Some(update) = world.thump_barricade(key, zombie.pos, strength) {
@@ -605,9 +611,14 @@ pub(crate) fn thump(
         }
         strength
     } else {
-        let door = world
+        let door_key = world
             .door_for_object(key.square, key.object_index)
-            .and_then(|k| world.door_state(k))
+            .ok_or(WorldError::InvalidDamage)?;
+        if world.zombie_can_open_doors(zombie.id.0) && world.zombie_open_door(door_key) {
+            return Ok(ThumpEffect::Opening(vec![key]));
+        }
+        let door = world
+            .door_state(door_key)
             .ok_or(WorldError::InvalidDamage)?;
         if door.is_open || door.destroyed() || surrounding < 2 {
             return Err(WorldError::InvalidDamage);
@@ -867,13 +878,44 @@ mod tests {
     }
 
     #[test]
+    fn bandaged_wound_recovery_uses_day_length_and_food_timer() {
+        let run = |day, food| {
+            let mut world = WorldState::default();
+            let mut p = player(&mut world, 1);
+            p.parts[2] = BodyPartState {
+                bandaged: true,
+                bandage_life: 10.0,
+                scratch_time: 0.5,
+                bandage_xp: false,
+                ..Default::default()
+            };
+            p.character.health_from_food_timer = if food { 2000.0 } else { 0.0 };
+            let before = p.parts[2].clone();
+            bleed(&mut world, &mut p, 1000, day).unwrap();
+            (p.parts[2].clone(), p.parts[2].wound_tick_mask(&before))
+        };
+        let (normal, _) = run(3600, false);
+        assert!((normal.scratch_time - 0.4928).abs() < 0.00001);
+        let (fast, _) = run(60, false);
+        assert!(fast.scratch_time > 0.0 && fast.scratch_time < normal.scratch_time);
+        let (fed, mask) = run(60, true);
+        assert_eq!(fed.scratch_time, 0.0);
+        assert!(!fed.scratched && fed.bandage_xp && fed.bandaged);
+        assert_ne!(
+            mask & (1 << 6),
+            0,
+            "clear scratch flag even though bandage concealed it"
+        );
+    }
+
+    #[test]
     fn stitched_wound_crosses_mature_removal_threshold() {
         let mut world = WorldState::default();
         let mut target = player(&mut world, 1);
         target.parts[1].stitched = true;
         target.parts[1].stitch_time = 39.999;
         assert!(target.parts[1].needs_wound_tick());
-        bleed(&mut world, &mut target, 1000).unwrap();
+        bleed(&mut world, &mut target, 1000, 3600).unwrap();
         assert!(target.parts[1].stitch_time >= 40.0);
     }
 
@@ -923,7 +965,7 @@ mod tests {
             outcomes.push(overall(&p.parts));
             assert_eq!(p.parts[i].infected, transmission == 2 && p.parts[i].bitten);
             for tick in 1..=12 {
-                bleed(&mut world, &mut p, tick * 1000).unwrap();
+                bleed(&mut world, &mut p, tick * 1000, 3600).unwrap();
             }
             assert!(
                 p.next_bleed_ms.is_some(),
@@ -931,7 +973,7 @@ mod tests {
             );
             assert!(overall(&p.parts) < *outcomes.last().unwrap());
             p.parts[i].bleeding_time = 0.00001;
-            bleed(&mut world, &mut p, 13_000).unwrap();
+            bleed(&mut world, &mut p, 13_000, 3600).unwrap();
             assert!(!p.parts[i].bleeding && p.parts[i].bleeding_time == 0.);
             // Blood loss stops, but the uncovered injury still needs damage/healing updates.
             assert_eq!(p.next_bleed_ms, Some(14_000));

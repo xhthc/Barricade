@@ -74,6 +74,11 @@ impl Default for BodyPartState {
 }
 
 impl BodyPartState {
+    pub fn bandage_model_changed(&self, before: &Self) -> bool {
+        self.bandaged != before.bandaged
+            || (self.bandaged && (self.bandage_life <= 0.0) != (before.bandage_life <= 0.0))
+    }
+
     pub fn needs_wound_tick(&self) -> bool {
         self.health < 100.0
             || self.have_bullet
@@ -97,8 +102,16 @@ impl BodyPartState {
         let changes = [
             (2, self.bitten != before.bitten),
             (3, self.bleeding != before.bleeding),
-            (6, self.scratched != before.scratched),
-            (8, self.deep_wounded != before.deep_wounded),
+            (
+                6,
+                self.scratched != before.scratched
+                    || (before.scratch_time > 0.0 && self.scratch_time == 0.0),
+            ),
+            (
+                8,
+                self.deep_wounded != before.deep_wounded
+                    || (before.deep_wound_time > 0.0 && self.deep_wound_time == 0.0),
+            ),
             (11, self.bandage_life != before.bandage_life),
             (12, self.scratch_time != before.scratch_time),
             (13, self.bite_time != before.bite_time),
@@ -116,7 +129,10 @@ impl BodyPartState {
             (24, self.bandage_xp != before.bandage_xp),
             (27, self.fracture_time != before.fracture_time),
             (31, self.burn_time != before.burn_time),
-            (38, self.cut != before.cut),
+            (
+                38,
+                self.cut != before.cut || (before.cut_time > 0.0 && self.cut_time == 0.0),
+            ),
             (39, self.cut_time != before.cut_time),
             (40, self.stiffness != before.stiffness),
         ];

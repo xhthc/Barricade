@@ -57,7 +57,7 @@ fn name(s: &str) -> bool {
 }
 
 // Accept the stock bare and quoted forms, not an unrestricted command string.
-fn tokens(mut line: &str) -> Option<Vec<&str>> {
+pub(super) fn tokens(mut line: &str) -> Option<Vec<&str>> {
     let mut out = Vec::new();
     loop {
         line = line.trim_start_matches(' ');

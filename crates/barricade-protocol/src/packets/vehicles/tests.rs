@@ -272,6 +272,22 @@ fn deltas_keep_native_field_order_and_validate_nested_frames() {
 }
 
 #[test]
+fn broken_glass_removes_item_before_window_delta() {
+    let mut v = VehicleUpdatePacket::new(1, [0.; 3]);
+    v.removed_items = vec![15];
+    v.windows = vec![(15, (0, false))];
+    let b = v.encode().unwrap().payload;
+    assert_eq!(
+        &b[14..],
+        &[0x01, 0x80, 0, 7, 15, 0, 255, 15, 0, 0, 255, 255]
+    );
+    assert_eq!(VehicleUpdatePacket::decode(&b, 4).unwrap(), v);
+    for i in 0..b.len() {
+        assert!(VehicleUpdatePacket::decode(&b[..i], 4).is_err());
+    }
+}
+
+#[test]
 #[ignore = "requires BARRICADE_SANDBOX_DIR/server-ref 42.23 and Python with sqlite3"]
 fn stock_database_v253_records_load_without_tracked_binary_fixtures() {
     // Only SQLite extraction is delegated. All save fields, parts and framing are read by Rust.

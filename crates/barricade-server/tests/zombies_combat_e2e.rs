@@ -254,6 +254,8 @@ async fn native_muldraugh_zombies_reach_the_owner_over_udp() {
         save_dir: dir.0.clone(),
         zombies_enabled: true,
         max_active_zombies: 32,
+        // Stock Normal toughness is 1.5 + the per-zombie 0..0.299 roll.
+        sandbox: [("ZombieLore.Toughness".into(), "2".into())].into(),
         ..Default::default()
     })
     .await
@@ -262,36 +264,87 @@ async fn native_muldraugh_zombies_reach_the_owner_over_udp() {
     let server = TestServer::launch(server, dir);
     let mut player = server.connect().await;
     player.enter_world("walker", 10695.5, 169).await;
-    let ids = loop {
-        let barricade_protocol::WireEnvelope::Game(packet) = player.receive_app().await else {
-            panic!("expected world data")
-        };
-        match packet.id {
-            ZOMBIE_LIST => break ZombieListPacket::decode(&packet.payload).unwrap().ids,
-            ADD_INVENTORY_ITEM_TO_CONTAINER | SYNC_ISO_OBJECT => (),
-            id => panic!("unexpected packet {id}"),
+    // Native population now materializes in a bounded terrain scan after PlayerConnect.
+    // The first list is a valid partial ownership set, not the complete active budget.
+    let mut ids = std::collections::BTreeSet::new();
+    let mut zombies = std::collections::BTreeMap::<i16, ZombiePacketRecord>::new();
+    let mut first_roster_size = None;
+    let complete = tokio::time::timeout(DEADLINE, async {
+        while ids.len() < 32 || zombies.len() < 32 {
+            let barricade_protocol::WireEnvelope::Game(packet) = player.receive_app().await else {
+                continue;
+            };
+            match packet.id {
+                ZOMBIE_LIST => {
+                    let next = ZombieListPacket::decode(&packet.payload).unwrap().ids;
+                    assert!(next.windows(2).all(|pair| pair[0] < pair[1]));
+                    assert!(next.len() <= 32);
+                    first_roster_size.get_or_insert(next.len());
+                    let next = next.into_iter().collect();
+                    assert!(
+                        ids.is_subset(&next),
+                        "owner roster lost a stationary zombie"
+                    );
+                    ids = next;
+                }
+                ZOMBIE_SYNCHRONIZATION_RELIABLE => {
+                    let sync = ZombieSynchronizationPacket::decode(&packet.payload).unwrap();
+                    assert!(!sync.neighbor, "one client owns every relevant actor");
+                    let mut batch = std::collections::BTreeSet::new();
+                    for z in sync.records {
+                        assert!(batch.insert(z.zombie_id), "duplicate ID in a snapshot");
+                        assert!(ids.contains(&z.zombie_id), "snapshot without ownership");
+                        if let Some(old) = zombies.insert(z.zombie_id, z.clone()) {
+                            assert_eq!((old.outfit, old.health), (z.outfit, z.health));
+                        }
+                    }
+                }
+                _ => (),
+            }
         }
-    };
-    let frame = player.game_reply(ZOMBIE_SYNCHRONIZATION_RELIABLE).await;
-    let zombies = ZombieSynchronizationPacket::decode(&frame.payload)
-        .unwrap()
-        .records;
+    })
+    .await;
+    assert!(
+        complete.is_ok(),
+        "native director did not reach cap: first={first_roster_size:?}, owned={}, observed={}",
+        ids.len(),
+        zombies.len()
+    );
     assert_eq!(ids.len(), 32);
-    assert_eq!(ids, zombies.iter().map(|z| z.zombie_id).collect::<Vec<_>>());
+    assert_eq!(ids, zombies.keys().copied().collect());
     let mut outfits = std::collections::BTreeSet::new();
-    for z in zombies {
+    for z in zombies.into_values() {
         // PersistentOutfits.getOutfit: sex, Generic01..05, intact hat, PSTZ slot.
         let [sex, outfit, hi, lo] = z.outfit.to_be_bytes();
         assert!(matches!(sex, 0 | 0x80) && (64..=68).contains(&outfit));
         assert!((1..=500).contains(&u16::from_be_bytes([hi, lo])));
         outfits.insert((sex, outfit));
-        assert_eq!(z.health, 1000);
-        assert!((z.x - 10695.5).hypot(z.y - 9383.5) > 8.0);
+        assert!((1500..1800).contains(&z.health), "stock Normal toughness");
+        assert!((z.x - 10695.5).abs() <= 60.0 && (z.y - 9383.5).abs() <= 60.0);
+        if z.z.unwrap_or(0) == 0 {
+            assert!((z.x - 10695.5).hypot(z.y - 9383.5) > 15.0);
+        }
     }
     assert!(outfits.iter().any(|&(sex, _)| sex == 0));
     assert!(outfits.iter().any(|&(sex, _)| sex == 0x80));
     assert!(outfits.len() > 2);
-    server.stop().await;
+    let (_, dir) = server.shutdown_and_save().await;
+    let world = WorldStore::new(&dir.0).load().unwrap().unwrap().world;
+    let center = SPAWN.chunk_coord();
+    let count: u32 = (-6..=6)
+        .flat_map(|x| {
+            (-6..=6).map(move |y| ChunkCoord {
+                x: center.x + x,
+                y: center.y + y,
+            })
+        })
+        .filter_map(|c| world.saved_zombie_count(c))
+        .sum();
+    assert!(
+        count >= 32,
+        "virtual and materialized totals must include all 32 actors"
+    );
+    println!("native first roster={first_roster_size:?}; final=32; saved population={count}");
 }
 
 #[tokio::test]
@@ -1108,3 +1161,8 @@ mod medical;
 
 #[path = "common/scenarios/thump_door.rs"]
 mod thump_door;
+
+#[path = "common/tz31/population.rs"]
+mod population31;
+#[path = "common/wave.rs"]
+pub mod wave;

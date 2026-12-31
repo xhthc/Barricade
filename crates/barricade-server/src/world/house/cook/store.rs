@@ -1,5 +1,5 @@
-use super::{FoodThermal, ItemId, ObjectKey, WorldState};
-use crate::world::storage_codec::{count, read_square, write_square};
+use super::{FoodThermal, ItemId, WorldState};
+use crate::world::storage_codec::{count, read_key, write_key};
 use barricade_protocol::{PacketReader, PacketWriter, ProtocolError};
 
 impl WorldState {
@@ -17,8 +17,7 @@ impl WorldState {
             u32::try_from(c.ovens.len()).map_err(|_| ProtocolError::InvalidField("oven count"))?,
         );
         for (k, v) in &c.ovens {
-            write_square(w, k.square);
-            w.write_u8(k.object_index);
+            write_key(w, *k);
             w.write_f32_be(*v);
         }
         w.write_u32_be(
@@ -48,10 +47,7 @@ impl WorldState {
         self.cooking.minute_remainder = rem;
         let ovens = count(r, 14, ProtocolError::InvalidField("oven count"))?;
         for _ in 0..ovens {
-            let key = ObjectKey {
-                square: read_square(r, ProtocolError::InvalidField("oven square"))?,
-                object_index: r.read_u8()?,
-            };
+            let key = read_key(r)?;
             let heat = r.read_f32_be()?;
             if !self.stoves.contains_key(&key)
                 || !(0.0..=1000.).contains(&heat)

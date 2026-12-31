@@ -14,6 +14,7 @@ impl Replication {
         if !sound.stress_zombies || sound.source_is_zombie {
             return Ok(());
         }
+        self.queue_sound(*sound, now);
         let candidates: BTreeSet<ZombieId> = self
             .views
             .values()
@@ -24,16 +25,23 @@ impl Replication {
             let Some(z) = self.authority.snapshot(id) else {
                 continue;
             };
+            let roll = self.roll(id);
+            let radius = (sound.radius as f32 * self.settings.actor_hearing(roll)).ceil() as i32;
             if z.state != 0
                 || z.target.is_some()
                 || z.health <= 0
-                || !hears(sound.square, z.pos, sound.radius, sound.zombie_ignore_dist)
+                || !hears(sound.square, z.pos, radius, sound.zombie_ignore_dist)
             {
                 continue;
             }
             self.heard.insert(
                 id,
-                (sound.square, now.saturating_add(Duration::from_secs(5))),
+                (
+                    sound.square,
+                    now.saturating_add(Duration::from_millis(
+                        self.settings.actor_memory_millis(roll),
+                    )),
+                ),
             );
             changed.push(z);
         }

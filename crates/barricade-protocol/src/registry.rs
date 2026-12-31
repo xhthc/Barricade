@@ -139,6 +139,7 @@ impl PacketRegistry {
                 12,
                 3,
             ),
+            (CHEATS, "Cheats", Bidirectional, 31, 2),
             (WORLD_SOUND, "WorldSound", Bidirectional, 36, 3),
             (
                 RECEIVE_COMMAND,
@@ -341,7 +342,7 @@ impl PacketRegistry {
             (
                 CLIMATE_MANAGER,
                 "ClimateManagerPacket",
-                ServerToClientOnly,
+                Bidirectional,
                 149,
                 1,
             ),
@@ -400,6 +401,24 @@ impl PacketRegistry {
                 15,
                 1,
             ),
+            (
+                FORAGE_REQUEST_ZONE,
+                "ForageRequestZone",
+                ClientToServerOnly,
+                132,
+                2,
+            ),
+            (FORAGE_POOL, "ForagePool", ServerToClientOnly, 65536, 1),
+            (FORAGE_SPOT, "ForageSpot", ClientToServerOnly, 132, 2),
+            (GLOBAL_MOD_DATA, "GlobalModData", Bidirectional, 65536, 2),
+            (
+                GLOBAL_MOD_DATA_REQUEST,
+                "GlobalModDataRequest",
+                ClientToServerOnly,
+                130,
+                2,
+            ),
+            (PLAYER_XP, "PlayerXp", Bidirectional, 65536, 2),
             (SYNC_ISO_OBJECT, "SyncIsoObject", Bidirectional, 1024, 2),
             (SMASH_WINDOW, "SmashWindow", Bidirectional, 13, 2),
             (ADD_BROKEN_GLASS, "AddBrokenGlass", Bidirectional, 9, 2),
@@ -617,8 +636,7 @@ impl PacketRegistry {
                 | REQUEST_ITEMS_FOR_CONTAINER
                 | CHUNK_OBJECT_STATE_REQUEST
                 | SERVER_MAP
-                | META_DATA
-                | CLIMATE_MANAGER => AuthenticatedOnly,
+                | META_DATA => AuthenticatedOnly,
                 _ => InWorldOnly,
             };
             registry.packets.insert(

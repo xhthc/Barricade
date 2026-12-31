@@ -326,6 +326,13 @@ pub(crate) fn encode(world: &WorldState, world_name: &str) -> Result<PacketWrite
     world.write_life(&mut w)?;
     world.write_cooking(&mut w)?;
     world.write_vehicles(&mut w, LIMITS.max_bytes_len)?;
+    world.write_zombie_population(&mut w, LIMITS.max_bytes_len)?;
+    world.write_native_curtains(&mut w)?;
+    world.write_forage(&mut w)?;
+    world.write_item_appearances(&mut w, LIMITS.max_bytes_len)?;
+    if w.len() > LIMITS.max_bytes_len {
+        return Err(StorageError::InvalidLength);
+    }
     Ok(w)
 }
 
@@ -697,8 +704,20 @@ pub(crate) fn decode(payload: &[u8], version: u16) -> Result<LoadedWorld, Storag
         if next_is(&r, b"COOK") {
             world.read_cooking(&mut r)?;
         }
-        if next_is(&r, b"VEH4") {
+        if next_is(&r, b"VEH4") || next_is(&r, b"VEH5") {
             world.read_vehicles(&mut r, next_item_id)?;
+        }
+        if next_is(&r, b"ZPOP") {
+            world.read_zombie_population(&mut r)?;
+        }
+        if next_is(&r, b"NCR1") {
+            world.read_native_curtains(&mut r)?;
+        }
+        if next_is(&r, b"FOR1") {
+            world.read_forage(&mut r)?;
+        }
+        if next_is(&r, b"ITV1") {
+            world.read_item_appearances(&mut r)?;
         }
     }
     r.ensure_eof()?;

@@ -45,6 +45,7 @@ pub struct ServerConfig {
     pub save_dir: PathBuf,
     pub auth_mode: crate::auth::AuthMode,
     pub allow_empty_password: bool,
+    pub admin_users: Vec<String>,
     pub do_lua_checksum: bool,
     /// Trusted totals for this game build and exact mod loadout, never learned from a client.
     pub lua_checksum: Option<String>,
@@ -91,6 +92,7 @@ impl Default for ServerConfig {
             save_dir: "data/world".into(),
             auth_mode: crate::auth::AuthMode::Open,
             allow_empty_password: true,
+            admin_users: Vec::new(),
             do_lua_checksum: false,
             lua_checksum: None,
             script_checksum: None,
@@ -294,6 +296,7 @@ impl ServerConfig {
                 ("WeaponLootNew", "0.6"),
                 ("MedicalLootNew", "0.6"),
                 ("RemoveZombieLoot", "false"),
+                ("LockedHouses", "6"),
                 ("EnableVehicles", "true"),
                 ("CarSpawnRate", "3"),
                 ("VehicleEasyUse", "false"),
@@ -352,6 +355,16 @@ impl ServerConfig {
 
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.auth_policy()?;
+        if self.admin_users.len() > 1024
+            || self.admin_users.iter().any(|name| {
+                !(2..=32).contains(&name.len())
+                    || !name
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            })
+        {
+            return Err(ConfigError::Invalid("invalid administrator account name"));
+        }
         validate_max_players(self.max_players)?;
         if self.safety_disconnect_delay > 60 {
             return Err(ConfigError::Invalid(

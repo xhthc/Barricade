@@ -55,6 +55,7 @@ pub struct PeerSession {
     pub(crate) loading: LoadingStage,
     pub(crate) account_role: crate::auth::AccountRole,
     pub(crate) account_verified: bool,
+    pub(crate) cheats: Vec<u8>,
     pub(crate) checksum_verified: bool,
     pub(crate) chunk_grid_width: u8,
     pub(crate) appearance: Option<CreatePlayerResponse>,
@@ -62,9 +63,12 @@ pub struct PeerSession {
     pub(crate) last_movement_tx: Option<Instant>,
     pub(crate) last_movement_packet: Option<GamePacketFrame>,
     pub(crate) character: CharacterSnapshot,
+    /// Last validated SyncClothing ID order. SyncVisuals rows are anonymous and positional.
+    pub(crate) visual_order: Vec<i32>,
     pub(crate) parts: [BodyPartState; 17],
     pub(crate) next_bleed_ms: Option<u64>,
     pub(crate) next_body_ms: u64,
+    pub(crate) last_fitness_step: Option<u64>,
     pub(crate) body_stats: Option<PlayerStatsPacket>,
     pub(crate) pending_fall: Option<(bool, WorldPos, u64)>,
     pub(crate) last_landing_ms: Option<u64>,
@@ -85,6 +89,12 @@ pub struct PeerSession {
 
 impl PeerSession {
     /// Keep the live equipment and the persisted inventory in sync on lethal damage.
+    pub(crate) fn god_mode(&self) -> bool {
+        self.account_verified
+            && self.account_role == crate::auth::AccountRole::Admin
+            && self.cheats.contains(&0)
+    }
+
     pub(crate) fn take_damage(
         &mut self,
         world: &mut WorldState,
@@ -97,6 +107,9 @@ impl PeerSession {
                 .is_none_or(|p| p.peer_id != self.peer_id)
         {
             return Err(WorldError::InvalidDamage);
+        }
+        if self.god_mode() {
+            return Ok(None);
         }
         let body = world.change_player_health(self.online_id, HealthChange::Damage(damage))?;
         if let Some(body_id) = body {
@@ -174,6 +187,13 @@ impl PeerSession {
         if let Some(body) = &self.body_stats {
             stats.carry_moodles(body);
         }
+        if let Some(level) = self
+            .appearance
+            .as_ref()
+            .and_then(|p| p.perk_level("Fitness").ok())
+        {
+            stats.stats[5] = f32::from(level) / 5.0 - 1.0;
+        }
         stats
     }
 }
@@ -223,6 +243,7 @@ impl SessionManager {
             loading: LoadingStage::Profile(0),
             account_role: crate::auth::AccountRole::User,
             account_verified: false,
+            cheats: Vec::new(),
             checksum_verified: false,
             chunk_grid_width: 13,
             appearance: None,
@@ -230,9 +251,11 @@ impl SessionManager {
             last_movement_tx: None,
             last_movement_packet: None,
             character: CharacterSnapshot::default(),
+            visual_order: Vec::new(),
             parts: std::array::from_fn(|_| BodyPartState::default()),
             next_bleed_ms: None,
             next_body_ms: 0,
+            last_fitness_step: None,
             body_stats: None,
             pending_fall: None,
             last_landing_ms: None,

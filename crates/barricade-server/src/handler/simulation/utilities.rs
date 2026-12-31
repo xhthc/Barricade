@@ -22,7 +22,7 @@ fn broadcast(
     out: &mut Vec<ServerCommand>,
 ) -> Result<(), ProtocolError> {
     let frame = generator_sync(world, key, state).encode()?;
-    super::combat::broadcast(sessions, world, key.square, frame, out);
+    super::broadcast(sessions, world, key.square, frame, out);
     Ok(())
 }
 
@@ -237,7 +237,7 @@ impl ProtocolHandler {
                 out.push(game(s.peer_id, stats.encode()?));
                 let cap = 100.0 * (1.0 - p.powi(4));
                 let hp = world.player_health(id).unwrap_or_default();
-                if cap <= 99.0 && hp > cap {
+                if !s.god_mode() && cap <= 99.0 && hp > cap {
                     let damage = (hp - cap).max(0.0);
                     if let Ok(body) = s.take_damage(world, damage) {
                         crate::combat::general_damage(&mut s.parts, damage);
@@ -278,7 +278,7 @@ impl ProtocolHandler {
                 break;
             }
             world.lift_body(body_id);
-            super::combat::broadcast(sessions, world, square, packet, out);
+            super::broadcast(sessions, world, square, packet, out);
         }
         Ok(())
     }

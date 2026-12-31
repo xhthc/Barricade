@@ -613,3 +613,6 @@ async fn glovebox_bag_uses_tag_five_only_for_its_contents_after_restart() {
     );
     server.stop().await;
 }
+
+#[path = "common/tz31/vehicles_admin.rs"]
+mod vehicles_admin;

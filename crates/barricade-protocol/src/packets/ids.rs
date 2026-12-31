@@ -23,6 +23,12 @@ pub mod packet_id {
     pub const SYNC_HAND_WEAPON_FIELDS: PacketId = PacketId(151);
     pub const SYNC_PLAYER_FIELDS: PacketId = PacketId(28);
     pub const ADD_XP_MULTIPLIER: PacketId = PacketId(20);
+    pub const FORAGE_REQUEST_ZONE: PacketId = PacketId(30);
+    pub const FORAGE_POOL: PacketId = PacketId(31);
+    pub const FORAGE_SPOT: PacketId = PacketId(32);
+    pub const GLOBAL_MOD_DATA: PacketId = PacketId(147);
+    pub const GLOBAL_MOD_DATA_REQUEST: PacketId = PacketId(148);
+    pub const PLAYER_XP: PacketId = PacketId(172);
     pub const EQUIP: PacketId = PacketId(19);
     pub const PLAYER_DEATH: PacketId = PacketId(22);
     pub const GAME_CHARACTER_ATTACHED_ITEM: PacketId = PacketId(25);
@@ -112,6 +118,7 @@ pub mod packet_id {
     pub const SYNC_PERKS: PacketId = PacketId(209);
     pub const SYNC_EQUIPPED_RADIO_FREQ: PacketId = PacketId(210);
     pub const CHUNK_OBJECT_STATE_REQUEST: PacketId = PacketId(216);
+    pub const CHEATS: PacketId = PacketId(222);
     pub const TELEPORT: PacketId = PacketId(223);
     pub const NETWORK_USER_ACTION: PacketId = PacketId(231);
     pub const BAN_UNBAN_USER_ACTION: PacketId = PacketId(232);

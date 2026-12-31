@@ -181,6 +181,7 @@ pub(crate) struct ZombieAuthorityManager {
     now_ms: u64,
     ids: ZombieIdAllocator,
     entities: BTreeMap<ZombieId, ZombieEntity>,
+    lore_limits: BTreeMap<ZombieId, (f32, f32)>,
     corpses: BTreeMap<ZombieId, Corpse>,
     peers: BTreeMap<PeerId, ZombiePeer>,
     requests: BTreeMap<PeerId, BTreeSet<ZombieId>>,
@@ -189,6 +190,16 @@ pub(crate) struct ZombieAuthorityManager {
 impl ZombieAuthorityManager {
     pub(crate) fn active_count(&self) -> usize {
         self.entities.len()
+    }
+
+    pub(crate) fn snapshots(&self) -> impl Iterator<Item = ZombieEntity> + '_ {
+        self.entities.values().copied()
+    }
+
+    pub(crate) fn set_lore_limits(&mut self, id: ZombieId, speed: f32, sight: f32) {
+        if self.entities.contains_key(&id) && speed.is_finite() && sight.is_finite() {
+            self.lore_limits.insert(id, (speed, sight));
+        }
     }
 
     pub(crate) fn relevant_ids(&self, peer_id: PeerId) -> impl Iterator<Item = ZombieId> {
@@ -306,6 +317,7 @@ impl ZombieAuthorityManager {
     /// Cancels pending snapshots before the ID can be reused.
     pub fn despawn_zombie(&mut self, id: ZombieId) -> Option<ZombieEntity> {
         let zombie = self.entities.remove(&id)?;
+        self.lore_limits.remove(&id);
         self.ids.release(id, self.now_ms);
         for ids in self.requests.values_mut() {
             ids.remove(&id);
@@ -349,15 +361,27 @@ impl ZombieAuthorityManager {
     ) -> Option<ZombieEntity> {
         let zombie = self.entities.get_mut(&update.id)?;
         let peer = self.peers.get(&peer_id)?;
-        // AntiCheatSpeed.validate @118: 20 tiles/s. Bound accumulated motion to one second.
+        // Preserve the wire anti-cheat ceiling while tighter native speed classes bound motion.
+        let (speed, sight) = self
+            .lore_limits
+            .get(&update.id)
+            .copied()
+            .unwrap_or((20.0, f32::INFINITY));
         let elapsed_ms = self.now_ms.saturating_sub(zombie.last_motion_ms);
-        let budget = (zombie.motion_credit + elapsed_ms as f32 * 0.02).min(20.0);
+        let budget = (zombie.motion_credit + elapsed_ms as f32 * speed / 1000.0).min(speed);
+        let new_target_out_of_sight = update.target != zombie.target
+            && update.target.is_some_and(|id| {
+                target_peer(&self.peers, id, update.pos)
+                    .and_then(|peer| self.peers.get(&peer))
+                    .is_some_and(|p| p.distance(update.pos) > sight)
+            });
         let distance = (update.pos.x - zombie.pos.x)
             .hypot(update.pos.y - zombie.pos.y)
             .hypot(f32::from(update.pos.z.abs_diff(zombie.pos.z)));
         if zombie.owner_peer != Some(peer_id)
             || !valid_pos(update.pos)
             || distance > budget
+            || new_target_out_of_sight
             || !peer.relevant(zombie.pos)
             || !peer.relevant(update.pos)
             || !update.facing.is_finite()

@@ -9,6 +9,8 @@ use super::{AlarmClockState, MAX_ITEM_BLOB_BYTES, WireRole, frame, packet_id, re
 mod medical_body;
 use medical_body::read_body_part;
 mod starter_watches;
+mod xp;
+pub use xp::PlayerXpPacket;
 mod stats;
 use crate::codec::check_limit;
 use crate::{GamePacketFrame, PacketReader, PacketWriter, ProtocolError};
@@ -649,6 +651,7 @@ pub struct CreatePlayerResponse {
     body_parts: Bytes,
     retained_moodles: Box<PlayerStatsPacket>,
     xp: Bytes,
+    fitness: PlayerFitness,
     pub worn: Vec<(String, u16)>,
     // korsai-ignore[field-leak]: decoded wire packet DTO field with no invariant tying it to private body_parts/xp blobs
     pub display_name: String,
@@ -669,6 +672,10 @@ pub struct StarterWorn<'a> {
 }
 
 impl CreatePlayerResponse {
+    pub fn has_inventory_id(&self, id: i32) -> bool {
+        self.inventory.iter().any(|item| item.item_id == id)
+    }
+
     /// Resolve the reserved ID only against this character's actual inventory.
     pub fn starter_clothing(&self, id: i32) -> Option<(u16, &SpawnItem)> {
         self.inventory.iter().enumerate().find_map(|(i, entry)| {
@@ -798,6 +805,7 @@ impl CreatePlayerResponse {
             body_parts: fresh_body_parts(),
             retained_moodles: Box::new(fresh_stats()),
             xp: starting_xp()?,
+            fitness: PlayerFitness::default(),
             worn,
             display_name: username.into(),
         })
@@ -955,7 +963,9 @@ impl CreatePlayerResponse {
         }
         write_settings(w, stats)?;
         write_text(w, &self.display_name)?;
-        PlayerTrailer::fresh(self.descriptor.voice_type as i8).write(w)?;
+        let mut trailer = PlayerTrailer::fresh(self.descriptor.voice_type as i8);
+        trailer.fitness = self.fitness.clone();
+        trailer.write(w)?;
         check_limit("CreatePlayer response", w.len(), MAX_PLAYER)
     }
 
@@ -1017,7 +1027,9 @@ impl CreatePlayerResponse {
         write_settings(&mut settings, stats)?;
         match_fresh(&mut r, settings)?;
         let display_name = text(&mut r)?;
-        let trailer = PlayerTrailer::read(&mut r)?;
+        let mut trailer = PlayerTrailer::read(&mut r)?;
+        let fitness = std::mem::take(&mut trailer.fitness);
+        fitness.validate()?;
         require(
             trailer == PlayerTrailer::fresh(descriptor.voice_type as i8),
             "fresh character trailer",
@@ -1033,6 +1045,7 @@ impl CreatePlayerResponse {
             body_parts,
             retained_moodles: Box::new(retained_moodles),
             xp,
+            fitness,
             worn,
             display_name,
         };
@@ -1173,6 +1186,10 @@ fn write_settings(w: &mut PacketWriter, stats: &PlayerStatsPacket) -> Result<(),
     Ok(())
 }
 
+#[path = "fitness.rs"]
+mod fitness;
+pub use fitness::SyncFitnessPacket;
+
 /// Build `42.23.0` `Fitness.save/load` collections (`WorldVersion 253`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PlayerFitness {
@@ -1184,7 +1201,7 @@ pub struct PlayerFitness {
 }
 
 impl PlayerFitness {
-    pub fn write(&self, w: &mut PacketWriter) -> Result<(), ProtocolError> {
+    fn write(&self, w: &mut PacketWriter) -> Result<(), ProtocolError> {
         w.write_u32_be(u32::from(count(self.pending_stiffness.len())?));
         for (group, value) in &self.pending_stiffness {
             write_text(w, group)?;
@@ -1209,7 +1226,7 @@ impl PlayerFitness {
         Ok(())
     }
 
-    pub fn read(r: &mut PacketReader<'_>) -> Result<Self, ProtocolError> {
+    fn read(r: &mut PacketReader<'_>) -> Result<Self, ProtocolError> {
         let mut pending_stiffness = Vec::new();
         for _ in 0..count(r.read_u32_be()? as usize)? {
             let group = text(r)?;

@@ -13,6 +13,7 @@ pub(super) const LIGHTS: u16 = 0x0008;
 pub(super) const FUEL: u16 = 0x0010;
 pub(super) const BATTERY: u16 = 0x0020;
 pub(super) const DOORS: u16 = 0x0200;
+const WINDOWS: u16 = 0x0100;
 pub(super) const HORN: u16 = 0x0400;
 pub(super) const PROPERTIES: u16 = 0x1000;
 pub(super) const AUTHORITY: u16 = 0x2000;
@@ -73,7 +74,7 @@ fn door(world: &WorldState, vehicle: i16, part: &str) -> Option<VehicleDoorWire>
     world
         .vehicle_door_locked(vehicle, part)
         .map(|locked| VehicleDoorWire {
-            open: false,
+            open: world.vehicle_door_open(vehicle, part).unwrap_or(false),
             locked,
             broken_lock: false,
         })
@@ -154,7 +155,12 @@ impl ProtocolHandler {
         part: &VehiclePartDef,
         index: usize,
     ) -> Result<VehiclePartWire, ProtocolError> {
-        let installed = self.installed_vehicle_item(part, def, v, index)?;
+        let window = world.vehicle_window(v.id, &part.id);
+        let installed = if window.is_some_and(|(condition, _)| condition == 0) {
+            None
+        } else {
+            self.installed_vehicle_item(part, def, v, index)?
+        };
         let item = installed
             .as_ref()
             .and_then(|(name, _)| self.items.catalog().get(name));
@@ -211,18 +217,35 @@ impl ProtocolHandler {
         };
         let setup = VehiclePartSetup {
             door: door(world, v.id, &part.id),
-            window: (part.id.starts_with("Window") || part.id.starts_with("Windshield"))
-                .then_some((v.condition as i8, false)),
+            window,
             light: light(&part.id).then_some(v.headlights && v.battery > 0. && installed.is_some()),
             installed: installed.map(|(_, blob)| blob),
             container,
             content_amount,
             mechanics,
         };
-        VehiclePartWire::from_installed(part.id.clone(), i32::from(v.condition), setup)
+        VehiclePartWire::from_installed(
+            part.id.clone(),
+            window.map_or(i32::from(v.condition), |(c, _)| i32::from(c)),
+            setup,
+        )
     }
 
-    pub(super) fn vehicle_full(
+    fn vehicle_ignition_key(&self, v: &VehicleState) -> Result<Option<Vec<u8>>, ProtocolError> {
+        if let Some(item_id) = v.ignition_item_id.filter(|_| v.keys_in_ignition) {
+            self.items
+                .build_wire_spec("Base.CarKey", item_id as i32, 100)
+                .map(|mut spec| {
+                    spec.key_id = v.key_id;
+                    encode_inventory_item(&spec)
+                })
+                .transpose()
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(in crate::handler) fn vehicle_full(
         &self,
         world: &WorldState,
         v: &VehicleState,
@@ -230,6 +253,7 @@ impl ProtocolHandler {
         let def = world
             .vehicle_def(v.id)
             .ok_or(ProtocolError::InvalidField("vehicle script"))?;
+        let ignition_key = self.vehicle_ignition_key(v)?;
         let controls = VehicleRunningWire {
             engine_running: v.engine_running,
             engine_quality: i32::from(v.condition),
@@ -238,6 +262,7 @@ impl ProtocolHandler {
             horn: v.horn,
             hotwired: v.hotwired,
             keys_in_ignition: v.keys_in_ignition,
+            ignition_key,
         };
         let parts = def
             .parts
@@ -313,11 +338,33 @@ impl ProtocolHandler {
                     .collect(),
             ));
         }
+        if mask & WINDOWS != 0 {
+            changes.push(VehicleChange::Windows(
+                def.parts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| world.vehicle_window(v.id, &p.id).map(|w| (i as u8, w)))
+                    .collect(),
+            ));
+            changes.push(VehicleChange::RemovedItems(
+                def.parts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| {
+                        world
+                            .vehicle_window(v.id, &p.id)
+                            .filter(|(condition, _)| *condition == 0)
+                            .map(|_| i as u8)
+                    })
+                    .collect(),
+            ));
+        }
         if mask & PROPERTIES != 0 {
             changes.push(VehicleChange::Properties(VehiclePropertiesWire::ignition(
                 v.hotwired,
                 v.keys_in_ignition,
                 v.seats.iter().any(Option::is_some),
+                self.vehicle_ignition_key(v)?,
             )));
         }
         if mask & FUEL != 0

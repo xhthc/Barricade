@@ -10,7 +10,7 @@ use std::{
 use barricade_core::OnlineId;
 use barricade_formats::ItemClass;
 use barricade_protocol::packets::{
-    CreatePlayerResponse, STARTER_ITEM_BASE, SyncClothingItem, SyncClothingPacket,
+    BodyPartState, CreatePlayerResponse, STARTER_ITEM_BASE, SyncClothingItem, SyncClothingPacket,
 };
 use barricade_protocol::{GamePacketFrame, ProtocolError};
 
@@ -126,10 +126,63 @@ fn description(
     }
 }
 
+// BodyPartType.getBandageModel in ordinal order.
+const LIMBS: [&str; 17] = [
+    "LeftHand",
+    "RightHand",
+    "LeftLowerArm",
+    "RightLowerArm",
+    "LeftUpperArm",
+    "RightUpperArm",
+    "Chest",
+    "Abdomen",
+    "Head",
+    "Neck",
+    "Groin",
+    "LeftUpperLeg",
+    "RightUpperLeg",
+    "LeftLowerLeg",
+    "RightLowerLeg",
+    "LeftFoot",
+    "RightFoot",
+];
+
+fn project_bandages(
+    packet: &mut SyncClothingPacket,
+    player: &CreatePlayerResponse,
+    parts: &[BodyPartState; 17],
+) -> Result<(), ProtocolError> {
+    for (index, (limb, part)) in LIMBS
+        .iter()
+        .zip(parts)
+        .enumerate()
+        .filter(|(_, (_, part))| part.bandaged)
+    {
+        let dirty = part.bandage_life <= 0.0;
+        // The native clothing receiver creates a missing worn item by ID and type,
+        // but reuses an existing ID. Distinguish the two variants to force replacement.
+        let offset = index as i32 * 2 + i32::from(dirty);
+        let id = (0..128)
+            .map(|salt| i32::MAX - offset - 34 * salt)
+            .find(|&id| {
+                id >= STARTER_ITEM_BASE
+                    && !player.has_inventory_id(id)
+                    && packet.items.iter().all(|i| i.item_id != id)
+            })
+            .ok_or(ProtocolError::InvalidField("bandage visual id"))?;
+        let kind = format!("Base.Bandage_{}{}", limb, if dirty { "_Blood" } else { "" });
+        packet
+            .items
+            .push(description(id, "base:bandage", &kind, [None; 2], None));
+    }
+    Ok(())
+}
+
 fn full_set(
     subject: OnlineId,
     player: &CreatePlayerResponse,
     character: &CharacterSnapshot,
+    bandages: Option<&[BodyPartState; 17]>,
 ) -> Result<SyncClothingPacket, ProtocolError> {
     let mut items = Vec::new();
     for worn in player.starter_outfit() {
@@ -175,20 +228,23 @@ fn full_set(
             item.patches.clone_from(&saved.patches);
         }
     }
-    Ok(SyncClothingPacket {
+    let mut packet = SyncClothingPacket {
         player_id: subject.0,
         items,
-    })
+    };
+    if let Some(parts) = bandages {
+        project_bandages(&mut packet, player, parts)?;
+    }
+    Ok(packet)
 }
 
 impl ProtocolHandler {
-    pub(super) fn clothing_frame(session: &PeerSession) -> Result<GamePacketFrame, ProtocolError> {
-        full_set(
-            session.online_id,
-            session.appearance.as_ref().ok_or_else(invalid)?,
-            &session.character,
-        )?
-        .encode()
+    pub(super) fn clothing_frame(
+        session: &PeerSession,
+        parts: &[BodyPartState; 17],
+    ) -> Result<GamePacketFrame, ProtocolError> {
+        let player = session.appearance.as_ref().ok_or_else(invalid)?;
+        full_set(session.online_id, player, &session.character, Some(parts))?.encode()
     }
 
     pub(super) fn wearable_slot(
@@ -222,7 +278,7 @@ impl ProtocolHandler {
         let raw = i32::try_from(id.0).map_err(|_| invalid())?;
         let starter_item = player.starter_clothing(raw);
         let starter = starter_item.map(|(i, _)| i);
-        let mut candidate = full_set(session.online_id, player, &session.character)?;
+        let mut candidate = full_set(session.online_id, player, &session.character, None)?;
         if candidate.items.iter().any(|i| i.item_id == raw) {
             return Ok(None);
         }
@@ -253,7 +309,9 @@ impl ProtocolHandler {
         };
         candidate.items.push(next);
         // Validate the entire replacement (both count and byte budget) before mutating ownership.
-        let Ok(frame) = candidate.encode() else {
+        let mut wire = candidate.clone();
+        project_bandages(&mut wire, player, &session.parts)?;
+        let Ok(frame) = wire.encode() else {
             return Ok(None);
         };
         let worn = candidate.items.pop().ok_or_else(invalid)?;
@@ -316,7 +374,7 @@ impl ProtocolHandler {
         if let Some(key) = visual_key(player, id) {
             ch.worn_visuals.remove(&key);
         }
-        Self::clothing_frame(session).map(Some)
+        Self::clothing_frame(session, &session.parts).map(Some)
     }
 
     pub(super) fn accept_clothing(
@@ -325,13 +383,33 @@ impl ProtocolHandler {
         request: SyncClothingPacket,
     ) -> Result<GamePacketFrame, ProtocolError> {
         let player = session.appearance.as_ref().ok_or_else(invalid)?;
-        let expected = full_set(session.online_id, player, &session.character)?;
-        if request.player_id != 0 || request.items.len() != expected.items.len() {
+        let expected = full_set(session.online_id, player, &session.character, None)?;
+        let mut projected = expected.clone();
+        project_bandages(&mut projected, player, &session.parts)?;
+        if request.player_id != 0 {
+            return Err(invalid());
+        }
+        let ordinary: Vec<_> = request
+            .items
+            .into_iter()
+            .filter(|item| {
+                !projected
+                    .items
+                    .iter()
+                    .skip(expected.items.len())
+                    .any(|visual| {
+                        visual.item_id == item.item_id
+                            && visual.full_type == item.full_type
+                            && visual.body_location == item.body_location
+                    })
+            })
+            .collect();
+        if ordinary.len() != expected.items.len() {
             return Err(invalid());
         }
         let expected: BTreeMap<_, _> = expected.items.iter().map(|i| (i.item_id, i)).collect();
         let mut visuals = BTreeMap::new();
-        for mut item in request.items {
+        for mut item in ordinary {
             let owned = expected.get(&item.item_id).ok_or_else(invalid)?;
             if item.full_type != owned.full_type
                 || item.body_location != owned.body_location
@@ -356,7 +434,7 @@ impl ProtocolHandler {
             }
         }
         session.character.worn_visuals = visuals;
-        Self::clothing_frame(session)
+        Self::clothing_frame(session, &session.parts)
     }
 }
 
@@ -365,6 +443,67 @@ mod tests {
     use super::*;
     use barricade_core::WorldPos;
     use barricade_protocol::packets::{ClothingPatch, CreatePlayerRequest, WornItem};
+
+    #[test]
+    fn hidden_bandage_models_are_multi_item_dirty_swaps_not_inventory_grants() {
+        let req = CreatePlayerRequest {
+            slot: 0,
+            spawn_region: "test".into(),
+            descriptor: Default::default(),
+            visual: Default::default(),
+            traits: Vec::new(),
+            worn: Vec::new(),
+        };
+        let player = CreatePlayerResponse::from_request(
+            &req,
+            1,
+            WorldPos {
+                x: 5.5,
+                y: 5.5,
+                z: 0,
+            },
+            "alice",
+            |_| Some(1),
+        )
+        .unwrap();
+        let mut parts = std::array::from_fn(|_| BodyPartState::default());
+        parts[2].bandaged = true;
+        parts[2].bandage_life = 2.0;
+        parts[13].bandaged = true;
+        parts[13].bandage_life = 1.0;
+        let mut clean = SyncClothingPacket {
+            player_id: 0,
+            items: Vec::new(),
+        };
+        project_bandages(&mut clean, &player, &parts).unwrap();
+        assert_eq!(clean.items.len(), 2);
+        assert_eq!(clean.items[0].full_type, "Base.Bandage_LeftLowerArm");
+        assert_eq!(clean.items[1].full_type, "Base.Bandage_LeftLowerLeg");
+        assert_ne!(clean.items[0].item_id, clean.items[1].item_id);
+        assert!(
+            clean.items.iter().all(|i| i.body_location == "base:bandage"
+                && player.starter_clothing(i.item_id).is_none())
+        );
+        let prior = parts.clone();
+        parts[2].bandage_life = 0.0;
+        parts[13].bandaged = false;
+        assert!(
+            prior
+                .iter()
+                .zip(&parts)
+                .any(|(a, b)| b.bandage_model_changed(a))
+        );
+        let mut dirty = SyncClothingPacket {
+            player_id: 0,
+            items: Vec::new(),
+        };
+        project_bandages(&mut dirty, &player, &parts).unwrap();
+        assert_eq!(dirty.items.len(), 1);
+        assert_eq!(dirty.items[0].full_type, "Base.Bandage_LeftLowerArm_Blood");
+        assert_ne!(dirty.items[0].item_id, clean.items[0].item_id);
+        let frame = dirty.encode().unwrap();
+        assert_eq!(SyncClothingPacket::decode(&frame.payload).unwrap(), dirty);
+    }
 
     #[test]
     fn exclusive_pairs_are_symmetric_and_comments_are_not_rules() {
@@ -409,7 +548,7 @@ mod tests {
         character
             .worn_items
             .insert("base:back".into(), (ItemId(3), "Base.Bag_DuffelBag".into()));
-        let mut pkt = full_set(OnlineId(0), &player, &character).unwrap();
+        let mut pkt = full_set(OnlineId(0), &player, &character, None).unwrap();
         assert_eq!(pkt.items.len(), 2);
         let starter = &mut pkt.items[0];
         assert_eq!((starter.texture_choice, starter.base_texture), (3, 7));
@@ -423,7 +562,7 @@ mod tests {
         let key = visual_key(&player, ItemId(starter.item_id as u64)).unwrap();
         character.worn_visuals.insert(key, starter.clone());
         player.bind_session(OnlineId(8), pos).unwrap();
-        let restored = full_set(OnlineId(8), &player, &character).unwrap();
+        let restored = full_set(OnlineId(8), &player, &character, None).unwrap();
         assert_eq!(restored.items[0].item_id, STARTER_ITEM_BASE + 8 * 128 + 1);
         assert_eq!(restored.items[0].patches, starter.patches);
         assert!(restored.items[1].patches.is_empty());
@@ -450,7 +589,7 @@ mod tests {
         );
         old.worn_items.remove("base:pants");
         assert!(
-            full_set(OnlineId(8), &legacy, &old)
+            full_set(OnlineId(8), &legacy, &old, None)
                 .unwrap()
                 .items
                 .iter()
@@ -459,7 +598,7 @@ mod tests {
         assert!(player.remove_starter_worn(STARTER_ITEM_BASE + 8 * 128 + 1));
         character.worn_visuals.remove(&key);
         assert_eq!(
-            full_set(OnlineId(8), &player, &character)
+            full_set(OnlineId(8), &player, &character, None)
                 .unwrap()
                 .items
                 .len(),
@@ -707,7 +846,7 @@ mod tests {
             .unwrap();
         assert_eq!((bracelet.base_texture, bracelet.texture_choice), (4, 2));
         assert_eq!(bracelet.tint, [0.2, 0.6, 1., 1.]);
-        assert_eq!(ProtocolHandler::clothing_frame(s).unwrap(), frame);
+        assert_eq!(ProtocolHandler::clothing_frame(s, &s.parts).unwrap(), frame);
         assert!(!handler.can_clothing_extra(s, &world, loot, "Base.Belt2"));
         assert!(!handler.can_clothing_extra(s, &world, loot, "Right"));
         assert!(

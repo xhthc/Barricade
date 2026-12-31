@@ -99,6 +99,7 @@ pub(super) fn update(
     s: &mut PeerSession,
     parts: &mut [BodyPartState; 17],
     updates: f32,
+    wound_updates: f32,
 ) {
     let mut stats = s.player_stats_packet();
     let severity = match world.sandbox_f32("InjurySeverity") {
@@ -154,11 +155,11 @@ pub(super) fn update(
         } else {
             0.000005
         };
-        p.fracture_time = (p.fracture_time - fracture_rate * updates).max(0.0);
+        p.fracture_time = (p.fracture_time - fracture_rate * wound_updates).max(0.0);
         if !p.bandaged {
-            p.scratch_time = (p.scratch_time - 0.00001 * updates).max(0.0);
-            p.bite_time = (p.bite_time - 0.000005 * updates).max(0.0);
-            p.cut_time = (p.cut_time - 0.000001 * updates).max(0.0);
+            p.scratch_time = (p.scratch_time - 0.00001 * wound_updates).max(0.0);
+            p.bite_time = (p.bite_time - 0.000005 * wound_updates).max(0.0);
+            p.cut_time = (p.cut_time - 0.000001 * wound_updates).max(0.0);
         }
         if (old.scratch_time > 0.0 && p.scratch_time == 0.0)
             || (old.cut_time > 0.0 && p.cut_time == 0.0)
@@ -169,14 +170,17 @@ pub(super) fn update(
         }
         p.scratched &= p.scratch_time > 0.0;
         p.cut &= p.cut_time > 0.0;
+        p.bitten &= p.bite_time > 0.0;
         if p.have_glass && old.bleeding_time > 0.0 {
             p.bleeding_time = p.bleeding_time.max(3.0);
         }
         let burning = p.burn_time > 0.0;
         let deep = p.deep_wound_time > 0.0;
-        p.burn_time = (p.burn_time - updates * if p.bandaged { 0.0001 } else { 0.000005 }).max(0.0);
-        p.deep_wound_time =
-            (p.deep_wound_time - updates * if p.bandaged { 0.00002 } else { 0.000002 }).max(0.0);
+        p.burn_time =
+            (p.burn_time - wound_updates * if p.bandaged { 0.0001 } else { 0.000005 }).max(0.0);
+        p.deep_wound_time = (p.deep_wound_time
+            - wound_updates * if p.bandaged { 0.00002 } else { 0.000002 })
+        .max(0.0);
         if (p.have_glass || !p.bandaged) && deep {
             p.deep_wound_time = p.deep_wound_time.max(3.0);
         }
@@ -184,16 +188,18 @@ pub(super) fn update(
             p.deep_wounded = false;
             p.bandage_xp = true;
         }
+        p.deep_wounded &= p.deep_wound_time > 0.0;
         if p.bandaged {
             let infected = p.bandage_life > 0.0 && p.infected_wound;
             if infected && p.alcoholic_bandage {
-                p.wound_infection_level = (p.wound_infection_level - 0.0006 * updates).max(0.0);
+                p.wound_infection_level =
+                    (p.wound_infection_level - 0.0006 * wound_updates).max(0.0);
                 p.infected_wound = p.wound_infection_level > 0.0;
             }
             let extra_wear = if burning { 0.0001 } else { 0.0 }
                 + if deep { 0.0001 } else { 0.0 }
                 + if infected { 0.0002 } else { 0.0 };
-            p.bandage_life = (p.bandage_life - extra_wear * updates).max(0.0);
+            p.bandage_life = (p.bandage_life - extra_wear * wound_updates).max(0.0);
             if p.bandage_life == 0.0 {
                 p.alcoholic_bandage = false;
                 p.bandage_xp |= old.bandage_life > 0.0;
@@ -538,7 +544,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(pain(&parts[0]), 44.);
-        update(&w, &mut s, &mut parts, 1.6);
+        update(&w, &mut s, &mut parts, 1.6, 1.6);
         assert!((s.player_stats_packet().stats[12] - 22. / 500.).abs() < 0.00001);
         assert!((parts[0].additional_pain - 13.992).abs() < 0.00001);
         assert!((parts[0].stiffness - 34.9968).abs() < 0.00001);
@@ -546,7 +552,7 @@ mod tests {
             .survival
             .effects
             .take(crate::world::survival::Pill::Pain, 0.);
-        update(&w, &mut s, &mut parts, 1.6);
+        update(&w, &mut s, &mut parts, 1.6, 1.6);
         assert!((s.player_stats_packet().stats[12] - (0.044 - 0.023333333)).abs() < 0.00001);
     }
 
@@ -564,14 +570,14 @@ mod tests {
             ..Default::default()
         };
         parts[1].health = 80.;
-        update(&w, &mut s, &mut parts, 24.);
+        update(&w, &mut s, &mut parts, 24., 24.);
         assert!(parts[0].health < 80.);
         assert!((parts[1].health - 80.024).abs() < 0.00001);
         parts[0].bandaged = true;
         parts[0].bleeding = false;
         s.character.health_from_food_timer = 100.;
         let before = parts[0].health;
-        update(&w, &mut s, &mut parts, 24.);
+        update(&w, &mut s, &mut parts, 24., 24.);
         assert!((parts[0].health - before - 0.204).abs() < 0.00001);
         assert_eq!(s.character.health_from_food_timer, 100.);
     }
@@ -589,7 +595,7 @@ mod tests {
             let mut stats = s.player_stats_packet();
             stats.stats[22] = fever;
             s.body_stats = Some(stats);
-            update(&w, &mut s, &mut parts, 24.);
+            update(&w, &mut s, &mut parts, 24., 24.);
             assert!((parts[0].health - 80. - expected).abs() < 0.00001);
         };
         check(0., 0., 4900., 0., 0.408);
@@ -611,7 +617,7 @@ mod tests {
         };
         let before = s.parts[2].clone();
         assert!(before.needs_wound_tick());
-        super::super::bleed(&mut w, &mut s, 1000).unwrap();
+        super::super::bleed(&mut w, &mut s, 1000, 3600).unwrap();
         let part = &s.parts[2];
         assert!(!part.scratched && part.bandage_xp && part.stiffness == 0.);
         let mask = part.wound_tick_mask(&before);
@@ -633,7 +639,7 @@ mod tests {
             bleeding_time: 2.,
             ..Default::default()
         };
-        super::super::bleed(&mut w, &mut s, 1000).unwrap();
+        super::super::bleed(&mut w, &mut s, 1000, 3600).unwrap();
         let p = &s.parts[1];
         assert_eq!(p.bandage_life, 0.);
         assert!(p.bandaged && p.bandage_xp && !p.bleeding && !p.alcoholic_bandage);

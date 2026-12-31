@@ -160,6 +160,25 @@ impl FoodThermal {
 mod hand_fields;
 pub use hand_fields::WeaponWireState;
 
+/// Cosmetic state captured from validated owned-item visuals; it never carries gameplay condition, ammo or contents.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ItemAppearanceWire {
+    /// ItemVisual arrays in stock save order: blood, dirt, holes, basic, denim, leather.
+    pub overlays: [[u8; 18]; 6],
+    pub clothing_dirt: f32,
+    pub clothing_blood: f32,
+    pub weapon_blood: f32,
+    pub custom_color: Option<[u8; 4]>,
+}
+
+impl ItemAppearanceWire {
+    pub fn valid(self) -> bool {
+        (0.0..=100.0).contains(&self.clothing_dirt)
+            && (0.0..=100.0).contains(&self.clothing_blood)
+            && (0.0..=1.0).contains(&self.weapon_blood)
+    }
+}
+
 /// Pure-data specification for serializing any Build `42.23.0` `InventoryItem`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemWireSpec {
@@ -236,6 +255,11 @@ pub struct ItemWireSpec {
     pub visual_tint: Option<[u8; 3]>,
     /// Optional base texture and texture choice indices in the B42 ItemVisual.
     pub visual_textures: [Option<u8>; 2],
+    /// A concrete hue prevents item visuals from re-rolling on every deserialize.
+    pub visual_hue: Option<f32>,
+    pub appearance: ItemAppearanceWire,
+    /// InventoryItem model and icon variant, independent of the clothing ItemVisual.
+    pub model_index: Option<i32>,
     /// v253 alarm time and ringing state for clocks and watches.
     pub alarm: AlarmClockState,
     // Key fields
@@ -319,6 +343,9 @@ impl Default for ItemWireSpec {
             clothing_item: None,
             visual_tint: None,
             visual_textures: [None; 2],
+            visual_hue: None,
+            appearance: Default::default(),
+            model_index: None,
             alarm: AlarmClockState::default(),
             key_id: -1,
             number_of_key: 0,
@@ -375,6 +402,7 @@ pub fn encode_inventory_item(spec: &ItemWireSpec) -> Result<Vec<u8>, ProtocolErr
         return Err(ProtocolError::InvalidField("animal extra_data"));
     }
 
+    require(spec.appearance.valid(), "item cosmetic state")?;
     let uses = drainable_uses(spec)?;
     // Java `InventoryItem.load` reads condition as signed `i8`; clamp to 127 so values never
     // sign-extend negative and break the item.
@@ -386,10 +414,10 @@ pub fn encode_inventory_item(spec: &ItemWireSpec) -> Result<Vec<u8>, ProtocolErr
     // `ItemVisual(mask = 0x00)` NPE inside `InventoryItem.synchWithVisual` on 114 vanilla items.
     // Stock InventoryItem.synchWithVisual expects a tint. White preserves the selected texture.
     let tint = spec.visual_tint.or_else(|| {
-        spec.visual_textures
-            .iter()
-            .any(Option::is_some)
-            .then_some([255; 3])
+        (spec.visual_textures.iter().any(Option::is_some)
+            || spec.visual_hue.is_some()
+            || spec.appearance.overlays.iter().flatten().any(|v| *v != 0))
+        .then_some([255; 3])
     });
     let visual_tint = match spec.class {
         WireItemClass::Clothing | WireItemClass::AlarmClockClothing => tint,
@@ -402,6 +430,13 @@ pub fn encode_inventory_item(spec: &ItemWireSpec) -> Result<Vec<u8>, ProtocolErr
     };
 
     let mut bh1: u8 = 0x40;
+    let color = spec.appearance.custom_color;
+    if let Some(rgba) = color {
+        bh1 |= 0x02;
+        if rgba != [255; 4] {
+            bh1 |= 0x10;
+        }
+    }
     if uses.is_some() {
         bh1 |= 0x01;
     }
@@ -413,8 +448,15 @@ pub fn encode_inventory_item(spec: &ItemWireSpec) -> Result<Vec<u8>, ProtocolErr
     }
 
     let mut bh2 = MANDATORY_ITEM_BH2;
+    if color.is_some_and(|rgba| rgba[..3] != [255; 3]) {
+        bh2 |= 0x800;
+    }
     if spec.current_ammo != 0 {
         bh2 |= ITEM_BH2_CURRENT_AMMO;
+    }
+    if let Some(index) = spec.model_index {
+        require(index >= 0, "item model index")?;
+        bh2 |= 0x2000_0000;
     }
 
     let mut w = PacketWriter::with_capacity(64);
@@ -432,9 +474,22 @@ pub fn encode_inventory_item(spec: &ItemWireSpec) -> Result<Vec<u8>, ProtocolErr
         write_tinted_item_visual(&mut w, spec, rgb)?;
     }
 
+    if bh1 & 0x10 != 0
+        && let Some(rgba) = color
+    {
+        w.write_bytes(&rgba);
+    }
     w.write_u32_be(bh2);
+    if bh2 & 0x800 != 0
+        && let Some(rgba) = color
+    {
+        w.write_bytes(&rgba[..3]);
+    }
     if spec.current_ammo != 0 {
         w.write_i32_be(spec.current_ammo);
+    }
+    if let Some(index) = spec.model_index {
+        w.write_i32_be(index);
     }
 
     match spec.class {
@@ -444,13 +499,13 @@ pub fn encode_inventory_item(spec: &ItemWireSpec) -> Result<Vec<u8>, ProtocolErr
         | WireItemClass::KeyRing => {}
         WireItemClass::Weapon => write_weapon_trailer(&mut w, spec)?,
         WireItemClass::Food => write_food_trailer(&mut w, spec)?,
-        WireItemClass::Clothing => write_clothing_trailer(&mut w),
+        WireItemClass::Clothing => write_clothing_trailer(&mut w, spec.appearance),
         WireItemClass::Literature => write_literature_trailer(&mut w, spec)?,
         WireItemClass::Container => write_container_trailer(&mut w, spec)?,
         WireItemClass::Key => write_key_trailer(&mut w, spec),
         WireItemClass::AlarmClock => spec.alarm.write(&mut w)?,
         WireItemClass::AlarmClockClothing => {
-            write_clothing_trailer(&mut w);
+            write_clothing_trailer(&mut w, spec.appearance);
             spec.alarm.write(&mut w)?;
         }
         WireItemClass::Moveable => write_moveable_trailer(&mut w, spec)?,
@@ -725,7 +780,11 @@ fn write_tinted_item_visual(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| short_name_from_spec(spec));
     let [base, choice] = spec.visual_textures;
-    w.write_u8(1 | (u8::from(base.is_some()) << 1) | (u8::from(choice.is_some()) << 2));
+    w.write_u8(
+        1 | (u8::from(base.is_some()) << 1)
+            | (u8::from(choice.is_some()) << 2)
+            | (u8::from(spec.visual_hue.is_some()) << 3),
+    );
     w.write_pz_string_i16(full_type)?;
     w.write_pz_string_i16("")?; // alternate_model
     w.write_pz_string_i16(clothing_item)?;
@@ -733,7 +792,21 @@ fn write_tinted_item_visual(
     for index in spec.visual_textures.into_iter().flatten() {
         w.write_u8(index);
     }
-    w.write_bytes(&[0u8; 6]); // six empty overlay arrays
+    if let Some(hue) = spec.visual_hue {
+        require(
+            hue.is_finite() && (-1.0..=1.0).contains(&hue),
+            "item visual hue",
+        )?;
+        w.write_f32_be(hue);
+    }
+    for arr in &spec.appearance.overlays {
+        if arr.iter().all(|v| *v == 0) {
+            w.write_u8(0);
+        } else {
+            w.write_u8(arr.len() as u8);
+            w.write_bytes(arr);
+        }
+    }
     Ok(())
 }
 
@@ -793,6 +866,9 @@ fn write_weapon_trailer(w: &mut PacketWriter, spec: &ItemWireSpec) -> Result<(),
     if spec.max_angle != 1.0 {
         weapon_bh |= 0x0002_0000;
     }
+    if spec.appearance.weapon_blood != 0.0 {
+        weapon_bh |= 0x0004_0000;
+    }
     if spec.min_sight_range != 2.0 {
         weapon_bh |= 0x0080_0000;
     }
@@ -840,6 +916,9 @@ fn write_weapon_trailer(w: &mut PacketWriter, spec: &ItemWireSpec) -> Result<(),
     }
     if weapon_bh & 0x0002_0000 != 0 {
         w.write_f32_be(spec.max_angle);
+    }
+    if weapon_bh & 0x0004_0000 != 0 {
+        w.write_f32_be(spec.appearance.weapon_blood);
     }
     if weapon_bh & 0x0080_0000 != 0 {
         w.write_f32_be(spec.min_sight_range);
@@ -1008,9 +1087,16 @@ fn write_food_trailer(w: &mut PacketWriter, spec: &ItemWireSpec) -> Result<(), P
     Ok(())
 }
 
-fn write_clothing_trailer(w: &mut PacketWriter) {
-    // Clean, dry, unpatched clothing omits redundant `0x10` (`lastWetnessUpdate`).
-    w.write_u8(0x00);
+fn write_clothing_trailer(w: &mut PacketWriter, appearance: ItemAppearanceWire) {
+    let flags = (u8::from(appearance.clothing_dirt != 0.0) * 2)
+        | (u8::from(appearance.clothing_blood != 0.0) * 4);
+    w.write_u8(flags);
+    if flags & 2 != 0 {
+        w.write_f32_be(appearance.clothing_dirt);
+    }
+    if flags & 4 != 0 {
+        w.write_f32_be(appearance.clothing_blood);
+    }
 }
 
 fn write_literature_trailer(

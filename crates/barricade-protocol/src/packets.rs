@@ -11,8 +11,11 @@ mod chunks;
 mod combat;
 #[path = "packets/actions/doors.rs"]
 mod doors;
+#[path = "packets/actions/foraging.rs"]
+mod foraging;
 #[path = "packets/actions/hotbar.rs"]
 mod hotbar;
+pub use foraging::*;
 mod ids;
 #[path = "packets/actions/item_fields.rs"]
 mod item_fields;

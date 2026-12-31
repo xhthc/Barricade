@@ -62,6 +62,8 @@ impl Rope {
 pub(crate) struct CurtainsState {
     pub(crate) sheets: BTreeMap<ObjectKey, Sheet>,
     pub(crate) ropes: BTreeMap<ObjectKey, Rope>,
+    /// A native curtain keeps its original base object index. None is a persistent removal.
+    native: BTreeMap<ObjectKey, Option<bool>>,
 }
 
 impl WorldState {
@@ -100,6 +102,39 @@ impl WorldState {
         }
         Some(items)
     }
+    pub(crate) fn native_curtain_open(&self, key: ObjectKey, initial: bool) -> Option<bool> {
+        self.curtains
+            .native
+            .get(&key)
+            .copied()
+            .unwrap_or(Some(initial))
+    }
+    pub(crate) fn set_native_curtain(&mut self, key: ObjectKey, open: Option<bool>) {
+        self.curtains.native.insert(key, open);
+        self.changed();
+    }
+    pub(crate) fn native_curtains(&self) -> impl Iterator<Item = (ObjectKey, Option<bool>)> + '_ {
+        self.curtains.native.iter().map(|(&k, &v)| (k, v))
+    }
+    pub(crate) fn native_curtains_removed_before(&self, square: SquareCoord, base: i32) -> i32 {
+        self.curtains
+            .native
+            .range(
+                ObjectKey {
+                    square,
+                    object_index: 0,
+                }..=ObjectKey {
+                    square,
+                    object_index: u8::MAX,
+                },
+            )
+            .filter(|(k, open)| i32::from(k.object_index) < base && open.is_none())
+            .count() as i32
+    }
+    pub(crate) fn native_square_count(&self, sq: SquareCoord) -> Option<u16> {
+        self.square_object_counts.get(&sq).copied()
+    }
+
     pub(crate) fn curtain_square_registered(&self, sq: SquareCoord) -> bool {
         self.square_object_counts.contains_key(&sq)
     }
@@ -112,6 +147,49 @@ impl WorldState {
     pub(crate) fn change_curtains(&mut self) -> &mut CurtainsState {
         self.changed();
         &mut self.curtains
+    }
+}
+
+impl WorldState {
+    pub(super) fn write_native_curtains(&self, w: &mut PacketWriter) -> Result<(), ProtocolError> {
+        if self.curtains.native.is_empty() {
+            return Ok(());
+        }
+        if self.curtains.native.len() > 1_000_000 {
+            return Err(ProtocolError::InvalidField("native curtain count"));
+        }
+        w.write_bytes(b"NCR1");
+        w.write_u32_be(self.curtains.native.len() as u32);
+        for (key, open) in self.native_curtains() {
+            put_key(w, key);
+            w.write_u8(open.map_or(0, |v| if v { 2 } else { 1 }));
+        }
+        Ok(())
+    }
+
+    pub(super) fn read_native_curtains(
+        &mut self,
+        r: &mut PacketReader<'_>,
+    ) -> Result<(), ProtocolError> {
+        if r.read_bytes_exact(4)? != b"NCR1" {
+            return Err(ProtocolError::InvalidField("native curtain section"));
+        }
+        for _ in 0..count(r, 11)? {
+            let key = get_key(r)?;
+            let open = match r.read_u8()? {
+                0 => None,
+                1 => Some(false),
+                2 => Some(true),
+                _ => return Err(ProtocolError::InvalidField("native curtain state")),
+            };
+            if key.object_index > 127
+                || !self.object_slot_available(key)
+                || self.curtains.native.insert(key, open).is_some()
+            {
+                return Err(ProtocolError::InvalidField("native curtain index"));
+            }
+        }
+        Ok(())
     }
 }
 

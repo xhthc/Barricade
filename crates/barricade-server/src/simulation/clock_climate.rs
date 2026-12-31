@@ -1,7 +1,7 @@
 //! The saved clock counts hours since the first 07:00. It is independent of uptime and tick-rate changes.
 use super::{ItemId, ObjectKey, WorldState};
 use barricade_core::SquareCoord;
-use barricade_protocol::packets::{ClimateManagerPacket, GameTimePacket};
+use barricade_protocol::packets::{ClimateAdminVars, ClimateManagerPacket, GameTimePacket};
 use std::collections::BTreeMap;
 
 #[path = "utilities.rs"]
@@ -36,6 +36,7 @@ pub(crate) struct WorldLife {
     pub(crate) infections: BTreeMap<String, Infection>,
     pub(crate) risen: BTreeMap<i16, f64>,
     last_tick: Option<u64>,
+    pub(crate) climate_admin: Option<ClimateAdminVars>,
 }
 impl Default for WorldLife {
     fn default() -> Self {
@@ -47,6 +48,7 @@ impl Default for WorldLife {
             infections: BTreeMap::new(),
             risen: BTreeMap::new(),
             last_tick: None,
+            climate_admin: None,
         }
     }
 }
@@ -114,6 +116,24 @@ impl WorldState {
             nights_survived: (hours / 24.0).floor() as i32,
         }
     }
+    pub(crate) fn set_admin_time(&mut self, hour: f32) -> bool {
+        if !(0.0..24.0).contains(&hour) {
+            return false;
+        }
+        self.life.hours =
+            (self.life.hours / 24.).floor() * 24. + (f64::from(hour) - 7.).rem_euclid(24.);
+        self.changed();
+        true
+    }
+    pub(crate) fn set_admin_climate(&mut self, values: ClimateAdminVars) {
+        self.life.climate_admin = Some(values);
+    }
+    pub(crate) fn admin_climate(&self) -> ClimateAdminVars {
+        self.life
+            .climate_admin
+            .clone()
+            .unwrap_or_else(|| ClimateAdminVars::from_packet(&self.climate_packet()))
+    }
     pub(crate) fn climate_packet(&self) -> ClimateManagerPacket {
         let age = self.life.hours;
         let period = (age / 8.0).floor() as u64;
@@ -128,7 +148,7 @@ impl WorldState {
         let rain = ((humidity - 0.64) / 0.36).clamp(0.0, 1.0);
         let fog = humidity * (1.0 - day) * (1.0 - rain) * 0.45;
         let wind = 0.1 + humidity * 0.6;
-        ClimateManagerPacket {
+        let mut packet = ClimateManagerPacket {
             variables: [
                 0.06 + rain * 0.18,
                 0.12 + day * (0.78 - 0.25 * rain),
@@ -148,7 +168,11 @@ impl WorldState {
             daily_fog: fog > 0.15,
             fog_strength: fog,
             ..Default::default()
+        };
+        if let Some(admin) = &self.life.climate_admin {
+            admin.apply(&mut packet);
         }
+        packet
     }
     pub(crate) fn water_grid_available(&self) -> bool {
         self.utility_days()

@@ -149,3 +149,6 @@ async fn three_native_recipes_preserve_the_opener_and_mint_exact_outputs() {
         .into()
     );
 }
+
+#[path = "common/tz31/house.rs"]
+mod house31;

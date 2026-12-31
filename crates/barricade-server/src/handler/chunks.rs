@@ -258,12 +258,30 @@ impl ProtocolHandler {
                     .map(|(square, _)| square.chunk_coord()),
             )
             .chain(world.curtain_anchors().map(|key| key.square.chunk_coord()))
+            .chain(
+                world
+                    .native_curtains()
+                    .map(|(key, _)| key.square.chunk_coord()),
+            )
             .filter(|coord| requested.contains(coord))
             .collect();
         for entry in requests {
             let Some(loaded) = self.chunks.load_chunk(entry.coord) else {
                 return Err(DispatchError::Denied("missing terrain"));
             };
+            for (key, _) in world
+                .native_curtains()
+                .filter(|(k, _)| k.square.chunk_coord() == entry.coord)
+            {
+                if crate::chunks::native_curtains::native_curtain(self.chunks.as_ref(), key)
+                    .is_none()
+                {
+                    return Err(DispatchError::Denied(
+                        "saved native curtain no longer matches terrain",
+                    ));
+                }
+            }
+            let locks = self.initial_house_locks(world, &loaded);
             // The client checksums the complete inflated record, including its v253 header.
             if entry.client_crc != 0
                 && !destroyed.contains(&entry.coord)
@@ -312,6 +330,9 @@ impl ProtocolHandler {
                     loot_ctx.as_ref(),
                 )
                 .map_err(|_| DispatchError::Denied("invalid map features"))?;
+            for key in locks {
+                world.seed_locked_house_entry(key);
+            }
             if let Some(zombies) = &mut self.zombies {
                 zombies.load_chunk(entry.coord, self.chunks.as_ref(), world);
             }
@@ -341,6 +362,56 @@ impl ProtocolHandler {
             )?;
         }
         Ok(out)
+    }
+
+    fn initial_house_locks(
+        &self,
+        world: &WorldState,
+        loaded: &crate::chunks::LoadedChunk,
+    ) -> Vec<crate::world::ObjectKey> {
+        let chance = world.locked_house_chance();
+        if chance == 0 {
+            return Vec::new();
+        }
+        let spawn = SquareCoord {
+            x: self.spawn.x.floor() as i32,
+            y: self.spawn.y.floor() as i32,
+            z: self.spawn.z,
+        };
+        let start = self.chunks.building_at(spawn);
+        let outside_building = |square, north| {
+            let opposite = crate::world::curtains::opposite(square, north)?;
+            let inside = match (
+                self.chunks.building_at(square),
+                self.chunks.building_at(opposite),
+            ) {
+                (Some(b), None) | (None, Some(b)) => Some(b),
+                _ => None,
+            }?;
+            (Some(inside) != start
+                && barricade_formats::loot::mix64(world.world_seed() ^ inside) % 100
+                    < u64::from(chance))
+            .then_some(inside)
+        };
+        let doors = loaded
+            .doors
+            .iter()
+            .map(|d| (d.square, d.north, d.obj_index));
+        let windows = loaded
+            .windows
+            .iter()
+            .filter(|w| w.square.z == 0)
+            .map(|w| (w.square, w.north, w.obj_index));
+        doors
+            .chain(windows)
+            .filter_map(|(square, north, index)| {
+                outside_building(square, north)?;
+                Some(crate::world::ObjectKey {
+                    square,
+                    object_index: u8::try_from(index).ok().filter(|i| *i <= 127)?,
+                })
+            })
+            .collect()
     }
 
     pub(super) fn sync_chunks(
@@ -438,6 +509,24 @@ impl ProtocolHandler {
                 ));
             }
         }
+        for (key, open) in world.native_curtains() {
+            if let Some(open) = open
+                && visible(key.square.chunk_coord())
+            {
+                if out.len() >= 4096 {
+                    return Err(DispatchError::Denied("world update too large"));
+                }
+                out.push(game(
+                    peer,
+                    SyncIsoObject::Curtain {
+                        square: key.square,
+                        object_index: world.wire_object_index(key.square, key.object_index),
+                        open,
+                    }
+                    .encode()?,
+                ));
+            }
+        }
         self.corpse_views.retain(peer, subscribed);
         self.sync_corpses(out, peer, world, visible)?;
         for key in world.occupied_containers() {
@@ -486,6 +575,14 @@ fn replay_native_removals(
     }
     for key in world.felled_trees() {
         if visible(key.square.chunk_coord()) {
+            if out.len() + removed.len() >= 4096 {
+                return Err(DispatchError::Denied("world update too large"));
+            }
+            removed.push((key.square, key.object_index));
+        }
+    }
+    for (key, open) in world.native_curtains() {
+        if open.is_none() && visible(key.square.chunk_coord()) {
             if out.len() + removed.len() >= 4096 {
                 return Err(DispatchError::Denied("world update too large"));
             }

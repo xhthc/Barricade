@@ -8,8 +8,9 @@ use barricade_protocol::{PacketReader, PacketWriter, ProtocolError, packets::STA
 
 use super::{ContainerKey, ItemId, WorldError, WorldState, storage_codec::count};
 
-const TAG: &[u8; 4] = b"VEH4";
-const MAX_PARTS: usize = 256;
+const TAG: &[u8; 4] = b"VEH5";
+const LEGACY_TAG: &[u8; 4] = b"VEH4";
+const MAX_PARTS: usize = 255;
 const MAX_SEATS: usize = 64;
 const MAX_WHEELS: usize = 4;
 const LEVEL_HEIGHT: f32 = 2.449_49;
@@ -99,9 +100,12 @@ pub struct VehicleState {
     pub locked: bool,
     pub trunk_locked: bool,
     pub door_locks: BTreeMap<u8, bool>,
+    pub open_doors: BTreeSet<u8>,
+    pub windows: BTreeMap<u8, (i8, bool)>,
     pub keys_in_ignition: bool,
     pub hotwired: bool,
     pub key_id: i32,
+    pub ignition_item_id: Option<u32>,
     pub seats: Vec<Option<OnlineId>>,
     pub last_physics_ms: Option<i64>,
     /// IDs below STARTER_ITEM_BASE, reserved from the global item allocator, never cargo items.
@@ -147,6 +151,13 @@ impl VehicleState {
                 .door_locks
                 .keys()
                 .all(|i| u16::from(*i) < self.part_count)
+            && self
+                .open_doors
+                .iter()
+                .all(|i| u16::from(*i) < self.part_count)
+            && self.windows.iter().all(|(i, (condition, _))| {
+                u16::from(*i) < self.part_count && (0..=100).contains(condition)
+            })
     }
 }
 
@@ -205,6 +216,9 @@ pub(super) fn cargo_part_capacity(def: &VehicleDef, i: usize) -> Option<i32> {
 
 pub(crate) fn is_trunk(part: &str) -> bool {
     matches!(part, "TrunkDoor" | "TrunkDoorOpened" | "DoorRear")
+}
+fn is_window(part: &str) -> bool {
+    part.starts_with("Window") || part.starts_with("Windshield")
 }
 fn is_door(part: &str) -> bool {
     part.starts_with("Door") || is_trunk(part) || matches!(part, "EngineDoor" | "EngineHood")
@@ -266,6 +280,28 @@ impl WorldState {
         }
     }
 
+    pub(crate) fn vehicle_window_index(&self, id: i16, part: &str) -> Option<u8> {
+        is_window(part)
+            .then(|| u8::try_from(self.vehicle_part_index(id, part)?).ok())
+            .flatten()
+    }
+
+    pub(crate) fn vehicle_window(&self, id: i16, part: &str) -> Option<(i8, bool)> {
+        let v = self.vehicle(id)?;
+        let index = self.vehicle_window_index(id, part)?;
+        Some(
+            v.windows
+                .get(&index)
+                .copied()
+                .unwrap_or((v.condition as i8, false)),
+        )
+    }
+
+    pub(crate) fn vehicle_door_open(&self, id: i16, part: &str) -> Option<bool> {
+        let index = self.vehicle_door_index(id, part)?;
+        Some(self.vehicle(id)?.open_doors.contains(&index))
+    }
+
     pub(crate) fn vehicle_part_index(&self, id: i16, name: &str) -> Option<i16> {
         self.vehicle_def(id)?
             .parts
@@ -307,6 +343,16 @@ impl WorldState {
                             .get(usize::from(*i))
                             .is_none_or(|part| !is_door(&part.id) || is_trunk(&part.id))
                     })
+                    || v.open_doors.iter().any(|i| {
+                        def.parts
+                            .get(usize::from(*i))
+                            .is_none_or(|p| !is_door(&p.id))
+                    })
+                    || v.windows.keys().any(|i| {
+                        def.parts
+                            .get(usize::from(*i))
+                            .is_none_or(|p| !is_window(&p.id))
+                    })
                 {
                     return Err(WorldError::InvalidVehicle(
                         "saved vehicle differs from installed script",
@@ -332,10 +378,126 @@ impl WorldState {
         }
         self.fleet.enabled = enabled && !catalog.is_empty();
         self.fleet.catalog = catalog;
+        if self.fleet.enabled {
+            let count = self
+                .fleet
+                .records
+                .values()
+                .filter(|v| v.ignition_item_id.is_none())
+                .count() as u64;
+            let next = self
+                .next_item_id
+                .checked_add(count)
+                .filter(|n| *n <= STARTER_ITEM_BASE as u64)
+                .ok_or(WorldError::CounterExhausted)?;
+            if count != 0 {
+                for v in self
+                    .fleet
+                    .records
+                    .values_mut()
+                    .filter(|v| v.ignition_item_id.is_none())
+                {
+                    v.ignition_item_id = Some(self.next_item_id as u32);
+                    self.next_item_id += 1;
+                }
+                self.next_item_id = next;
+                self.changed();
+            }
+        }
         if self.fleet.enabled && spawn_enabled && !self.fleet.seeded {
             self.seed_vehicles(mint_condition)?;
         }
         Ok(())
+    }
+
+    /// Spawn one catalogue-backed vehicle through the existing world allocator.
+    /// The caller is responsible for authenticating the administrator.
+    pub(crate) fn spawn_admin_vehicle(
+        &mut self,
+        script: &str,
+        pos: barricade_core::WorldPos,
+    ) -> Result<i16, WorldError> {
+        if !self.fleet.enabled || pos.z != 0 {
+            return Err(WorldError::InvalidVehicle("vehicles unavailable"));
+        }
+        let def = self
+            .fleet
+            .catalog
+            .get(script)
+            .ok_or(WorldError::InvalidVehicle("unknown script"))?;
+        if !(1..=MAX_SEATS).contains(&usize::from(def.seats))
+            || !(1..=MAX_PARTS).contains(&def.parts.len())
+            || !def.gas_tank_capacity.is_finite()
+            || def.gas_tank_capacity <= 0.
+        {
+            return Err(WorldError::InvalidVehicle("unsupported admin vehicle"));
+        }
+        let occupied = self
+            .containers
+            .keys()
+            .chain(self.container_index.keys())
+            .filter_map(|k| match k {
+                ContainerKey::VehiclePart { vehicle_id, .. } => Some(*vehicle_id),
+                _ => None,
+            })
+            .chain(self.fleet.records.keys().copied())
+            .collect::<BTreeSet<_>>();
+        let id = (0..i16::MAX)
+            .find(|i| !occupied.contains(i))
+            .ok_or(WorldError::CounterExhausted)?;
+        let base = self.next_item_id;
+        let next = base
+            .checked_add(def.parts.len() as u64 + 1)
+            .filter(|n| *n <= STARTER_ITEM_BASE as u64)
+            .ok_or(WorldError::CounterExhausted)?;
+        let [x, y] = (0..8)
+            .find_map(|i| {
+                let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                let (sin, cos) = a.sin_cos();
+                let (x, y) = (pos.x + 5. * cos, pos.y + 5. * sin);
+                self.fleet
+                    .records
+                    .values()
+                    .all(|v| (v.motion.pos[0] - x).hypot(v.motion.pos[1] - y) >= 4.)
+                    .then_some([x, y])
+            })
+            .ok_or(WorldError::InvalidVehicle("parking area occupied"))?;
+        let random = mix64(self.world_seed ^ id as u64);
+        let v = VehicleState {
+            id,
+            script: script.into(),
+            motion: VehicleMotion {
+                pos: [x, y, 0.33306],
+                rotation: [0., 0.70710677, 0., 0.70710677],
+                wheels: vec![NEUTRAL_WHEEL; wheel_count(def)],
+                ..VehicleMotion::default()
+            },
+            fuel: def.gas_tank_capacity * 0.7,
+            battery: 0.9,
+            condition: 95,
+            engine_running: false,
+            headlights: false,
+            horn: false,
+            locked: false,
+            trunk_locked: false,
+            door_locks: BTreeMap::new(),
+            open_doors: BTreeSet::new(),
+            windows: BTreeMap::new(),
+            keys_in_ignition: true,
+            hotwired: false,
+            key_id: ((random >> 32) as i32 & i32::MAX).max(1),
+            ignition_item_id: Some((next - 1) as u32),
+            seats: vec![None; usize::from(def.seats)],
+            last_physics_ms: None,
+            part_item_base: base as u32,
+            part_count: def.parts.len() as u16,
+            layout: layout_hash(def),
+        };
+        self.next_item_id = next;
+        self.fleet.records.insert(id, v);
+        self.fleet.seeded = true;
+        self.changed();
+        Ok(id)
     }
 
     fn seed_vehicles(
@@ -372,7 +534,7 @@ impl WorldState {
             occupied.insert(id);
             let base = self.next_item_id;
             let next = base
-                .checked_add(def.parts.len() as u64)
+                .checked_add(def.parts.len() as u64 + 1)
                 .filter(|n| *n <= STARTER_ITEM_BASE as u64)
                 .ok_or(WorldError::CounterExhausted)?;
             let random = mix64(self.world_seed ^ (id as u64));
@@ -413,9 +575,12 @@ impl WorldState {
                 locked: !starter,
                 trunk_locked: !starter,
                 door_locks: BTreeMap::new(),
+                open_doors: BTreeSet::new(),
+                windows: BTreeMap::new(),
                 keys_in_ignition: starter,
                 hotwired: false,
                 key_id: ((random >> 32) as i32 & i32::MAX).max(1),
+                ignition_item_id: Some((next - 1) as u32),
                 seats: vec![None; usize::from(def.seats)],
                 last_physics_ms: None,
                 part_item_base: base as u32,
@@ -528,6 +693,19 @@ impl WorldState {
                 return Err(invalid());
             }
         }
+        for v in self.vehicles() {
+            if let Some(key) = v.ignition_item_id {
+                let key = u64::from(key);
+                if key == 0
+                    || key >= next_item_id
+                    || key >= STARTER_ITEM_BASE as u64
+                    || !ranges.insert((key, key + 1))
+                    || self.items.contains_key(&ItemId(key))
+                {
+                    return Err(invalid());
+                }
+            }
+        }
         let mut previous_end = 0;
         for &(start, end) in &ranges {
             if previous_end > start {
@@ -605,6 +783,17 @@ impl WorldState {
                 w.write_u8(index);
                 w.write_bool(locked);
             }
+            w.write_u32_be(v.ignition_item_id.unwrap_or(0));
+            w.write_u16_be(v.open_doors.len() as u16);
+            for &i in &v.open_doors {
+                w.write_u8(i);
+            }
+            w.write_u16_be(v.windows.len() as u16);
+            for (&i, &(condition, open)) in &v.windows {
+                w.write_u8(i);
+                w.write_i8(condition);
+                w.write_bool(open);
+            }
             if w.len() > max_bytes {
                 return Err(ProtocolError::LimitExceeded {
                     kind: "vehicle snapshot",
@@ -622,7 +811,9 @@ impl WorldState {
         next_item_id: u64,
     ) -> Result<(), ProtocolError> {
         let invalid = || ProtocolError::InvalidField("invalid vehicle extension");
-        if r.read_bytes_exact(TAG.len())? != TAG {
+        let tag = r.read_bytes_exact(TAG.len())?;
+        let legacy = tag == LEGACY_TAG;
+        if !legacy && tag != TAG {
             return Err(invalid());
         }
         let n = count(r, 69, invalid())?;
@@ -668,6 +859,37 @@ impl WorldState {
                     return Err(invalid());
                 }
             }
+            let mut open_doors = BTreeSet::new();
+            let mut windows = BTreeMap::new();
+            let ignition_item_id = if legacy {
+                None
+            } else {
+                let id = r.read_u32_be()?;
+                (id != 0).then_some(id)
+            };
+            if !legacy {
+                let n = usize::from(r.read_u16_be()?);
+                if n > usize::from(part_count) {
+                    return Err(invalid());
+                }
+                for _ in 0..n {
+                    if !open_doors.insert(r.read_u8()?) {
+                        return Err(invalid());
+                    }
+                }
+                let n = usize::from(r.read_u16_be()?);
+                if n > usize::from(part_count) {
+                    return Err(invalid());
+                }
+                for _ in 0..n {
+                    if windows
+                        .insert(r.read_u8()?, (r.read_i8()?, r.read_bool()?))
+                        .is_some()
+                    {
+                        return Err(invalid());
+                    }
+                }
+            }
             let v = VehicleState {
                 id,
                 script,
@@ -686,9 +908,12 @@ impl WorldState {
                 locked,
                 trunk_locked,
                 door_locks,
+                open_doors,
+                windows,
                 keys_in_ignition,
                 hotwired,
                 key_id,
+                ignition_item_id,
                 seats: vec![None; seats],
                 last_physics_ms: None,
                 part_item_base,
@@ -713,7 +938,7 @@ mod tests {
             vehicle CarNormal {
                 mass = 800, engineForce = 4000, maxSpeed = 90, extents = 0.9 0.7 2.6,
                 passenger FrontLeft {} passenger FrontRight {}
-                part DoorFrontLeft {} part DoorFrontRight {}
+                part DoorFrontLeft {} part DoorFrontRight {} part WindowFrontLeft {}
                 part TruckBed { container { capacity = 40, } }
                 part GloveBox { container { capacity = 10, } }
                 part GasTank { container { capacity = 40, contentType = Gasoline, } }
@@ -794,6 +1019,38 @@ mod tests {
         seed(&mut world);
         assert_eq!(world.next_item_id, next);
         assert_eq!(world.items_in_container(to).len(), 3);
+    }
+
+    #[test]
+    fn veh4_legacy_defaults_and_veh5_accessible_parts_roundtrip() {
+        let mut world = WorldState::default();
+        seed(&mut world);
+        let mut w = PacketWriter::new();
+        world.write_vehicles(&mut w, 65536).unwrap();
+        let mut legacy = w.finish().to_vec();
+        legacy[..4].copy_from_slice(b"VEH4");
+        legacy.truncate(legacy.len() - 8);
+        let mut restored = WorldState::default();
+        restored
+            .read_vehicles(&mut PacketReader::new(&legacy), world.next_item_id)
+            .unwrap();
+        let v = restored.vehicle(0).unwrap();
+        assert!(v.ignition_item_id.is_none() && v.windows.is_empty() && v.open_doors.is_empty());
+        let door = world.vehicle_door_index(0, "DoorFrontLeft").unwrap();
+        let window = world.vehicle_window_index(0, "WindowFrontLeft").unwrap();
+        world.edit_vehicle(0, |v| {
+            v.open_doors.insert(door);
+            v.windows.insert(window, (0, false));
+        });
+        let mut w = PacketWriter::new();
+        world.write_vehicles(&mut w, 65536).unwrap();
+        let mut restored = WorldState::default();
+        restored
+            .read_vehicles(&mut PacketReader::new(w.as_slice()), world.next_item_id)
+            .unwrap();
+        let v = restored.vehicle(0).unwrap();
+        assert!(v.ignition_item_id.is_some() && v.open_doors.contains(&door));
+        assert_eq!(v.windows.get(&window), Some(&(0, false)));
     }
 
     #[test]

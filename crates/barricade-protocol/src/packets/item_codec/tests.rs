@@ -830,3 +830,60 @@ fn outfit_textures_emit_real_item_visual_and_keep_the_class_trailer() {
         r.ensure_eof().unwrap();
     }
 }
+
+#[test]
+fn saved_weapon_model_and_owned_item_appearance_are_exact_native_fields() {
+    let mut spec = ItemWireSpec {
+        class: WireItemClass::Weapon,
+        model_index: Some(1),
+        ..Default::default()
+    };
+    spec.appearance.weapon_blood = 0.5;
+    let blob = encode_inventory_item(&spec).unwrap();
+    let mut r = PacketReader::new(&blob);
+    r.read_bytes_exact(7).unwrap();
+    assert_eq!(r.read_u8().unwrap(), 0x40);
+    assert_eq!(r.read_u32_be().unwrap(), 0x2200_0000);
+    assert_eq!(r.read_i32_be().unwrap(), 1);
+    assert_eq!(r.read_u32_be().unwrap(), 0x0004_0000);
+    assert_eq!(r.read_f32_be().unwrap(), 0.5);
+    r.ensure_eof().unwrap();
+    let mapped = remap_item_registry(&blob, |_| Some((42, WireItemClass::Weapon))).unwrap();
+    assert_eq!(&mapped[2..], &blob[2..]);
+
+    let mut clothing = ItemWireSpec {
+        class: WireItemClass::Clothing,
+        full_type: Some("Base.Jacket_Black".into()),
+        clothing_item: Some("Jacket_Black".into()),
+        visual_tint: Some([10, 20, 30]),
+        visual_textures: [Some(0), Some(2)],
+        visual_hue: Some(0.25),
+        ..Default::default()
+    };
+    clothing.appearance.custom_color = Some([10, 20, 30, 255]);
+    clothing.appearance.overlays[0][2] = 128;
+    clothing.appearance.overlays[1][3] = 33;
+    clothing.appearance.overlays[2][4] = 255;
+    clothing.appearance.clothing_dirt = 7.5;
+    clothing.appearance.clothing_blood = 2.25;
+    let blob = encode_inventory_item(&clothing).unwrap();
+    let mut r = PacketReader::new(&blob);
+    r.read_bytes_exact(7).unwrap();
+    assert_eq!(r.read_u8().unwrap(), 0x5a);
+    let visual = ItemVisual::read(&mut r).unwrap();
+    assert_eq!(visual.tint, clothing.visual_tint);
+    assert_eq!(visual.textures, clothing.visual_textures);
+    assert_eq!(visual.hue, clothing.visual_hue);
+    assert_eq!(visual.overlays[0], clothing.appearance.overlays[0]);
+    assert_eq!(visual.overlays[1], clothing.appearance.overlays[1]);
+    assert_eq!(visual.overlays[2], clothing.appearance.overlays[2]);
+    assert_eq!(r.read_bytes_exact(4).unwrap(), [10, 20, 30, 255]);
+    assert_eq!(r.read_u32_be().unwrap(), 0x0200_0800);
+    assert_eq!(r.read_bytes_exact(3).unwrap(), [10, 20, 30]);
+    assert_eq!(r.read_u8().unwrap(), 6);
+    assert_eq!(r.read_f32_be().unwrap(), 7.5);
+    assert_eq!(r.read_f32_be().unwrap(), 2.25);
+    r.ensure_eof().unwrap();
+    let mapped = remap_item_registry(&blob, |_| Some((42, WireItemClass::Clothing))).unwrap();
+    assert_eq!(&mapped[2..], &blob[2..]);
+}

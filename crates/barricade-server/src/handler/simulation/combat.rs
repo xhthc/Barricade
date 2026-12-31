@@ -38,22 +38,7 @@ fn base_key(world: &WorldState, object: Thumpable) -> Option<ObjectKey> {
     Some(key)
 }
 
-pub(super) fn broadcast(
-    sessions: &SessionManager,
-    world: &WorldState,
-    square: SquareCoord,
-    frame: GamePacketFrame,
-    out: &mut Vec<ServerCommand>,
-) {
-    if let Some(subscribers) = world.subscribers_for_chunk(square.chunk_coord()) {
-        for s in sessions
-            .in_world()
-            .filter(|s| subscribers.contains(&s.online_id))
-        {
-            out.push(game(s.peer_id, frame.clone()));
-        }
-    }
-}
+use super::broadcast;
 
 fn object_updates(
     sessions: &SessionManager,
@@ -153,14 +138,18 @@ impl ProtocolHandler {
     ) -> Result<(), ProtocolError> {
         let mut updates = Vec::new();
         let mut wounds = Vec::new();
+        let mut bandages = Vec::new();
         for s in sessions.iter_mut().filter(|s| {
             s.state == crate::session::SessionState::InWorld
                 && !s.character.dead
+                && !s.god_mode()
                 && s.next_bleed_ms
                     .map_or(now >= s.next_body_ms, |due| now >= due)
         }) {
             s.next_body_ms = now.saturating_add(1000);
             let before_stats = s.player_stats_packet();
+            let before = s.parts.clone();
+            super::fitness::tick_fitness(s, world, out)?;
             if s.next_bleed_ms.is_none()
                 && before_stats.stats[12] <= 0.0
                 && before_stats.pain_reduction <= 0.0
@@ -169,15 +158,24 @@ impl ProtocolHandler {
             {
                 continue;
             }
-            let before = s.parts.clone();
-            if let Ok(death) = combat::bleed(world, s, now) {
+            if let Ok(death) = combat::bleed(world, s, now, self.day_seconds) {
+                let mut changed = false;
                 for (i, (prior, p)) in before.iter().zip(&s.parts).enumerate() {
                     let mask = p.wound_tick_mask(prior);
                     if mask != 0 {
+                        changed = true;
                         wounds.push((s.online_id, p.sync_treatment(s.online_id, i as u8, mask)?));
                     }
                 }
+                if before
+                    .iter()
+                    .zip(&s.parts)
+                    .any(|(a, b)| b.bandage_model_changed(a))
+                {
+                    bandages.push((s.online_id, Self::clothing_frame(s, &s.parts)?));
+                }
                 if death.is_some()
+                    || changed
                     || before
                         .iter()
                         .zip(&s.parts)
@@ -199,6 +197,14 @@ impl ProtocolHandler {
                 .filter(|s| s.online_id == victim || player_relevant(world, s.online_id, victim))
             {
                 out.push(game(viewer.peer_id, wound.clone()));
+            }
+        }
+        for (victim, frame) in bandages {
+            for viewer in sessions
+                .in_world()
+                .filter(|s| s.online_id == victim || player_relevant(world, s.online_id, victim))
+            {
+                out.push(game(viewer.peer_id, frame.clone()));
             }
         }
         for (victim, death) in updates {
@@ -320,11 +326,16 @@ impl ProtocolHandler {
                         } else {
                             8
                         };
-                    let wound = if dressings
+                    let dressing_removed = dressings
                         .get(index)
                         .copied()
-                        .ok_or(ProtocolError::InvalidField("wound index"))?
-                    {
+                        .ok_or(ProtocolError::InvalidField("wound index"))?;
+                    let visual = if dressing_removed {
+                        Some(Self::clothing_frame(target, &target.parts)?)
+                    } else {
+                        None
+                    };
+                    let wound = if dressing_removed {
                         part.sync_treatment(
                             actor,
                             index as u8,
@@ -338,6 +349,9 @@ impl ProtocolHandler {
                         .filter(|s| s.peer_id == peer || player_relevant(world, s.online_id, actor))
                     {
                         out.push(game(viewer.peer_id, wound.clone()));
+                        if let Some(frame) = &visual {
+                            out.push(game(viewer.peer_id, frame.clone()));
+                        }
                     }
                     self.player_damage(
                         sessions,
@@ -642,7 +656,11 @@ impl ProtocolHandler {
             s.safety_cooldown = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
         }
         for (id, damage, pos, pose) in undead {
-            let Some(z) = self.zombies.as_mut().and_then(|zs| zs.damage(id, damage)) else {
+            let Some(z) = self
+                .zombies
+                .as_mut()
+                .and_then(|zs| zs.damage(world, id, damage))
+            else {
                 continue;
             };
             if z.health > 0 {
@@ -695,6 +713,7 @@ impl ProtocolHandler {
         }
         for (target, victim, damage) in players {
             if let Some(s) = sessions.get_mut(target)
+                && !s.god_mode()
                 && let Ok(death) = s.take_damage(world, damage)
             {
                 combat::general_damage(&mut s.parts, damage);

@@ -49,6 +49,9 @@ struct Cli {
     /// Disable vehicles even if supplied by the stock game catalogue.
     #[arg(long)]
     no_vehicles: bool,
+    /// Promote named credential-verified accounts to Admin and persist their role.
+    #[arg(long, value_delimiter = ',')]
+    admin_users: Vec<String>,
     /// Set a tracing filter, e.g. info,barricade_server=debug.
     #[arg(long, value_name = "FILTER", default_value = "info")]
     log_level: String,
@@ -102,6 +105,9 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     config.allow_insecure_nosteam_bind = cli.allow_insecure_nosteam_bind;
     config.zombies_enabled |= cli.zombies;
     config.vehicles_enabled &= !cli.no_vehicles;
+    if !cli.admin_users.is_empty() {
+        config.admin_users = cli.admin_users;
+    }
     if let Some(path) = cli.game_dir {
         config.game_dir = Some(path);
     }

@@ -199,6 +199,16 @@ impl ProtocolHandler {
         let old_life = part.bandage_life;
         apply(&mut part, a.treatment, &plan, item.as_deref(), random);
         let sync = part.sync_treatment(patient, a.part, a.treatment.sync_mask())?;
+        let visual = if matches!(a.treatment, Treatment::Bandage { .. }) {
+            let mut parts = target.parts.clone();
+            let Some(candidate) = parts.get_mut(usize::from(a.part)) else {
+                return Ok(false);
+            };
+            *candidate = part.clone();
+            Some(Self::clothing_frame(target, &parts)?)
+        } else {
+            None
+        };
         let inv = ContainerKey::PlayerInventory(actor);
         let container = ContainerId::PlayerInventory(actor.0);
         if let Some((_, wire)) = &a.item {
@@ -295,6 +305,9 @@ impl ProtocolHandler {
         }) {
             out.push(game(s.peer_id, sync.clone()));
             out.push(game(s.peer_id, hp.clone()));
+            if let Some(frame) = &visual {
+                out.push(game(s.peer_id, frame.clone()));
+            }
         }
         Ok(true)
     }

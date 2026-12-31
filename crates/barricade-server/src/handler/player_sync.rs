@@ -66,6 +66,71 @@ impl ProtocolHandler {
         }
     }
 
+    fn capture_item_appearances(
+        &self,
+        world: &mut WorldState,
+        session: &crate::session::PeerSession,
+        packet: &SyncVisualsPacket,
+    ) {
+        let inv = ContainerKey::PlayerInventory(session.online_id);
+        if let Some((raw, blood)) = packet.primary_weapon {
+            let id = ItemId(raw as u64);
+            if session.character.primary_hand == Some(id)
+                && world.get_item(id).is_some_and(|item| {
+                    item.location == inv
+                        && self
+                            .items
+                            .typed_stats(&item.full_type)
+                            .is_some_and(|s| s.class == barricade_formats::ItemClass::Weapon)
+                })
+            {
+                let mut a = world.item_appearance(id);
+                a.weapon_blood = blood.clamp(0.0, 1.0);
+                world.set_item_appearance(id, a);
+            }
+        }
+        if packet.items.len() != session.visual_order.len() {
+            return;
+        }
+        // 0x0012 has no IDs; require the immediately validated 0x0011 worn membership exactly.
+        let current = Self::clothing_frame(session, &session.parts)
+            .ok()
+            .and_then(|frame| SyncClothingPacket::decode(&frame.payload).ok());
+        let Some(current) = current else {
+            return;
+        };
+        let mut current_ids: Vec<_> = current.items.iter().map(|i| i.item_id).collect();
+        let mut ordered = session.visual_order.clone();
+        current_ids.sort_unstable();
+        ordered.sort_unstable();
+        if current_ids != ordered || ordered.windows(2).any(|p| p[0] == p[1]) {
+            return;
+        }
+        for (&raw, visual) in session.visual_order.iter().zip(&packet.items) {
+            let id = ItemId(raw as u64);
+            // Starter clothing and server-owned hidden bandages carry special IDs, not world records.
+            if !session.character.worn_items.values().any(|(i, _)| *i == id)
+                || !world.get_item(id).is_some_and(|item| item.location == inv)
+            {
+                continue;
+            }
+            let mut a = world.item_appearance(id);
+            for (i, p) in visual.parts.iter().enumerate() {
+                a.overlays[0][i] = (p.blood.clamp(0.0, 1.0) * 255.0) as u8;
+                a.overlays[1][i] = (p.dirt.clamp(0.0, 1.0) * 255.0) as u8;
+                a.overlays[2][i] = if p.hole { 255 } else { 0 };
+                a.overlays[3][i] = if p.basic_patch { 255 } else { 0 };
+                a.overlays[4][i] = if p.denim_patch { 255 } else { 0 };
+                a.overlays[5][i] = if p.leather_patch { 255 } else { 0 };
+            }
+            if let Some((dirt, blood, _claimed_condition)) = visual.clothing_state {
+                a.clothing_dirt = dirt.clamp(0.0, 100.0);
+                a.clothing_blood = blood.clamp(0.0, 100.0);
+            }
+            world.set_item_appearance(id, a);
+        }
+    }
+
     pub(super) fn handle_player_sync(
         &mut self,
         sessions: &mut SessionManager,
@@ -80,6 +145,27 @@ impl ProtocolHandler {
         let online_id = session.online_id;
         let mut out = Vec::new();
         let relay = match frame.id {
+            PLAYER_XP => {
+                // The native client sends complete XP state too. For supported server-owned
+                // skills, return the persisted value instead of trusting a client award.
+                let reported = PlayerXpPacket::decode(body)?;
+                if reported.player_id != online_id.0 || session.state != SessionState::InWorld {
+                    return Ok(Vec::new());
+                }
+                let Some(appearance) = &session.appearance else {
+                    return Ok(Vec::new());
+                };
+                let authoritative_frame = appearance.player_xp_frame(online_id)?;
+                let authoritative = PlayerXpPacket::decode(&authoritative_frame.payload)?;
+                for perk in ["Fitness", "Strength", "PlantScavenging"] {
+                    if (reported.perk_xp(perk)? - authoritative.perk_xp(perk)?).abs() > 0.0001
+                        || reported.perk_level(perk)? != authoritative.perk_level(perk)?
+                    {
+                        return Ok(vec![game(peer, authoritative_frame)]);
+                    }
+                }
+                return Ok(Vec::new());
+            }
             CHANGE_SAFETY => {
                 let mut r = frame.reader();
                 if r.read_i16_be()? != 0 {
@@ -144,13 +230,18 @@ impl ProtocolHandler {
             }
             SYNC_CLOTHING => {
                 let pkt = SyncClothingPacket::decode(body)?;
-                self.accept_clothing(session, pkt)?
+                let order = pkt.items.iter().map(|i| i.item_id).collect();
+                let sync = self.accept_clothing(session, pkt)?;
+                session.visual_order = order;
+                world.remember_worn(&session.character);
+                sync
             }
             SYNC_VISUALS => {
                 let pkt = SyncVisualsPacket::decode(body)?;
                 if pkt.player_id != 0 {
                     return Err(ProtocolError::InvalidField("sync visuals slot").into());
                 }
+                self.capture_item_appearances(world, session, &pkt);
                 pkt.with_online_id(online_id).encode()?
             }
             EQUIP => {
@@ -192,6 +283,7 @@ impl ProtocolHandler {
                 {
                     return Err(ProtocolError::InvalidField("state character").into());
                 }
+                let before = session.parts.clone();
                 if let Some((wounds, death)) = crate::combat::accept_landing(
                     session,
                     world,
@@ -202,6 +294,15 @@ impl ProtocolHandler {
                 .map_err(|_| invalid())?
                 {
                     let stats = session.player_stats_packet().encode()?;
+                    let bandage = if before
+                        .iter()
+                        .zip(&session.parts)
+                        .any(|(a, b)| b.bandage_model_changed(a))
+                    {
+                        Some(Self::clothing_frame(session, &session.parts)?)
+                    } else {
+                        None
+                    };
                     let mask = Treatment::Bandage { apply: false }.sync_mask()
                         | (1 << 6)
                         | (1 << 27)
@@ -216,6 +317,10 @@ impl ProtocolHandler {
                     for wound in frames {
                         out.push(game(peer, wound.clone()));
                         Self::relay_player(sessions, world, online_id, wound, &mut out);
+                    }
+                    if let Some(frame) = bandage {
+                        out.push(game(peer, frame.clone()));
+                        Self::relay_player(sessions, world, online_id, frame, &mut out);
                     }
                     self.player_damage(
                         sessions,
@@ -343,6 +448,118 @@ mod tests {
         assert_eq!(advance(3, 1), 2.0 * normal);
         assert_eq!(advance(5, 3), 0.5 * normal);
         assert!(advance(4, 5) < advance(4, 3));
+    }
+
+    #[test]
+    fn verified_sync_visuals_retains_owned_stains_without_accepting_condition() {
+        let spawn = WorldPos {
+            x: 5.5,
+            y: 5.5,
+            z: 0,
+        };
+        let peer = PeerId(17);
+        let mut world = WorldState::default();
+        let mut handler = ProtocolHandler::new(
+            &ServerConfig::default(),
+            Box::new(FlatWorldChunkProvider),
+            spawn,
+            &mut world,
+        )
+        .unwrap();
+        let mut sessions = SessionManager::new(1).unwrap();
+        let actor = sessions
+            .admit_peer(
+                peer,
+                "127.0.0.1:42".parse().unwrap(),
+                1,
+                1400,
+                world.tick(),
+                crate::tests::test_limiter(),
+            )
+            .unwrap();
+        assert!(world.spawn_player(actor, peer, "visual-owner".into(), spawn));
+        let inv = ContainerKey::PlayerInventory(actor);
+        let jacket = world.mint_item("Base.Jacket_Black", 6, inv).unwrap();
+        let weapon = world.mint_item("Base.Screwdriver", 3, inv).unwrap();
+        let request = CreatePlayerRequest {
+            slot: 0,
+            spawn_region: "test".into(),
+            descriptor: Default::default(),
+            visual: Default::default(),
+            traits: Vec::new(),
+            worn: Vec::new(),
+        };
+        let player = CreatePlayerResponse::from_request(&request, 1, spawn, "visual-owner", |ft| {
+            handler.items.registry_id(ft)
+        })
+        .unwrap();
+        let session = sessions.get_mut(peer).unwrap();
+        session.state = SessionState::InWorld;
+        session.appearance = Some(player);
+        session
+            .character
+            .worn_items
+            .insert("base:jacket".into(), (jacket, "Base.Jacket_Black".into()));
+        session.character.primary_hand = Some(weapon);
+        let raw = i32::try_from(jacket.0).unwrap();
+        let clothing = SyncClothingPacket {
+            player_id: 0,
+            items: vec![SyncClothingItem {
+                item_id: raw,
+                full_type: "Base.Jacket_Black".into(),
+                body_location: "base:jacket".into(),
+                texture_choice: 1,
+                base_texture: 0,
+                tint: [0.5, 0.25, 1.0, 1.0],
+                patches: Vec::new(),
+            }],
+        }
+        .encode()
+        .unwrap();
+        handler
+            .handle_player_sync(&mut sessions, &mut world, peer, clothing)
+            .ok()
+            .unwrap();
+        let mut parts = [VisualBodyPart::default(); 18];
+        parts[2].blood = 0.5;
+        parts[3].dirt = 0.2;
+        parts[4].hole = true;
+        let packet = SyncVisualsPacket {
+            player_id: 0,
+            items: vec![SyncVisualItem {
+                parts,
+                patches: vec![],
+                clothing_state: Some((7.5, 12.0, 1000)),
+            }],
+            primary_weapon: Some((i32::try_from(weapon.0).unwrap(), 0.75)),
+        };
+        handler
+            .handle_player_sync(&mut sessions, &mut world, peer, packet.encode().unwrap())
+            .ok()
+            .unwrap();
+        let appearance = world.item_appearance(jacket);
+        assert_eq!(appearance.overlays[0][2], 127);
+        assert_eq!(appearance.overlays[1][3], 51);
+        assert_eq!(appearance.overlays[2][4], 255);
+        assert_eq!(appearance.clothing_dirt, 7.5);
+        assert_eq!(appearance.clothing_blood, 12.0);
+        assert_eq!(appearance.custom_color, Some([128, 64, 255, 255]));
+        assert_eq!(world.get_item(jacket).unwrap().condition, 6);
+        assert_eq!(world.item_appearance(weapon).weapon_blood, 0.75);
+        assert_eq!(world.get_item(weapon).unwrap().condition, 3);
+        let mut bad = packet;
+        bad.items.push(bad.items[0].clone());
+        bad.items[0].parts[2].blood = 0.0;
+        bad.primary_weapon = None;
+        handler
+            .handle_player_sync(&mut sessions, &mut world, peer, bad.encode().unwrap())
+            .ok()
+            .unwrap();
+        assert_eq!(
+            world.item_appearance(jacket),
+            appearance,
+            "ambiguous anonymous row count must not clobber owned metadata"
+        );
     }
 
     #[test]

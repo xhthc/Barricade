@@ -96,6 +96,7 @@ pub struct Client {
     in_world: bool,
     pending: std::collections::VecDeque<WireEnvelope>,
     pub joined_clothing: std::collections::BTreeMap<i16, SyncClothingPacket>,
+    pub joined_role: Option<WireRole>,
     /// Unsolicited stock spawns seen while waiting for a different join or game packet.
     pub joined_vehicles: std::collections::BTreeMap<i16, GamePacketFrame>,
     pub native_muldraugh: bool,
@@ -119,6 +120,7 @@ impl Client {
             in_world: false,
             pending: Default::default(),
             joined_clothing: Default::default(),
+            joined_role: None,
             joined_vehicles: Default::default(),
             native_muldraugh: false,
             bootstrap_clock: None,
@@ -387,6 +389,8 @@ impl Client {
                                     | 183
                                     | 198
                                     | 25
+                                    | 31
+                                    | 147
                                     | 40
                                     | 43
                                     | 49
@@ -413,6 +417,7 @@ impl Client {
                                     | 193
                                     | 197
                                     | 218
+                                    | 223
                                     | 269..=278
                                     | 23
                                     | 294
@@ -445,6 +450,7 @@ impl Client {
                                     }
                                     169 => 14,
                                     171 => 13,
+                                    172 => 11,
                                     _ => 0,
                                 },
                                 _ => 0,
@@ -880,6 +886,7 @@ impl Client {
             assert_eq!(role.payload.len(), 54);
             assert_eq!(decoded.role, WireRole::user());
         }
+        self.joined_role = Some(decoded.role);
         let server_map = self.game_reply(packet_id::SERVER_MAP).await;
         let flags = if grid_width <= 17 { 9 } else { 16 };
         assert_eq!(server_map.payload.len(), 10 + flags + 4);

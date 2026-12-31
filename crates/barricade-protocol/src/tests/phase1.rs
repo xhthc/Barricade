@@ -379,7 +379,7 @@ fn milestone_packets_require_the_right_phase_and_direction() {
         ));
     }
     for id in [
-        7, 39, 40, 105, 108, 110, 125, 126, 191, 193, 269, 270, 271, 275, 277, 304,
+        7, 39, 40, 105, 108, 110, 125, 126, 193, 269, 270, 271, 275, 277, 304,
     ] {
         assert!(matches!(
             reg.validate_incoming(PacketId(id), 0, true, true),
@@ -397,6 +397,8 @@ fn milestone_packets_require_the_right_phase_and_direction() {
         (121, 4),
         (122, 126),
         (177, 24),
+        (191, 1),
+        (222, 6),
         (197, 77),
         (198, 537),
         (208, 0),

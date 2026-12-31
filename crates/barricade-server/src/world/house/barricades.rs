@@ -603,7 +603,9 @@ fn jumbo_stump(name: &str) -> Option<String> {
     let id = i % 8 + 8 + 32 * usize::from(stage == 1) + 64 * (i / 8);
     Some(format!("e_stumps_{size}_{id}"))
 }
-fn native_object_record(r: &mut PacketReader<'_>) -> Option<(u8, i32, Option<TreeSpec>)> {
+pub(crate) fn native_object_record(
+    r: &mut PacketReader<'_>,
+) -> Option<(u8, i32, Option<TreeSpec>)> {
     let flags = r.read_u8().ok()?;
     if flags & !2 != 0 || !r.read_bool().ok()? {
         return None;

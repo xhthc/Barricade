@@ -13,6 +13,7 @@ pub(crate) const LIGHTS: u16 = 0x0008;
 pub(crate) const FUEL: u16 = 0x0010;
 pub(crate) const BATTERY: u16 = 0x0020;
 pub(crate) const DOORS: u16 = 0x0200;
+pub(crate) const WINDOWS: u16 = 0x0100;
 pub(crate) const HORN: u16 = 0x0400;
 pub(crate) const PROPERTIES: u16 = 0x1000;
 pub(crate) const AUTHORITY: u16 = 0x2000;
@@ -26,6 +27,9 @@ pub(crate) enum Control {
     AllDoors(bool),
     Door { part: String, locked: bool },
     Trunk(bool),
+    DoorOpen { part: String, open: bool },
+    WindowOpen { part: String, open: bool },
+    SmashWindow { part: String },
 }
 
 /// Capture the authoritative target and original occupancy before the timed action starts.
@@ -85,7 +89,11 @@ impl WorldState {
                         .and_then(|d| d.passenger_ids.get(index))
                     {
                         let door = format!("Door{passenger}");
-                        if self.vehicle_door_locked(vehicle, &door).unwrap_or(false) {
+                        if self.vehicle_door_locked(vehicle, &door).unwrap_or(false)
+                            && !self
+                                .vehicle_window(vehicle, &format!("Window{passenger}"))
+                                .is_some_and(|(condition, open)| condition == 0 || open)
+                        {
                             return false;
                         }
                     }
@@ -157,12 +165,41 @@ impl WorldState {
             Control::Stop => driver && v.engine_running,
             Control::Lights(on) | Control::Horn(on) => driver && (!on || v.battery > 0.0),
             Control::AllDoors(_) | Control::Trunk(_) => inside,
+            Control::DoorOpen { part, open } => {
+                let accessible = inside || (seat.is_none() && self.vehicle_near(actor, v));
+                accessible
+                    && self
+                        .vehicle_door_open(id, part)
+                        .is_some_and(|old| old != *open)
+                    && (!*open
+                        || inside
+                        || !self.vehicle_door_locked(id, part).unwrap_or(true)
+                        || part
+                            .strip_prefix("Door")
+                            .and_then(|p| self.vehicle_window(id, &format!("Window{p}")))
+                            .is_some_and(|(c, open)| c == 0 || open))
+            }
+            Control::WindowOpen { part, open } => {
+                inside
+                    && self
+                        .vehicle_window(id, part)
+                        .is_some_and(|(c, old)| c > 0 && old != *open)
+            }
+            Control::SmashWindow { part } => {
+                (inside || (seat.is_none() && self.vehicle_near(actor, v)))
+                    && self.vehicle_window(id, part).is_some_and(|(c, _)| c > 0)
+            }
             Control::Door { part, locked } => {
                 self.vehicle_door_index(id, part).is_some()
                     && (inside
                         || (seat.is_none()
                             && self.vehicle_near(actor, v)
-                            && (*locked || self.vehicle_easy_use())))
+                            && (*locked
+                                || self.vehicle_easy_use()
+                                || part
+                                    .strip_prefix("Door")
+                                    .and_then(|p| self.vehicle_window(id, &format!("Window{p}")))
+                                    .is_some_and(|(c, open)| c == 0 || open))))
             }
         }
     }
@@ -174,6 +211,35 @@ impl WorldState {
     ) -> Option<(i64, VehicleControl)> {
         let seat = self.vehicle_seat(actor);
         let (duration, id, control) = match action {
+            VehicleTimedAction::DoorOpen {
+                vehicle_id,
+                part,
+                open,
+            } => (
+                0,
+                *vehicle_id,
+                Control::DoorOpen {
+                    part: part.clone(),
+                    open: *open,
+                },
+            ),
+            VehicleTimedAction::WindowOpen {
+                vehicle_id,
+                part,
+                open,
+            } => (
+                1000,
+                *vehicle_id,
+                Control::WindowOpen {
+                    part: part.clone(),
+                    open: *open,
+                },
+            ),
+            VehicleTimedAction::SmashWindow { vehicle_id, part } => (
+                700,
+                *vehicle_id,
+                Control::SmashWindow { part: part.clone() },
+            ),
             VehicleTimedAction::StartEngine => {
                 let (vehicle_id, _) = seat?;
                 (0, vehicle_id, Control::Start)
@@ -218,17 +284,52 @@ impl WorldState {
         )
     }
 
+    pub(crate) fn damage_vehicle_window(
+        &mut self,
+        actor: OnlineId,
+        id: i16,
+        part: &str,
+        amount: i8,
+    ) -> Option<(i16, u16)> {
+        if !(1..=100).contains(&amount)
+            || !self.control_valid(actor, id, &Control::SmashWindow { part: part.into() })
+        {
+            return None;
+        }
+        let index = self.vehicle_window_index(id, part)?;
+        self.edit_vehicle(id, |v| {
+            let w = v.windows.entry(index).or_insert((v.condition as i8, false));
+            w.0 = w.0.saturating_sub(amount).max(0);
+        })?;
+        Some((id, WINDOWS))
+    }
+
     pub(crate) fn apply_vehicle_action(
         &mut self,
         actor: OnlineId,
         action: &VehicleControl,
     ) -> Option<(i16, u16)> {
         let VehicleControl { id, seat, control } = action;
-        if self.vehicle_seat(actor) != *seat || !self.control_valid(actor, *id, control) {
+        if self.vehicle_seat(actor) != *seat {
+            return None;
+        }
+        if !self.control_valid(actor, *id, control) {
+            if let Control::SmashWindow { part } = control
+                && self.vehicle_window(*id, part).is_some_and(|(c, _)| c == 0)
+            {
+                // Animation damageWindow may arrive before the already accepted
+                // timed action commits. Re-send the current window result.
+                return Some((*id, WINDOWS));
+            }
             return None;
         }
         let index = match control {
-            Control::Door { part, .. } => Some(self.vehicle_door_index(*id, part)?),
+            Control::Door { part, .. } | Control::DoorOpen { part, .. } => {
+                Some(self.vehicle_door_index(*id, part)?)
+            }
+            Control::WindowOpen { part, .. } | Control::SmashWindow { part } => {
+                Some(self.vehicle_window_index(*id, part)?)
+            }
             _ => None,
         };
         let mask = self.edit_vehicle(*id, |v| match control {
@@ -261,6 +362,28 @@ impl WorldState {
                     v.door_locks.insert(index, *locked);
                 }
                 DOORS
+            }
+            Control::DoorOpen { open, .. } => {
+                if let Some(i) = index {
+                    if *open {
+                        v.open_doors.insert(i);
+                    } else {
+                        v.open_doors.remove(&i);
+                    }
+                }
+                DOORS
+            }
+            Control::WindowOpen { open, .. } => {
+                if let Some(i) = index {
+                    v.windows.entry(i).or_insert((v.condition as i8, false)).1 = *open;
+                }
+                WINDOWS
+            }
+            Control::SmashWindow { .. } => {
+                if let Some(i) = index {
+                    v.windows.insert(i, (0, false));
+                }
+                WINDOWS
             }
             Control::Trunk(locked) => {
                 v.trunk_locked = *locked;
@@ -415,6 +538,8 @@ module Base {
         part HeadlightLeft {}
         part DoorFrontLeft {}
         part DoorFrontRight {}
+        part WindowFrontLeft {}
+        part WindowFrontRight {}
         part TrunkDoor {}
         part TruckBed {
             container { capacity = 50, }
@@ -437,6 +562,64 @@ module Base {
         assert!(world.spawn_player(ALICE, PeerId(1), "alice".into(), pos));
         assert!(world.spawn_player(BOB, PeerId(2), "bob".into(), pos));
         world
+    }
+
+    #[test]
+    fn stock_open_close_unlock_and_smash_allow_entering_locked_vehicle() {
+        let mut w = fixture();
+        let door = |open| VehicleTimedAction::DoorOpen {
+            vehicle_id: 0,
+            part: "DoorFrontLeft".into(),
+            open,
+        };
+        let action = w.plan_vehicle_action(ALICE, &door(true)).unwrap();
+        assert_eq!(action.0, 0);
+        assert_eq!(w.apply_vehicle_action(ALICE, &action.1), Some((0, DOORS)));
+        assert_eq!(w.vehicle_door_open(0, "DoorFrontLeft"), Some(true));
+        assert!(w.set_vehicle_seat(ALICE, 0, None, Some(0)));
+        let (_, action) = w.plan_vehicle_action(ALICE, &door(false)).unwrap();
+        assert_eq!(w.apply_vehicle_action(ALICE, &action), Some((0, DOORS)));
+        assert_eq!(w.vehicle_door_open(0, "DoorFrontLeft"), Some(false));
+        let (_, lock) = w
+            .plan_vehicle_action(
+                ALICE,
+                &VehicleTimedAction::LockDoors {
+                    vehicle_id: 0,
+                    locked: true,
+                },
+            )
+            .unwrap();
+        assert!(w.apply_vehicle_action(ALICE, &lock).is_some());
+        assert!(w.set_vehicle_seat(ALICE, 0, Some(0), None));
+        assert!(!w.set_vehicle_seat(BOB, 0, None, Some(0)));
+        let (_, smash) = w
+            .plan_vehicle_action(
+                BOB,
+                &VehicleTimedAction::SmashWindow {
+                    vehicle_id: 0,
+                    part: "WindowFrontLeft".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            w.damage_vehicle_window(BOB, 0, "WindowFrontLeft", 100),
+            Some((0, WINDOWS))
+        );
+        assert_eq!(w.apply_vehicle_action(BOB, &smash), Some((0, WINDOWS)));
+        assert_eq!(w.vehicle_window(0, "WindowFrontLeft"), Some((0, false)));
+        let (_, unlock) = w
+            .plan_vehicle_action(
+                BOB,
+                &VehicleTimedAction::DoorLock {
+                    vehicle_id: 0,
+                    part: "DoorFrontLeft".into(),
+                    locked: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(w.apply_vehicle_action(BOB, &unlock), Some((0, DOORS)));
+        assert!(w.set_vehicle_seat(BOB, 0, None, Some(0)));
+        assert!(w.damage_vehicle_window(ALICE, 0, "GasTank", 100).is_none());
     }
 
     #[test]

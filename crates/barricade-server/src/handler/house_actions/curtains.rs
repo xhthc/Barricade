@@ -16,6 +16,8 @@ enum Change {
     AddSheet(Sheet),
     Toggle(Sheet),
     RemoveSheet(Sheet),
+    ToggleNative(bool),
+    RemoveNative(bool),
     AddRope(Rope),
     RemoveRope(Rope),
 }
@@ -29,14 +31,28 @@ pub(super) struct CurtainPlan {
 impl CurtainPlan {
     pub(super) fn duration_ms(&self) -> i64 {
         match self.change {
-            Change::AddSheet(_) | Change::RemoveSheet(_) => 1000,
-            Change::Toggle(_) => 0,
+            Change::AddSheet(_) | Change::RemoveSheet(_) | Change::RemoveNative(_) => 1000,
+            Change::Toggle(_) | Change::ToggleNative(_) => 0,
             _ => 400,
         }
     }
     pub(super) fn materials(&self) -> &[ItemId] {
         &self.materials
     }
+}
+
+fn native_plan(request: &HouseActionKind, anchor: ObjectKey, open: bool) -> Option<CurtainPlan> {
+    let change = match request {
+        HouseActionKind::OpenCloseCurtain(_) => Change::ToggleNative(open),
+        HouseActionKind::RemoveSheet(_) => Change::RemoveNative(open),
+        _ => return None,
+    };
+    Some(CurtainPlan {
+        request: request.clone(),
+        anchor,
+        materials: Vec::new(),
+        change,
+    })
 }
 
 fn adjacent(world: &WorldState, actor: OnlineId, sq: SquareCoord) -> bool {
@@ -78,6 +94,31 @@ impl ProtocolHandler {
         Ok(out)
     }
 
+    pub(super) fn sync_curtain_state(
+        &self,
+        sessions: &SessionManager,
+        world: &mut WorldState,
+        actor: OnlineId,
+        target: HouseTarget,
+        desired: bool,
+    ) -> Result<Vec<ServerCommand>, ProtocolError> {
+        let mut out = Vec::new();
+        if let Some(plan) =
+            self.plan_curtain(world, actor, &HouseActionKind::OpenCloseCurtain(target))
+        {
+            let before = match plan.change {
+                Change::ToggleNative(open)
+                | Change::Toggle(Sheet::Window { open, .. })
+                | Change::Toggle(Sheet::Door { open, .. }) => Some(open),
+                _ => None,
+            };
+            if before.is_some_and(|open| open != desired) {
+                self.commit_curtain(sessions, world, actor, &plan, &mut out)?;
+            }
+        }
+        Ok(out)
+    }
+
     pub(super) fn plan_curtain(
         &self,
         world: &WorldState,
@@ -105,6 +146,13 @@ impl ProtocolHandler {
                     .base_object_index(target.square, u8::try_from(target.object_index).ok()?)?,
             },
         };
+        if dynamic.is_none()
+            && let Some(native) =
+                crate::chunks::native_curtains::native_curtain(self.chunks.as_ref(), anchor)
+            && let Some(open) = world.native_curtain_open(anchor, native.open)
+        {
+            return native_plan(request, anchor, open);
+        }
         let door = world
             .door_for_object(anchor.square, anchor.object_index)
             .and_then(|k| {
@@ -114,6 +162,42 @@ impl ProtocolHandler {
                     .map(|d| (k, *d))
             });
         let window = world.window_state(anchor);
+        if dynamic.is_none()
+            && let Some(win) = window
+            && let Some(native_key) = crate::chunks::native_curtains::window_curtain(
+                self.chunks.as_ref(),
+                |square| {
+                    world
+                        .native_square_count(square)
+                        .or_else(|| {
+                            self.chunks
+                                .load_chunk(square.chunk_coord())?
+                                .square_object_counts
+                                .get(&square)
+                                .copied()
+                        })
+                        .unwrap_or_default()
+                },
+                anchor.square,
+                win.north,
+            )
+            && let Some(native) =
+                crate::chunks::native_curtains::native_curtain(self.chunks.as_ref(), native_key)
+            && let Some(open) = world.native_curtain_open(native_key, native.open)
+        {
+            if !adjacent(world, actor, native_key.square) {
+                return None;
+            }
+            // An existing curtain prevents adding a second sheet to the same window.
+            if matches!(
+                request,
+                HouseActionKind::OpenCloseCurtain(_)
+                    | HouseActionKind::RemoveSheet(_)
+                    | HouseActionKind::AddSheet(_)
+            ) {
+                return native_plan(request, native_key, open);
+            }
+        }
         let opening = if window.is_none() && door.is_none() {
             self.chunks.rope_opening(anchor)
         } else {
@@ -291,7 +375,7 @@ impl ProtocolHandler {
         };
         let inv = ContainerKey::PlayerInventory(actor);
         let (kind, n) = match &plan.change {
-            Change::RemoveSheet(_) => ("Base.Sheet", 1),
+            Change::RemoveSheet(_) | Change::RemoveNative(_) => ("Base.Sheet", 1),
             Change::RemoveRope(rope) => (rope.material(), rope.levels),
             _ => ("", 0),
         };
@@ -479,6 +563,30 @@ impl ProtocolHandler {
                     }
                 }
                 world.change_curtains().sheets.remove(&key);
+            }
+            Change::ToggleNative(open) => {
+                let update = !open;
+                events.push((
+                    key.square,
+                    SyncIsoObject::Curtain {
+                        square: key.square,
+                        object_index: target.object_index,
+                        open: update,
+                    }
+                    .encode()?,
+                ));
+                world.set_native_curtain(key, Some(update));
+            }
+            Change::RemoveNative(_) => {
+                events.push((
+                    key.square,
+                    RemoveItemFromSquarePacket {
+                        square: key.square,
+                        object_index: target.object_index,
+                    }
+                    .encode()?,
+                ));
+                world.set_native_curtain(key, None);
             }
             Change::AddRope(rope) => {
                 // Distinct squares. Undo appends if any square exceeds the wire index range.

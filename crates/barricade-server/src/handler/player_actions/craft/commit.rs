@@ -52,7 +52,9 @@ impl ProtocolHandler {
         if !w.outputs_fit(p.actor, p.plan.outputs.len()) {
             return Ok(false);
         }
-        let thermal = inherited_thermal(w, &p.plan);
+        let Some(thermal) = inherited_thermal(w, &p.plan, self.items.catalog()) else {
+            return Ok(false);
+        };
         let mut produced = Vec::new();
         // Pre-encode all network effects before consuming any ingredient. Only the single engine
         // thread can mutate this world; ids and indices cannot change during commit.

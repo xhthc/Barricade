@@ -125,6 +125,41 @@ impl WorldState {
         )
     }
 
+    /// Vanilla LockedHouses frequencies (IsoDoor and IsoWindow): Never, ExtremelyRare,
+    /// Rare, Sometimes, Often, VeryOften.
+    pub(crate) fn locked_house_chance(&self) -> u8 {
+        match self.sandbox().and_then(|cfg| cfg.get_i32("LockedHouses")) {
+            Some(2) => 5,
+            Some(3) => 10,
+            Some(4) => 50,
+            Some(5) => 60,
+            Some(6) => 70,
+            _ => 0,
+        }
+    }
+    /// Only unmodified map state can acquire its initial building lock. A destroyed,
+    /// previously opened or player-modified entry is never relocked on a later stream.
+    pub(crate) fn seed_locked_house_entry(&mut self, key: ObjectKey) {
+        if let Some(door) = self
+            .door_for_object(key.square, key.object_index)
+            .and_then(|k| self.doors.get_mut(&k))
+        {
+            if door.revision == 0 && !door.is_open && !door.destroyed() {
+                door.is_locked = true;
+                door.revision = 1;
+                self.changed();
+            }
+        } else if let Some(window) = self.windows.get_mut(&key)
+            && window.revision == 0
+            && !window.is_open
+            && !window.destroyed
+        {
+            window.is_locked = true;
+            window.revision = 1;
+            self.changed();
+        }
+    }
+
     pub(crate) fn register_window(
         &mut self,
         key: ObjectKey,
@@ -220,7 +255,7 @@ impl WorldState {
             .windows
             .get_mut(&key)
             .ok_or(WorldError::InvalidSquare(key.square))?;
-        if win.perma_locked || win.destroyed {
+        if win.perma_locked || win.is_locked || win.destroyed {
             return Err(WorldError::InvalidSquare(key.square));
         }
         advance_revision(&mut win.revision)?;
@@ -302,7 +337,7 @@ impl WorldState {
             if glass_removed {
                 win.glass_removed = true;
             }
-        } else if !win.perma_locked {
+        } else if !win.perma_locked && !win.is_locked {
             win.is_open = open;
             win.is_locked = if open { false } else { locked };
         }
@@ -556,5 +591,4 @@ impl WorldState {
             notify_players: notify.into_iter().collect(),
         })
     }
-
 }

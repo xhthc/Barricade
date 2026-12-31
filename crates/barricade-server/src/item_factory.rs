@@ -25,6 +25,86 @@ pub struct ItemFactory {
     id_to_full_type: BTreeMap<i16, String>,
     dict_entries: Vec<WorldDictEntry>,
     next_dict_info_id: i16,
+    clothing_choices: BTreeMap<String, ClothingChoices>,
+}
+
+/// The stock clothing XML gives the legal texture counts and tint/hue policy. These are
+/// not yet available through the read-only formats public API (outfit assets are private).
+#[derive(Debug, Clone, Copy)]
+struct ClothingChoices {
+    base: u8,
+    texture: u8,
+    tint: bool,
+    hue: bool,
+}
+
+impl ClothingChoices {
+    fn from_xml(xml: &str) -> Self {
+        let count = |tag: &str| xml.matches(&format!("<{tag}>")).count().min(128) as u8;
+        Self {
+            base: count("m_BaseTextures"),
+            texture: count("textureChoices"),
+            tint: xml.contains("<m_AllowRandomTint>true</m_AllowRandomTint>"),
+            hue: xml.contains("<m_AllowRandomHue>true</m_AllowRandomHue>"),
+        }
+    }
+    fn resolve(self, id: i32) -> ([Option<u8>; 2], [u8; 3], f32) {
+        let hash = barricade_formats::loot::mix64(id as u64);
+        let select = |count, shift| {
+            if count == 0 {
+                None
+            } else {
+                Some(((hash >> shift) % u64::from(count)) as u8)
+            }
+        };
+        // Match native outfit tint's H [0,1), S [0,0.6), B [0.2,0.9) ranges.
+        let tint = if self.tint {
+            let unit = |shift: u32| ((hash >> shift) & 0xFFFFu64) as f32 / 65536.0;
+            let h = unit(0) * 6.0;
+            let s = unit(16) * 0.6;
+            let v = 0.2 + unit(32) * 0.7;
+            let f = h - h.floor();
+            let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
+            let rgb = match h as u32 {
+                0 => [v, t, p],
+                1 => [q, v, p],
+                2 => [p, v, t],
+                3 => [p, q, v],
+                4 => [t, p, v],
+                _ => [v, p, q],
+            };
+            rgb.map(|c| (c * 255.0).round() as u8)
+        } else {
+            [255; 3]
+        };
+        let hue = if self.hue {
+            ((hash >> 48) % 200) as f32 / 100.0 - 1.0
+        } else {
+            0.0
+        };
+        ([select(self.base, 0), select(self.texture, 16)], tint, hue)
+    }
+}
+
+/// Build 42 uses one model index for model/sprite and the matching IconsForTexture entry.
+/// Choose from the intersection of real script lists, once by immutable item identity.
+fn model_variant(def: &ItemDef, id: i32) -> Option<i32> {
+    let count = |key| {
+        def.property(key)
+            .map(|value| value.split(';').filter(|v| !v.trim().is_empty()).count())
+            .filter(|n| *n > 0)
+    };
+    let models = [
+        "WeaponSpritesByIndex",
+        "StaticModelsByIndex",
+        "WorldStaticModelsByIndex",
+    ]
+    .into_iter()
+    .filter_map(count)
+    .min()?;
+    let variants = count("IconsForTexture").map_or(models, |icons| icons.min(models));
+    let index = barricade_formats::loot::mix64(id as u64) % variants as u64;
+    i32::try_from(index).ok()
 }
 
 impl ItemFactory {
@@ -92,7 +172,31 @@ impl ItemFactory {
             id_to_full_type,
             dict_entries: entries.to_vec(),
             next_dict_info_id,
+            clothing_choices: BTreeMap::new(),
         })
+    }
+
+    /// Load only script-linked stock XML files. The generated item's immutable ID and these
+    /// bounded asset choices determine appearance on every transfer, including after reload.
+    pub(crate) fn load_clothing_choices(&mut self, game: &std::path::Path) -> std::io::Result<()> {
+        let root = game.join("media/clothing/clothingItems");
+        for (full_type, def) in self.catalog.iter() {
+            let Some(name) = def.property("ClothingItem").filter(|s| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            }) else {
+                continue;
+            };
+            let file = root.join(format!("{name}.xml"));
+            if !std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024) {
+                continue;
+            }
+            let xml = std::fs::read_to_string(file)?;
+            self.clothing_choices
+                .insert(full_type.to_owned(), ClothingChoices::from_xml(&xml));
+        }
+        Ok(())
     }
 
     /// Minimal built-in catalog used by headless tests when `game_dir == None`.
@@ -102,6 +206,7 @@ module Base {
     item Sheet { ItemType = base:normal, Weight = 1.0, Tags = base:isfirefuel;base:isfiretinder;base:sheet, }
     item SheetRope { ItemType = base:normal, Weight = 0.8, Tags = base:rope;base:isfirefuel;base:isfiretinder, }
     item Nails { ItemType = base:normal, Weight = 0.05, Tags = base:fishinghook;base:hasmetal, }
+    item Screwdriver { ItemType = base:weapon, Weight = 0.5, ConditionMax = 10, IconsForTexture = Screwdriver_Blue;Screwdriver, WeaponSpritesByIndex = Screwdriver;Screwdriver_Red, Tags = base:screwdriver;base:hasmetal, }
     item Plank { ItemType = base:weapon, Weight = 3.0, ConditionMax = 10, TreeDamage = 0, Tags = base:nomaintenancexp;base:isfirefuel;base:repairwithglue;base:repairwithtape, }
     item BlowTorch { ItemType = base:drainable, Weight = 1.0, Tags = base:blowtorch, UseDelta = 0.1, }
     item SheetMetal { ItemType = base:normal, Weight = 2.0, Tags = base:smeltablesteellarge;base:hasmetal, }
@@ -502,6 +607,10 @@ module Base {
             stats.use_delta
         };
 
+        let appearance = self
+            .clothing_choices
+            .get(&def.full_type)
+            .map(|choices| choices.resolve(item_id));
         Some(ItemWireSpec {
             remaining_uses: None,
             item_id,
@@ -560,8 +669,11 @@ module Base {
             learned_recipes: Vec::new(),
             body_location: stats.body_location,
             clothing_item: stats.clothing_item,
-            visual_tint: None,
-            visual_textures: [None; 2],
+            visual_tint: appearance.map(|(_, tint, _)| tint),
+            visual_textures: appearance.map_or([None; 2], |(textures, _, _)| textures),
+            visual_hue: appearance.map(|(_, _, hue)| hue),
+            appearance: Default::default(),
+            model_index: model_variant(def, item_id),
             alarm: Default::default(),
             key_id: -1,
             number_of_key: if stats.is_padlock { 2 } else { 0 },
@@ -809,9 +921,14 @@ module Base {
             return Ok(None);
         };
         if let Some(visual) = world.outfit_visual(record.id) {
-            spec.visual_tint = visual.tint;
-            spec.visual_textures = visual.textures;
+            if visual.tint.is_some() {
+                spec.visual_tint = visual.tint;
+            }
+            if visual.textures.iter().any(Option::is_some) {
+                spec.visual_textures = visual.textures;
+            }
         }
+        spec.appearance = world.item_appearance(record.id);
         spec.current_ammo = i32::from(world.ammo(record.id));
         if let Some(gun) = world.gun_state(record.id) {
             self.apply_weapon_state(&mut spec, gun)?;

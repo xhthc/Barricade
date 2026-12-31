@@ -44,6 +44,9 @@ impl ProtocolHandler {
             Ok(())
         };
 
+        if let Some(actor) = sessions.get(pending.peer) {
+            world.remember_worn(&actor.character);
+        }
         if !self.items.bags_fit(world, &pending.moves) {
             return reject(out);
         }
@@ -199,7 +202,7 @@ impl ProtocolHandler {
             }
         }
         if clothing_changed && let Some(actor) = sessions.get(pending.peer) {
-            let frame = Self::clothing_frame(actor)?;
+            let frame = Self::clothing_frame(actor, &actor.parts)?;
             for s in sessions
                 .in_world()
                 .filter(|s| super::player_relevant(world, s.online_id, pending.online_id))

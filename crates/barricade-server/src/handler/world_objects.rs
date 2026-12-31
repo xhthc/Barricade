@@ -21,6 +21,12 @@ impl ProtocolHandler {
         }
         match r.read_bytes_u16_be()? {
             b"vehicle" => return Ok(self.handle_vehicle_command(sessions, world, actor, r)?),
+            b"forageData" => {
+                return Ok(self.handle_forage_command(sessions, world, actor, "forageData", r)?);
+            }
+            b"foraging" => {
+                return Ok(self.handle_forage_command(sessions, world, actor, "foraging", r)?);
+            }
             b"object" if r.read_bytes_u16_be()? == b"openCloseCurtain" => {
                 return Ok(self.direct_curtain(sessions, world, actor, r)?);
             }
@@ -198,9 +204,23 @@ impl ProtocolHandler {
                 .encode()?;
                 (frame, notify)
             }
-            SyncIsoObject::Door(_)
-            | SyncIsoObject::Curtain { .. }
-            | SyncIsoObject::Generator { .. } => return Ok(Vec::new()),
+            SyncIsoObject::Curtain {
+                square,
+                object_index,
+                open,
+            } => {
+                return Ok(self.sync_curtain_state(
+                    sessions,
+                    world,
+                    actor,
+                    HouseTarget {
+                        square,
+                        object_index,
+                    },
+                    open,
+                )?);
+            }
+            SyncIsoObject::Door(_) | SyncIsoObject::Generator { .. } => return Ok(Vec::new()),
         };
 
         let mut out = Vec::new();

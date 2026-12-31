@@ -23,9 +23,13 @@ mod house_objects;
 include!("world/house/interactables.rs");
 #[path = "world/house/cooking.rs"]
 mod cooking;
+#[path = "simulation/foraging_ledger.rs"]
+pub(crate) mod forage_ledger;
 #[path = "simulation/clock_climate.rs"]
 pub(crate) mod life;
 mod loot_match;
+#[path = "simulation/population/mod.rs"]
+pub(crate) mod population;
 #[path = "simulation/vehicles.rs"]
 pub(crate) mod vehicle_authority;
 use loot_match::container_loot_seed;
@@ -485,6 +489,8 @@ pub struct WorldState {
     life: life::WorldLife,
     cooking: cooking::CookingState,
     fleet: vehicles::WorldVehicles,
+    zombie_population: population::ZombiePopulationDirector,
+    foraging: forage_ledger::ForageLedger,
     tick: ServerTick,
     world_revision: u64,
     next_item_id: u64,
@@ -509,6 +515,7 @@ pub struct WorldState {
     barricades: barricades::BarricadeStore,
     survival_items: BTreeMap<ItemId, survival::SurvivalItem>,
     outfit_items: BTreeMap<ItemId, outfit_items::OutfitVisual>,
+    item_appearances: BTreeMap<ItemId, barricade_protocol::packets::ItemAppearanceWire>,
     profiles: BTreeMap<String, PlayerProfile>,
     profile_names: Vec<String>,
     items: BTreeMap<ItemId, ItemRecord>,
@@ -525,6 +532,8 @@ impl Default for WorldState {
             life: Default::default(),
             cooking: Default::default(),
             fleet: Default::default(),
+            zombie_population: Default::default(),
+            foraging: Default::default(),
             tick: ServerTick(0),
             world_revision: 0,
             next_item_id: 1,
@@ -549,6 +558,7 @@ impl Default for WorldState {
             barricades: Default::default(),
             survival_items: BTreeMap::new(),
             outfit_items: BTreeMap::new(),
+            item_appearances: BTreeMap::new(),
             profiles: BTreeMap::new(),
             profile_names: Vec::new(),
             items: BTreeMap::new(),
@@ -578,28 +588,6 @@ fn advance_revision(revision: &mut u64) -> Result<(), WorldError> {
 impl WorldState {
     fn is_player_body(&self, id: i16) -> bool {
         self.corpse(id).is_some_and(|body| !body.was_zombie)
-    }
-
-    pub(crate) fn remember_worn(&mut self, character: &CharacterSnapshot) {
-        for (slot, (id, _)) in &character.worn_items {
-            if !self.items.contains_key(id) {
-                continue;
-            }
-            let visual = character.worn_visuals.get(id);
-            self.outfit_items.insert(
-                *id,
-                outfit_items::OutfitVisual {
-                    slot: slot.clone(),
-                    textures: visual.map_or([None; 2], |v| {
-                        [v.base_texture, v.texture_choice]
-                            .map(|n| u8::try_from(n).ok().filter(|n| *n <= 127))
-                    }),
-                    tint: visual.map(|v| {
-                        [v.tint[0], v.tint[1], v.tint[2]].map(|x| (255. * x).round() as u8)
-                    }),
-                },
-            );
-        }
     }
 
     pub(crate) fn with_seed(world_seed: u64) -> Self {
@@ -737,6 +725,7 @@ impl WorldState {
             .filter(|index| i32::from(*index) < base)
             .count() as i32
             + self.tree_removed_before(square, base)
+            + self.native_curtains_removed_before(square, base)
     }
 
     pub(crate) fn wire_object_index(&self, square: SquareCoord, base: u8) -> i16 {
@@ -1302,6 +1291,7 @@ impl WorldState {
         self.cooking.remove_item(item_id);
         self.survival_items.remove(&item_id);
         self.outfit_items.remove(&item_id);
+        self.item_appearances.remove(&item_id);
         self.changed();
         Ok(removed)
     }

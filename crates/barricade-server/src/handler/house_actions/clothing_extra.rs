@@ -180,7 +180,7 @@ impl ProtocolHandler {
             return Ok(false);
         };
         self.dress_replacement(&mut player, &mut ch, id, &swap)?;
-        let Ok(clothing) = full_set(owner, &player, &ch)?.encode() else {
+        let Ok(clothing) = full_set(owner, &player, &ch, Some(&s.parts))?.encode() else {
             return Ok(false);
         };
         let equip = if (s.character.primary_hand, s.character.secondary_hand)

@@ -12,6 +12,13 @@ pub struct CapabilityId(u8);
 
 impl CapabilityId {
     pub const LOGIN: Self = Self(1);
+    pub const TELEPORT_COORDS: Self = Self(10);
+    pub const MEDICAL: Self = Self(24);
+    pub const ADD_ITEM: Self = Self(33);
+    pub const HORDE: Self = Self(38);
+    pub const VEHICLES: Self = Self(83);
+    pub const CLIMATE: Self = Self(78);
+
     pub const TELEPORT_TO_PLAYER: Self = Self(9);
     pub const TELEPORT_OTHER: Self = Self(30);
     pub const KICK_USER: Self = Self(40);
@@ -20,6 +27,9 @@ impl CapabilityId {
     pub const CHANGE_ACCESS_LEVEL: Self = Self(50);
     pub const MODIFY_NETWORK_USERS: Self = Self(70);
     const COUNT: usize = 98;
+    pub fn all() -> Vec<Self> {
+        (0..Self::COUNT).map(|id| Self(id as u8)).collect()
+    }
 
     fn from_ordinal(value: u8) -> Result<Self, ProtocolError> {
         require(usize::from(value) < Self::COUNT, "capability ordinal")?;
@@ -252,9 +262,70 @@ impl PacketDecode for TeleportPacket {
     }
 }
 
+/// Stock 42.23 Cheats: connection-player i16 followed by count:i32 and u8 ordinals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlayerCheatsPacket {
+    pub player: i16,
+    pub flags: Vec<u8>,
+}
+impl PacketDecode for PlayerCheatsPacket {
+    fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
+        let mut r = PacketReader::new(payload);
+        let player = r.read_i16_be()?;
+        let n = r.read_u32_be()? as usize;
+        require((0..1024).contains(&player) && n <= 25, "cheat packet count")?;
+        let flags = r.read_bytes_exact(n)?.to_vec();
+        r.ensure_eof()?;
+        let v = Self { player, flags };
+        v.validate()?;
+        Ok(v)
+    }
+}
+impl super::PacketEncode for PlayerCheatsPacket {
+    fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
+        self.validate()?;
+        let mut w = PacketWriter::new();
+        w.write_i16_be(self.player);
+        w.write_u32_be(self.flags.len() as u32);
+        w.write_bytes(&self.flags);
+        Ok(frame(packet_id::CHEATS, w))
+    }
+}
+impl PlayerCheatsPacket {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        require(
+            (0..1024).contains(&self.player) && self.flags.len() <= 25,
+            "cheat player",
+        )?;
+        let mut seen = std::collections::BTreeSet::new();
+        require(
+            self.flags
+                .iter()
+                .all(|flag| *flag < 25 && seen.insert(*flag)),
+            "cheat flags",
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cheats_packet_stock_sized_ordinals() {
+        use crate::packets::PacketEncode;
+        let v = PlayerCheatsPacket {
+            player: 3,
+            flags: vec![0, 1, 15],
+        };
+        let bytes = b"\0\x03\0\0\0\x03\0\x01\x0f";
+        assert_eq!(PlayerCheatsPacket::decode(bytes).unwrap(), v);
+        assert_eq!(v.encode().unwrap().payload.as_ref(), bytes);
+        for n in 0..bytes.len() {
+            assert!(PlayerCheatsPacket::decode(&bytes[..n]).is_err());
+        }
+        assert!(PlayerCheatsPacket::decode(b"\0\x03\0\0\0\x02\0\0").is_err());
+    }
 
     #[test]
     fn stock_user_fixture_and_role_decoder_are_strict() {

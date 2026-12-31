@@ -82,13 +82,16 @@ fn command_permissions_are_the_intersection_of_packet_and_operation() {
         packet_id::TELEPORT_TO_HIM_USER_ACTION,
         &Operation::GoTo
     ));
-    for r in [
-        AccountRole::User,
-        AccountRole::Moderator,
-        AccountRole::Admin,
-    ] {
+    for r in [AccountRole::User, AccountRole::Moderator] {
         assert_eq!(wire_role(r).capabilities, capabilities(r));
     }
+    let admin = wire_role(AccountRole::Admin);
+    assert_eq!(admin.capabilities, Cap::all());
+    assert!(
+        capabilities(AccountRole::Admin)
+            .iter()
+            .all(|cap| admin.capabilities.contains(cap))
+    );
 }
 
 #[test]

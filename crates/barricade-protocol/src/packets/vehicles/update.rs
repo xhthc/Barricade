@@ -37,11 +37,17 @@ impl Default for VehiclePropertiesWire {
     }
 }
 impl VehiclePropertiesWire {
-    pub fn ignition(hotwired: bool, keys_in_ignition: bool, previously_entered: bool) -> Self {
+    pub fn ignition(
+        hotwired: bool,
+        keys_in_ignition: bool,
+        previously_entered: bool,
+        key: Option<Vec<u8>>,
+    ) -> Self {
         Self {
             hotwired,
             keys_in_ignition,
             previously_entered,
+            key,
             ..Self::default()
         }
     }
@@ -144,6 +150,8 @@ pub enum VehicleChange {
     Horn(bool),
     Properties(VehiclePropertiesWire),
     Doors(Vec<(u8, VehicleDoorWire)>),
+    Windows(Vec<(u8, (i8, bool))>),
+    RemovedItems(Vec<u8>),
     Content {
         index: u8,
         amount: f64,
@@ -169,6 +177,8 @@ pub struct VehicleUpdatePacket {
     pub content_amounts: Vec<(u8, f64)>,
     pub used_deltas: Vec<(u8, f32)>,
     pub doors: Vec<(u8, VehicleDoorWire)>,
+    pub windows: Vec<(u8, (i8, bool))>,
+    pub removed_items: Vec<u8>,
     pub auth: Option<VehicleAuth>,
     pub passengers: Option<Vec<i16>>,
     sound_flags: u8,
@@ -209,6 +219,10 @@ impl VehicleUpdatePacket {
                 VehicleChange::Properties(p) => v.properties = Some(p),
                 VehicleChange::Doors(doors) if doors.is_empty() => continue,
                 VehicleChange::Doors(doors) => v.doors.extend(doors),
+                VehicleChange::Windows(windows) if windows.is_empty() => continue,
+                VehicleChange::Windows(windows) => v.windows.extend(windows),
+                VehicleChange::RemovedItems(items) if items.is_empty() => continue,
+                VehicleChange::RemovedItems(items) => v.removed_items.extend(items),
                 VehicleChange::Content { index, amount } => v.content_amounts.push((index, amount)),
                 VehicleChange::Charge { index, fraction } => v.used_deltas.push((index, fraction)),
                 VehicleChange::Authority(a) => v.auth = Some(a),
@@ -232,6 +246,8 @@ impl VehicleUpdatePacket {
             content_amounts: Vec::new(),
             used_deltas: Vec::new(),
             doors: Vec::new(),
+            windows: Vec::new(),
+            removed_items: Vec::new(),
             auth: None,
             passengers: None,
             sound_flags: 0,
@@ -315,9 +331,33 @@ impl PacketEncode for VehicleUpdatePacket {
                 Ok(())
             })?;
         }
+        if !self.removed_items.is_empty() {
+            mask |= 0x80;
+            let mut seen = std::collections::BTreeSet::new();
+            for &index in &self.removed_items {
+                require(index < 255 && seen.insert(index), "vehicle removed part")?;
+                b.write_u8(index);
+                b.write_bool(false);
+            }
+            b.write_u8(0xff);
+        }
         if !self.doors.is_empty() {
             mask |= 0x200;
             write_parts(&mut b, &self.doors, write_door)?;
+        }
+        if !self.windows.is_empty() {
+            mask |= 0x100;
+            let mut seen = std::collections::BTreeSet::new();
+            for &(index, (condition, open)) in &self.windows {
+                require(
+                    index < 255 && seen.insert(index) && (0..=100).contains(&condition),
+                    "vehicle window delta",
+                )?;
+                b.write_u8(index);
+                b.write_i8(condition);
+                b.write_bool(open);
+            }
+            b.write_u8(0xff);
         }
         if let Some(auth) = self.auth {
             mask |= 0x2000;
@@ -343,7 +383,7 @@ impl VehicleScriptDecode for VehicleUpdatePacket {
         let mut v = Self::new(id, read_position(&mut r)?);
         let mask = r.read_u16_be()?;
         require(
-            mask != 0 && mask & !0x763e == 0,
+            mask != 0 && mask & !0x77be == 0,
             "unsupported vehicle update mask",
         )?;
         let mut b = read_frame(&mut r)?;
@@ -408,8 +448,37 @@ impl VehicleScriptDecode for VehicleUpdatePacket {
                 Ok(v)
             })?;
         }
+        if mask & 0x80 != 0 {
+            let mut seen = std::collections::BTreeSet::new();
+            loop {
+                let index = b.read_u8()?;
+                if index == 255 {
+                    break;
+                }
+                require(
+                    seen.insert(index) && !b.read_bool()?,
+                    "vehicle removed item",
+                )?;
+                v.removed_items.push(index);
+            }
+        }
         if mask & 0x200 != 0 {
             v.doors = read_parts(&mut b, read_door)?;
+        }
+        if mask & 0x100 != 0 {
+            let mut seen = std::collections::BTreeSet::new();
+            loop {
+                let index = b.read_u8()?;
+                if index == 255 {
+                    break;
+                }
+                let condition = b.read_i8()?;
+                require(
+                    seen.insert(index) && (0..=100).contains(&condition),
+                    "vehicle window delta",
+                )?;
+                v.windows.push((index, (condition, b.read_bool()?)));
+            }
         }
         if mask & 0x2000 != 0 {
             v.auth = Some(VehicleAuth::read(&mut b)?);
