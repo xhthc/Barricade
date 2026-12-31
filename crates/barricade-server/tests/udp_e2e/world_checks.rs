@@ -73,6 +73,8 @@ async fn reply(client: &mut Client, want: PacketId) -> GamePacketFrame {
                 matches!(
                     frame.id,
                     ZOMBIE_LIST
+                        | SYNC_CLOCK
+                        | CLIMATE_MANAGER
                         | ZOMBIE_SYNCHRONIZATION_RELIABLE
                         | ZOMBIE_SYNCHRONIZATION_UNRELIABLE
                         | PLAYER_STATS

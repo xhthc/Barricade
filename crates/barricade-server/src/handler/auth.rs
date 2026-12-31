@@ -13,6 +13,7 @@ impl ProtocolHandler {
     fn send_window(
         &mut self,
         session: &mut PeerSession,
+        world: &WorldState,
         section: DataSection,
         start: usize,
         out: &mut Vec<ServerCommand>,
@@ -26,15 +27,7 @@ impl ProtocolHandler {
         if start + 1 < windows.len() {
             self.pending_data.insert(peer, (section, start + 1));
         } else if section == DataSection::ConnectionDetails {
-            out.push(game(
-                peer,
-                GameTimePacket {
-                    fast_forward: false,
-                    time_of_day: 9.0,
-                    nights_survived: 0,
-                }
-                .encode()?,
-            ));
+            out.push(game(peer, world.clock_packet().encode()?));
         } else if section == DataSection::PlayerVisited {
             session.loading = LoadingStage::PreSpawn;
         } else {
@@ -46,6 +39,7 @@ impl ProtocolHandler {
     fn finish_login(
         &mut self,
         sessions: &mut SessionManager,
+        world: &WorldState,
         peer: PeerId,
         name: String,
         proof: Admission,
@@ -77,11 +71,15 @@ impl ProtocolHandler {
             .cloned()
             .map(|frame| game(peer, frame))
             .collect();
-        self.send_window(session, DataSection::ConnectionDetails, 0, &mut out)?;
+        self.send_window(session, world, DataSection::ConnectionDetails, 0, &mut out)?;
         Ok(out)
     }
 
-    pub(super) fn poll_logins(&mut self, sessions: &mut SessionManager) -> Vec<ServerCommand> {
+    pub(super) fn poll_logins(
+        &mut self,
+        sessions: &mut SessionManager,
+        world: &WorldState,
+    ) -> Vec<ServerCommand> {
         let mut out = Vec::new();
         for CompletedLogin {
             peer,
@@ -100,7 +98,7 @@ impl ProtocolHandler {
             }) {
                 continue;
             }
-            match self.finish_login(sessions, peer, name, admission) {
+            match self.finish_login(sessions, world, peer, name, admission) {
                 Ok(commands) => out.extend(commands),
                 Err(error) => {
                     if let Some(session) = sessions.get_mut(peer) {
@@ -134,7 +132,7 @@ impl ProtocolHandler {
             let mut out = Vec::new();
             if frame.id == REQUEST_DATA && WorldDataRequest::decode(body)?.is_window_ack(section) {
                 self.pending_data.remove(&peer);
-                self.send_window(session, section, offset, &mut out)?;
+                self.send_window(session, world, section, offset, &mut out)?;
             }
             return Ok(out);
         }
@@ -171,7 +169,7 @@ impl ProtocolHandler {
                     .prepare(&self.auth_policy, &name, login.password)
                     .map_err(|why| DispatchError::AccessDenied(why.into()))?;
                 return match attempt {
-                    Attempt::Ready(proof) => self.finish_login(sessions, peer, name, proof),
+                    Attempt::Ready(proof) => self.finish_login(sessions, world, peer, name, proof),
                     Attempt::Verify(work) => {
                         self.login_jobs
                             .submit(peer, generation, name, work)
@@ -218,15 +216,17 @@ impl ProtocolHandler {
                         return Err(DispatchError::Denied("unsupported saved character version"));
                     }
                     session.character.clone_from(saved);
-                    let stats = session.player_stats_packet();
+                    let mut stats = session.player_stats_packet();
                     let mut player =
                         CreatePlayerResponse::decode_saved(slot, &saved.character_blob, &stats)
                             .map_err(|_| DispatchError::Denied("invalid saved character"))?;
                     if !player.display_name.eq_ignore_ascii_case(name) {
                         return Err(DispatchError::Denied("saved character account mismatch"));
                     }
+                    player.restore_moodles(&mut stats);
                     let pos = profile.last_pos;
                     self.clothing_rules.reconcile_legacy(&mut player, saved)?;
+                    player.resolve_starter_alarms(|id| self.items.is_alarm_watch(id))?;
                     player.bind_session(online_id, pos)?;
                     if !saved.dead {
                         session.parts = player.body_state()?;
@@ -301,7 +301,7 @@ impl ProtocolHandler {
                         return Err(invalid().into());
                     }
                     let mut replies = Vec::new();
-                    self.send_window(session, section, 0, &mut replies)?;
+                    self.send_window(session, world, section, 0, &mut replies)?;
                     debug!(peer_id = peer.0, ?section, "sent requested data");
                     return Ok(replies);
                 }
@@ -327,11 +327,11 @@ impl ProtocolHandler {
                     |name| self.items.registry_id(name),
                 )?;
                 player.resolve_worn(|id| self.items.worn_metadata(id))?;
+                player.resolve_starter_alarms(|id| self.items.is_alarm_watch(id))?;
                 let result = vec![
                     game(peer, player.encode()?),
-                    game(peer, ServerMapPacket::initial(player.slot, pos).encode()?),
                     game(peer, MetaDataPacket.encode()?),
-                    game(peer, ClimateManagerPacket::default().encode()?),
+                    game(peer, world.climate_packet().encode()?),
                 ];
                 info!(
                     peer_id = peer.0,
@@ -372,13 +372,11 @@ impl ProtocolHandler {
                 out.push(game(peer, PlayerRolePacket { online_id, role }.encode()?));
                 out.push(game(
                     peer,
-                    ServerMapPacket {
-                        chunk_grid_width: connect.chunk_grid_width,
-                        ..ServerMapPacket::initial(connect.slot, pos)
-                    }
-                    .encode()?,
+                    ServerMapPacket::for_grid(connect.slot, pos, connect.chunk_grid_width)?
+                        .encode()?,
                 ));
-                out.push(game(peer, ClimateManagerPacket::default().encode()?));
+                out.push(game(peer, world.climate_packet().encode()?));
+                out.push(game(peer, world.clock_packet().encode()?));
                 out.push(game(peer, MetaDataPacket.encode()?));
                 let mut newcomer =
                     ConnectedPlayerPacket::remote(online_id, pos, &username, player)?;

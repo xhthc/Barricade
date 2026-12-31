@@ -4,10 +4,11 @@ use barricade_core::{OnlineId, SquareCoord, WorldPos};
 use bytes::Bytes;
 
 use super::chunks::{LuaTable, read_table, write_table};
-use super::{MAX_ITEM_BLOB_BYTES, WireRole, frame, packet_id, require};
+use super::{AlarmClockState, MAX_ITEM_BLOB_BYTES, WireRole, frame, packet_id, require};
 
 mod medical_body;
 use medical_body::read_body_part;
+mod starter_watches;
 mod stats;
 use crate::codec::check_limit;
 use crate::{GamePacketFrame, PacketReader, PacketWriter, ProtocolError};
@@ -441,6 +442,7 @@ pub enum SpawnItemKind {
     Clothing {
         visual: Box<ItemVisual>,
         last_update: f32,
+        alarm: Option<AlarmClockState>,
     },
     IdentityCard {
         name: String,
@@ -492,9 +494,13 @@ impl SpawnItem {
                     "clothing flags",
                 )?;
                 let [last_update] = read_floats(&mut item)?;
+                let alarm = (item.remaining() != 0)
+                    .then(|| AlarmClockState::read(&mut item))
+                    .transpose()?;
                 SpawnItemKind::Clothing {
                     visual,
                     last_update,
+                    alarm,
                 }
             }
             0x40 => {
@@ -556,6 +562,7 @@ impl SpawnItem {
             SpawnItemKind::Clothing {
                 visual,
                 last_update,
+                alarm,
             } => {
                 item.write_u8(0x48); // ItemVisual and extended item flags
                 visual.write(&mut item)?;
@@ -563,6 +570,9 @@ impl SpawnItem {
                 item.write_i32_be(0);
                 item.write_u8(0x10);
                 floats(&mut item, &[*last_update])?;
+                if let Some(state) = alarm {
+                    state.write(&mut item)?;
+                }
             }
             SpawnItemKind::IdentityCard { name, .. } | SpawnItemKind::KeyRing { name, .. } => {
                 item.write_u8(0x40);
@@ -637,6 +647,7 @@ pub struct CreatePlayerResponse {
     pub traits: Vec<String>,
     // Keep validated variable-length records intact across checkpoints.
     body_parts: Bytes,
+    retained_moodles: Box<PlayerStatsPacket>,
     xp: Bytes,
     pub worn: Vec<(String, u16)>,
     // korsai-ignore[field-leak]: decoded wire packet DTO field with no invariant tying it to private body_parts/xp blobs
@@ -772,6 +783,7 @@ impl CreatePlayerResponse {
                 kind: SpawnItemKind::Clothing {
                     visual: Box::new(visual),
                     last_update: 0.0,
+                    alarm: None,
                 },
             });
             worn.push((item.body_location.clone(), index as u16));
@@ -784,6 +796,7 @@ impl CreatePlayerResponse {
             inventory,
             traits: request.traits.clone(),
             body_parts: fresh_body_parts(),
+            retained_moodles: Box::new(fresh_stats()),
             xp: starting_xp()?,
             worn,
             display_name: username.into(),
@@ -978,9 +991,8 @@ impl CreatePlayerResponse {
         for _ in 0..count(r.read_u16_be()?.into())? {
             inventory.push(SpawnItem::read(&mut r)?);
         }
-        let mut expected = PacketWriter::new();
-        write_stats(&mut expected, stats)?;
-        match_fresh(&mut r, expected)?;
+        let mut retained_moodles = fresh_stats();
+        medical_body::read_stats_overlay(&mut r, payload, stats, &mut retained_moodles)?;
         let start = r.position();
         for _ in 0..17 {
             read_body_part(&mut r)?;
@@ -990,9 +1002,7 @@ impl CreatePlayerResponse {
                 .get(start..r.position())
                 .ok_or(ProtocolError::InvalidField("body parts"))?,
         );
-        let mut main = PacketWriter::new();
-        write_main_and_thermo(&mut main, stats)?;
-        match_fresh(&mut r, main)?;
+        medical_body::read_main_overlay(&mut r, payload, stats, &mut retained_moodles)?;
         let n = r.read_u32_be()? as usize;
         let traits = read_strings(&mut r, n)?;
         let xp = read_xp(&mut r, payload)?;
@@ -1021,6 +1031,7 @@ impl CreatePlayerResponse {
             inventory,
             traits,
             body_parts,
+            retained_moodles: Box::new(retained_moodles),
             xp,
             worn,
             display_name,
@@ -1368,314 +1379,35 @@ impl PlayerConnectRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct LocalPlayerClock {
-    pub slot: u8,
-    pub multiplier: f32,
-    pub nights_survived: i32,
-    pub target_zombies: i32,
-    pub previous_time: f32,
-    pub time_of_day: f32,
-    pub date: [i32; 3],
-    pub mod_data: Option<LuaTable>,
-}
+mod connected;
+pub use connected::{
+    ConnectedAttachment, ConnectedPlayerKind, ConnectedPlayerPacket, LocalPlayerClock,
+    PlayerAppearance,
+};
 
-impl LocalPlayerClock {
-    fn read(r: &mut PacketReader<'_>, slot: u8) -> Result<Self, ProtocolError> {
-        require(slot < 4, "local player slot")?;
-        let [multiplier] = read_floats(r)?;
-        let nights_survived = r.read_i32_be()?;
-        let target_zombies = r.read_i32_be()?;
-        let [previous_time, time_of_day] = read_floats(r)?;
-        let date = [r.read_i32_be()?, r.read_i32_be()?, r.read_i32_be()?];
-        require(r.read_bytes_exact(12)? == [0; 12], "legacy clock fields")?;
-        let mod_data = r.read_bool()?.then(|| read_table(r, 0)).transpose()?;
-        Ok(Self {
-            slot,
-            multiplier,
-            nights_survived,
-            target_zombies,
-            previous_time,
-            time_of_day,
-            date,
-            mod_data,
-        })
-    }
+mod server_map;
 
-    fn write(&self, w: &mut PacketWriter) -> Result<(), ProtocolError> {
-        require(self.slot < 4, "local player slot")?;
-        floats(w, &[self.multiplier])?;
-        w.write_i32_be(self.nights_survived);
-        w.write_i32_be(self.target_zombies);
-        floats(w, &[self.previous_time, self.time_of_day])?;
-        for n in self.date {
-            w.write_i32_be(n);
-        }
-        w.write_bytes(&[0; 12]);
-        w.write_bool(self.mod_data.is_some());
-        if let Some(table) = &self.mod_data {
-            write_table(w, table, 0)?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct PlayerAppearance {
-    pub descriptor: SurvivorDesc,
-    pub visual: HumanVisual,
-    pub items: Vec<ItemVisual>,
-    pub traits: Vec<String>,
-    xp: Bytes,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum ConnectedPlayerKind {
-    Local(LocalPlayerClock),
-    Remote(Box<PlayerAppearance>),
-}
-
-/// ConnectedPacket.write stores remote attachment models, types and instance IDs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConnectedAttachment {
-    pub location: String,
-    pub full_type: String,
-    pub item_id: i32,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ConnectedPlayerPacket {
-    pub kind: ConnectedPlayerKind,
-    pub online_id: OnlineId,
-    pub bare_hands_id: i32,
-    pub role: WireRole,
-    pub pos: WorldPos,
-    pub username: String,
-    pub display_name: String,
-    pub chat_color: [f32; 3],
-    pub attachments: Vec<ConnectedAttachment>,
-    pub levels: [i32; 3],
-}
-
-impl ConnectedPlayerPacket {
-    pub fn local(slot: u8, online_id: OnlineId, pos: WorldPos, username: &str) -> Self {
-        Self {
-            kind: ConnectedPlayerKind::Local(LocalPlayerClock {
-                slot,
-                multiplier: 1.0,
-                nights_survived: 0,
-                target_zombies: 750,
-                previous_time: 9.0,
-                time_of_day: 9.0,
-                date: [8, 6, 1993],
-                mod_data: Some(Vec::new()),
-            }),
-            online_id,
-            role: WireRole::user(),
-            bare_hands_id: STARTER_ITEM_BASE.saturating_add(i32::from(online_id.0) * 128),
-            pos,
-            username: username.into(),
-            display_name: username.into(),
-            chat_color: [1.0; 3],
-            attachments: Vec::new(),
-            levels: [0; 3],
-        }
-    }
-
-    /// Remote joins carry the indexed worn visuals in place of local save state.
-    pub fn remote(
-        online_id: OnlineId,
-        pos: WorldPos,
-        username: &str,
-        player: &CreatePlayerResponse,
-    ) -> Result<Self, ProtocolError> {
-        Ok(Self {
-            kind: ConnectedPlayerKind::Remote(Box::new(player.remote_appearance()?)),
-            ..Self::local(player.slot, online_id, pos, username)
-        })
-    }
-
-    pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
-        require(self.online_id.0 >= 0, "online id")?;
-        let mut w = PacketWriter::new();
-        if let ConnectedPlayerKind::Local(clock) = &self.kind {
-            w.write_i16_be(-1);
-            w.write_u8(clock.slot);
-        }
-        w.write_i16_be(self.online_id.0);
-        if let ConnectedPlayerKind::Local(clock) = &self.kind {
-            clock.write(&mut w)?;
-        }
-        w.write_i32_be(self.bare_hands_id);
-        write_pos(&mut w, self.pos)?;
-        write_text(&mut w, &self.username)?;
-        if let ConnectedPlayerKind::Remote(appearance) = &self.kind {
-            appearance.descriptor.write(&mut w)?;
-            appearance.visual.write(&mut w)?;
-            w.write_u16_be(count(appearance.items.len())?.into());
-            for item in &appearance.items {
-                item.write(&mut w)?;
-            }
-        }
-        w.write_bytes(&[1, 1]); // Safety enabled, last value
-        w.write_bytes(&[0; 12]); // Safety timers and empty cheat list
-        self.role.write(&mut w)?;
-        w.write_u32_be(0); // Extra flags
-        if let ConnectedPlayerKind::Remote(appearance) = &self.kind {
-            write_strings(&mut w, &appearance.traits)?;
-            w.write_bytes(&appearance.xp);
-        }
-        write_text(&mut w, "")?;
-        floats(&mut w, &[1.0; 3])?;
-        w.write_f64_be(0.0);
-        w.write_i32_be(0);
-        write_text(&mut w, &self.display_name)?;
-        floats(&mut w, &self.chat_color)?;
-        w.write_bytes(&[1, 0, 1]);
-        w.write_i32_be(i32::from(count(self.attachments.len())?));
-        for attachment in &self.attachments {
-            require(
-                attachment.item_id > 0
-                    && !attachment.location.is_empty()
-                    && !attachment.full_type.is_empty(),
-                "connected attachment",
-            )?;
-            write_text(&mut w, &attachment.location)?;
-            write_text(&mut w, &attachment.full_type)?;
-            w.write_i32_be(attachment.item_id);
-        }
-        for level in self.levels {
-            w.write_i32_be(level);
-        }
-        check_limit("ConnectedPlayer", w.len(), 65536)?;
-        Ok(frame(packet_id::CONNECTED_PLAYER, w))
-    }
-}
-
-impl super::PacketDecode for ConnectedPlayerPacket {
-    fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
-        check_limit("ConnectedPlayer", payload.len(), 65536)?;
-        let mut r = PacketReader::new(payload);
-        let id = r.read_i16_be()?;
-        let (online_id, clock) = if id == -1 {
-            let slot = r.read_u8()?;
-            let id = r.read_i16_be()?;
-            (OnlineId(id), Some(LocalPlayerClock::read(&mut r, slot)?))
-        } else {
-            (OnlineId(id), None)
-        };
-        require(online_id.0 >= 0, "online id")?;
-        let bare_hands_id = r.read_i32_be()?;
-        let pos = read_pos(&mut r)?;
-        let username = text(&mut r)?;
-        let mut kind = if let Some(clock) = clock {
-            ConnectedPlayerKind::Local(clock)
-        } else {
-            let descriptor = SurvivorDesc::read(&mut r)?;
-            let visual = HumanVisual::read(&mut r)?;
-            let mut items = Vec::new();
-            for _ in 0..count(r.read_u16_be()?.into())? {
-                items.push(ItemVisual::read(&mut r)?);
-            }
-            ConnectedPlayerKind::Remote(Box::new(PlayerAppearance {
-                descriptor,
-                visual,
-                items,
-                traits: Vec::new(),
-                xp: Bytes::new(),
-            }))
-        };
-        require(
-            r.read_bytes_exact(2)? == [1, 1] && r.read_bytes_exact(12)? == [0; 12],
-            "initial safety",
-        )?;
-        let role = WireRole::read(&mut r)?;
-        require(r.read_u32_be()? == 0, "extra info flags")?;
-        if let ConnectedPlayerKind::Remote(appearance) = &mut kind {
-            let n = r.read_u32_be()? as usize;
-            appearance.traits = read_strings(&mut r, n)?;
-            appearance.xp = read_xp(&mut r, payload)?;
-        }
-        require(
-            text(&mut r)?.is_empty() && read_floats::<3>(&mut r)? == [1.0; 3],
-            "initial player tag",
-        )?;
-        require(
-            r.read_u64_be()? == 0 && r.read_i32_be()? == 0,
-            "initial lifetime",
-        )?;
-        let display_name = text(&mut r)?;
-        let chat_color = read_floats(&mut r)?;
-        require(
-            r.read_bytes_exact(3)? == [1, 0, 1],
-            "initial player settings",
-        )?;
-        let mut attachments = Vec::new();
-        for _ in 0..count(r.read_u32_be()? as usize)? {
-            let location = text(&mut r)?;
-            let full_type = text(&mut r)?;
-            let item_id = r.read_i32_be()?;
-            require(
-                item_id > 0 && !location.is_empty() && !full_type.is_empty(),
-                "connected attachment",
-            )?;
-            attachments.push(ConnectedAttachment {
-                location,
-                full_type,
-                item_id,
-            });
-        }
-        let levels = [r.read_i32_be()?, r.read_i32_be()?, r.read_i32_be()?];
-        r.ensure_eof()?;
-        Ok(Self {
-            kind,
-            online_id,
-            bare_hands_id,
-            role,
-            pos,
-            username,
-            display_name,
-            chat_color,
-            attachments,
-            levels,
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerMapPacket {
     pub slot: u8,
     pub x: i32,
     pub y: i32,
     pub chunk_grid_width: u8,
-    pub loaded: [bool; 9],
+    /// Row-major flags for 64-square server cells, not 8-square terrain chunks.
+    pub loaded: Vec<bool>,
 }
 
 impl ServerMapPacket {
-    pub fn initial(slot: u8, pos: WorldPos) -> Self {
-        Self {
-            slot,
-            x: pos.x.floor() as i32,
-            y: pos.y.floor() as i32,
-            chunk_grid_width: 13,
-            loaded: [true; 9],
-        }
-    }
-
     pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
         let mut r = PacketReader::new(payload);
         let slot = r.read_u8()?;
         let x = r.read_i32_be()?;
         let y = r.read_i32_be()?;
         let chunk_grid_width = r.read_u8()?;
-        require(
-            slot < 4 && (12..=20).contains(&chunk_grid_width),
-            "ServerMap header",
-        )?;
-        let mut loaded = [false; 9];
-        for b in &mut loaded {
-            *b = r.read_bool()?;
-        }
+        Self::check_header(slot, chunk_grid_width)?;
+        let loaded = (0..Self::flag_count(chunk_grid_width))
+            .map(|_| r.read_bool())
+            .collect::<Result<Vec<_>, _>>()?;
         require(r.read_u32_be()? == 0, "corrupt chunk count")?;
         r.ensure_eof()?;
         Ok(Self {
@@ -1685,23 +1417,6 @@ impl ServerMapPacket {
             chunk_grid_width,
             loaded,
         })
-    }
-
-    pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
-        require(
-            self.slot < 4 && (12..=20).contains(&self.chunk_grid_width),
-            "ServerMap slot",
-        )?;
-        let mut w = PacketWriter::new();
-        w.write_u8(self.slot);
-        w.write_i32_be(self.x);
-        w.write_i32_be(self.y);
-        w.write_u8(self.chunk_grid_width);
-        for b in self.loaded {
-            w.write_bool(b);
-        }
-        w.write_u32_be(0); // No corrupt chunks
-        Ok(frame(packet_id::SERVER_MAP, w))
     }
 }
 
@@ -1723,83 +1438,7 @@ impl MetaDataPacket {
     }
 }
 
-/// Subtype zero, initial variables without an active weather period.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ClimateManagerPacket {
-    pub variables: [f32; 13],
-    pub colors: [[f32; 4]; 4],
-    pub snow: bool,
-    pub air_snow_wind: [f32; 6],
-    pub daily_fog: bool,
-    pub fog_strength: f32,
-    pub winter_sprites: bool,
-}
-
-impl Default for ClimateManagerPacket {
-    fn default() -> Self {
-        Self {
-            // Clear morning, ambient/daylight 0.85 and view distance 42.
-            variables: [
-                0.04, 0.35, 0.0, 0.0, 12.0, 0.0, 0.2, 0.0, 0.25, 0.85, 42.0, 0.85, 0.55,
-            ],
-            colors: [
-                [0.58, 0.08, 0.14, 0.2],
-                [0.4, 0.44, 0.49, 0.56],
-                [0.9, 0.9, 0.95, 1.0],
-                [0.9, 0.9, 0.95, 1.0],
-            ],
-            snow: false,
-            air_snow_wind: [0.0, 0.0, 0.0, 0.0, 0.0, 0.2],
-            daily_fog: false,
-            fog_strength: 0.0,
-            winter_sprites: false,
-        }
-    }
-}
-
-impl ClimateManagerPacket {
-    pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
-        let mut r = PacketReader::new(payload);
-        require(r.read_u8()? == 0, "climate subtype")?;
-        let variables = read_floats(&mut r)?;
-        let mut colors = [[0.0; 4]; 4];
-        for color in &mut colors {
-            *color = read_floats(&mut r)?;
-        }
-        let snow = r.read_bool()?;
-        let air_snow_wind = read_floats(&mut r)?;
-        let daily_fog = r.read_bool()?;
-        let [fog_strength] = read_floats(&mut r)?;
-        let winter_sprites = r.read_bool()?;
-        require(!r.read_bool()?, "active weather period")?;
-        r.ensure_eof()?;
-        Ok(Self {
-            variables,
-            colors,
-            snow,
-            air_snow_wind,
-            daily_fog,
-            fog_strength,
-            winter_sprites,
-        })
-    }
-
-    pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
-        let mut w = PacketWriter::with_capacity(149);
-        w.write_u8(0);
-        floats(&mut w, &self.variables)?;
-        for color in &self.colors {
-            floats(&mut w, color)?;
-        }
-        w.write_bool(self.snow);
-        floats(&mut w, &self.air_snow_wind)?;
-        w.write_bool(self.daily_fog);
-        floats(&mut w, &[self.fog_strength])?;
-        w.write_bool(self.winter_sprites);
-        w.write_bool(false);
-        Ok(frame(packet_id::CLIMATE_MANAGER, w))
-    }
-}
+include!("climate.rs");
 
 #[cfg(test)]
 mod tests;

@@ -178,6 +178,21 @@ impl SyncItemFieldsPacket {
         )
     }
     pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
+        self.encode_fluid_type(None)
+    }
+    /// A known pure petrol container uses FluidType 2; never project it as drinking water.
+    pub fn encode_petrol(
+        &self,
+        capacity: f32,
+        amount: f32,
+    ) -> Result<GamePacketFrame, ProtocolError> {
+        require(self.fluid.is_none(), "multiple item fluids")?;
+        self.encode_fluid_type(Some((capacity, amount)))
+    }
+    fn encode_fluid_type(
+        &self,
+        petrol: Option<(f32, f32)>,
+    ) -> Result<GamePacketFrame, ProtocolError> {
         self.check()?;
         let mut w = PacketWriter::new();
         w.write_i16_be(self.player_id);
@@ -221,8 +236,22 @@ impl SyncItemFieldsPacket {
         w.write_i32_be(self.attached_slot);
         string(&mut w, &self.attached_slot_type)?;
         string(&mut w, &self.attached_to_model)?;
-        w.write_bool(self.fluid.is_some());
-        if let Some(f) = self.fluid {
+        w.write_bool(self.fluid.is_some() || petrol.is_some());
+        if let Some((capacity, amount)) = petrol {
+            require(
+                capacity.is_finite() && capacity > 0.0 && (0.0..=capacity).contains(&amount),
+                "petrol amount",
+            )?;
+            w.write_u16_be(64 | u16::from(capacity != 1.0) | if amount > 0.0 { 6 } else { 0 });
+            if capacity != 1.0 {
+                w.write_f32_be(capacity);
+            }
+            if amount > 0.0 {
+                w.write_u8(1);
+                w.write_u8(2);
+                w.write_f32_be(amount);
+            }
+        } else if let Some(f) = self.fluid {
             f.write(&mut w)?
         }
         if let Some(v) = self.sharpness {

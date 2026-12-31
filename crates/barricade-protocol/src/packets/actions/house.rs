@@ -7,6 +7,19 @@ use super::{
 
 pub type HouseTarget = NetObjectRef;
 
+impl NetObjectRef {
+    pub(super) fn write_action_target(self, w: &mut PacketWriter) -> Result<(), ProtocolError> {
+        validate_target(self.square, self.object_index)?;
+        w.write_u8(7);
+        w.write_bool(true);
+        w.write_i16_be(self.object_index);
+        w.write_i32_be(self.square.x);
+        w.write_i32_be(self.square.y);
+        w.write_i8(self.square.z);
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HouseItem {
     pub container: ContainerId,
@@ -43,6 +56,11 @@ pub enum HouseActionKind {
         target: HouseTarget,
         water_tainted: Option<bool>,
     },
+    WashDressing {
+        sink: HouseTarget,
+        item: HouseItem,
+        no_soap: bool,
+    },
     DrinkFromBottle {
         item: HouseItem,
         uses: u32,
@@ -53,7 +71,7 @@ pub enum HouseActionKind {
     },
 }
 
-const CTORS: [&str; 13] = [
+const CTORS: [&str; 14] = [
     "ISOpenCloseCurtain",
     "ISAddSheetAction",
     "ISRemoveSheetAction",
@@ -67,6 +85,7 @@ const CTORS: [&str; 13] = [
     "ISTakeWaterAction",
     "ISDrinkFromBottle",
     "ISRestAction",
+    "ISWashClothing",
 ];
 pub(super) fn known(name: &str) -> bool {
     CTORS.contains(&name)
@@ -142,6 +161,23 @@ pub(super) fn parse(
             },
             4,
         ),
+        "ISWashClothing" => {
+            // Non-clothing dressing: dirt is zero and bloodLevel is a fraction; both
+            // values imply the stock minimum duration (100 ticks), even without soap.
+            require(
+                matches!(field("bloodAmount")?, ArgVal::Float(v) if (0.0..=1.0).contains(v))
+                    && matches!(field("dirtAmount")?, ArgVal::Float(v) if *v == 0.0),
+                "dressing soil",
+            )?;
+            (
+                K::WashDressing {
+                    sink: target("sink")?,
+                    item: item()?,
+                    no_soap: flag("noSoap")?.ok_or_else(err)?,
+                },
+                6,
+            )
+        }
         "ISDrinkFromBottle" => {
             let ArgVal::Float(n) = field("uses")? else {
                 return Err(err());
@@ -175,6 +211,7 @@ enum Value<'a> {
     Item(&'a HouseItem),
     Flag(Option<bool>),
     Number(u32),
+    Zero,
     Nil,
 }
 impl HouseAction {
@@ -226,6 +263,20 @@ impl HouseAction {
                 11,
                 vec![("item", Item(item)), ("uses", Value::Number(*uses))],
             ),
+            K::WashDressing {
+                sink,
+                item,
+                no_soap,
+            } => (
+                13,
+                vec![
+                    ("sink", Target(*sink)),
+                    ("item", Item(item)),
+                    ("bloodAmount", Value::Zero),
+                    ("dirtAmount", Value::Zero),
+                    ("noSoap", Flag(Some(*no_soap))),
+                ],
+            ),
             K::Rest {
                 target,
                 use_animations,
@@ -254,20 +305,16 @@ impl HouseAction {
             w.write_u8(1);
             w.write_pz_string_i16(k)?;
             match v {
-                Target(t) => {
-                    validate_target(t.square, t.object_index)?;
-                    w.write_u8(7);
-                    w.write_bool(true);
-                    w.write_i16_be(t.object_index);
-                    w.write_i32_be(t.square.x);
-                    w.write_i32_be(t.square.y);
-                    w.write_i8(t.square.z);
-                }
+                Target(t) => t.write_action_target(w)?,
                 Flag(Some(b)) => {
                     w.write_u8(5);
                     w.write_bool(b);
                 }
                 Flag(None) | Value::Nil => w.write_u8(27),
+                Value::Zero => {
+                    w.write_u8(2);
+                    w.write_f64_be(0.0);
+                }
                 Value::Number(n) => {
                     require(n > 0, "bottle uses")?;
                     w.write_u8(2);

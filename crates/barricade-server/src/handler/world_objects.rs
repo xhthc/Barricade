@@ -197,7 +197,9 @@ impl ProtocolHandler {
                 .encode()?;
                 (frame, notify)
             }
-            SyncIsoObject::Door(_) | SyncIsoObject::Curtain { .. } => return Ok(Vec::new()),
+            SyncIsoObject::Door(_)
+            | SyncIsoObject::Curtain { .. }
+            | SyncIsoObject::Generator { .. } => return Ok(Vec::new()),
         };
 
         let mut out = Vec::new();

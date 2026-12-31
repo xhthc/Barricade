@@ -1,6 +1,10 @@
 use std::collections::HashSet;
+#[path = "corpse_views.rs"]
+mod corpse_views;
 #[path = "combat_sounds.rs"]
 mod sounds;
+pub(super) use corpse_views::CorpseViews;
+use corpse_views::saved_body_frame;
 
 use barricade_core::{ChunkCoord, OnlineId, PeerId, SquareCoord, WorldPos};
 use barricade_protocol::packet_id::*;
@@ -34,7 +38,7 @@ fn base_key(world: &WorldState, object: Thumpable) -> Option<ObjectKey> {
     Some(key)
 }
 
-fn broadcast(
+pub(super) fn broadcast(
     sessions: &SessionManager,
     world: &WorldState,
     square: SquareCoord,
@@ -152,36 +156,41 @@ impl ProtocolHandler {
         for s in sessions.iter_mut().filter(|s| {
             s.state == crate::session::SessionState::InWorld
                 && !s.character.dead
-                && s.next_bleed_ms.is_some_and(|due| now >= due)
+                && s.next_bleed_ms
+                    .map_or(now >= s.next_body_ms, |due| now >= due)
         }) {
+            s.next_body_ms = now.saturating_add(1000);
+            let before_stats = s.player_stats_packet();
+            if s.next_bleed_ms.is_none()
+                && before_stats.stats[12] <= 0.0
+                && before_stats.pain_reduction <= 0.0
+                && s.character.survival.effects.pain_time() <= 0.0
+                && !s.parts.iter().any(BodyPartState::needs_wound_tick)
+            {
+                continue;
+            }
             let before = s.parts.clone();
             if let Ok(death) = combat::bleed(world, s, now) {
                 for (i, (prior, p)) in before.iter().zip(&s.parts).enumerate() {
-                    if prior.bleeding && !p.bleeding {
-                        wounds.push((s.online_id, p.sync(s.online_id, i as u8)?));
-                    } else {
-                        let mut mask = 0;
-                        if p.stitch_time != prior.stitch_time {
-                            mask |= 1 << 20;
-                        }
-                        if p.bandage_life != prior.bandage_life {
-                            mask |= 1 << 11;
-                        }
-                        if p.bleeding_time != prior.bleeding_time && p.bandaged {
-                            mask |= 1 << 17;
-                        }
-                        if p.wound_infection_level != prior.wound_infection_level
-                            || p.alcohol_level != prior.alcohol_level
-                        {
-                            mask |= (1 << 15) | (1 << 16) | (1 << 21);
-                        }
-                        if mask != 0 {
-                            wounds
-                                .push((s.online_id, p.sync_treatment(s.online_id, i as u8, mask)?));
-                        }
+                    let mask = p.wound_tick_mask(prior);
+                    if mask != 0 {
+                        wounds.push((s.online_id, p.sync_treatment(s.online_id, i as u8, mask)?));
                     }
                 }
-                updates.push((s.online_id, death));
+                if death.is_some()
+                    || before
+                        .iter()
+                        .zip(&s.parts)
+                        .any(|(a, b)| a.health != b.health)
+                {
+                    updates.push((s.online_id, death));
+                }
+                let after_stats = s.player_stats_packet();
+                if before_stats.stats[12] != after_stats.stats[12]
+                    || before_stats.pain_reduction != after_stats.pain_reduction
+                {
+                    out.push(game(s.peer_id, after_stats.encode()?));
+                }
             }
         }
         for (victim, wound) in wounds {
@@ -205,11 +214,16 @@ impl ProtocolHandler {
         world: &WorldState,
         visible: impl Fn(ChunkCoord) -> bool,
     ) -> Result<(), DispatchError> {
+        let mut added = Vec::new();
         for body in world.corpse_slots().flatten() {
             let ContainerKey::DeadBody { square, .. } = body.key() else {
                 continue;
             };
-            if !visible(square.chunk_coord()) {
+            let square = square.chunk_coord();
+            if body.static_moving_index < 0
+                || !visible(square)
+                || self.corpse_views.contains(peer, square, body.body_id)
+            {
                 continue;
             }
             if out.len() >= 4096 {
@@ -220,20 +234,14 @@ impl ProtocolHandler {
             } else {
                 CharacterId::Player(body.former_online_id)
             };
-            let (death, inventory, _) =
+            let (death, inventory, tile) =
                 self.death(world, body.body_id, victim, CharacterId::Unknown)?;
-            let mut packet = AddCorpseToMapPacket::from_death(&death, square)?;
-            if body.was_zombie {
-                packet.outfit_id = body.pose.outfit_id;
-                packet.female = body.pose.outfit_id < 0;
-                // IsoDirections.safeFromAngle maps radians to N,NW,W,SW,S,SE,E,NE.
-                let angle = (body.pose.angle + std::f32::consts::PI)
-                    .rem_euclid(std::f32::consts::TAU)
-                    - std::f32::consts::PI;
-                packet.direction = (6 - (8.5 + angle / std::f32::consts::FRAC_PI_4) as i32) & 7;
-            }
-            packet.container = Some((i32::from(body.body_id), inventory));
-            out.push(game(peer, packet.encode()?));
+            let frame = saved_body_frame(&death, inventory, tile, body.pose.outfit_id)?;
+            out.push(game(peer, frame));
+            added.push((square, body.body_id));
+        }
+        for (square, id) in added {
+            self.corpse_views.mark(peer, square, id);
         }
         Ok(())
     }
@@ -437,14 +445,10 @@ impl ProtocolHandler {
                     return Ok(out);
                 };
                 if shot.player_ref != 0
-                    || world.ammo(id) != 0
-                    || !world.get_item(id).is_some_and(|item| {
-                        item.location == ContainerKey::PlayerInventory(actor)
-                            && self
-                                .items
-                                .typed_stats(&item.full_type)
-                                .is_some_and(|s| s.max_ammo > 0 || s.clip_size > 0)
-                    })
+                    || !world
+                        .get_item(id)
+                        .is_some_and(|item| item.location == ContainerKey::PlayerInventory(actor))
+                    || !combat::is_empty_firearm(&self.items, world, id)
                 {
                     return Ok(out);
                 }
@@ -603,11 +607,15 @@ impl ProtocolHandler {
         packet.player_ref = actor.0;
         let relay = packet.encode()?;
         let gunshot = attack.sound(world, &self.items);
+        let fields = attack.weapon_update(world, &self.items)?;
         if !sessions
             .get_mut(peer)
             .is_some_and(|s| attack.commit(world, s))
         {
             return Ok(out);
+        }
+        if let Some(fields) = fields {
+            out.push(game(peer, fields));
         }
         if let Some((square, radius, volume)) = gunshot {
             let sound = sounds::sound(square, CharacterId::Player(actor.0), radius, volume);
@@ -643,15 +651,46 @@ impl ProtocolHandler {
             let body_id = world
                 .create_corpse(pos, id.0, pose)
                 .map_err(|_| ProtocolError::InvalidField("corpse capacity"))?;
-            self.populate_body(world, body_id, pose.outfit_id)?;
-            let (death, inventory, _) =
+            if let Some(source) = z.player_body {
+                world.drop_carried_body(source, body_id);
+            } else {
+                self.populate_body(world, body_id, pose.outfit_id)?;
+            }
+            let (death, inventory, square) =
                 self.death(world, body_id, CharacterId::Zombie(id.0), killer)?;
+            let zombie = ZombieDeathPacket { death, inventory };
+            let animated = zombie.encode()?;
+            let mut placed = None;
             if let Some(zombies) = &mut self.zombies {
-                zombies.broadcast_death(
-                    id,
-                    ZombieDeathPacket { death, inventory }.encode()?,
-                    &mut out,
-                );
+                for s in sessions.in_world() {
+                    let known = zombies.retire_from_view(s.peer_id, id);
+                    if !world
+                        .subscribers_for_chunk(square.chunk_coord())
+                        .is_some_and(|ids| ids.contains(&s.online_id))
+                    {
+                        continue;
+                    }
+                    // DeadZombiePacket requires a live character. A late observer receives
+                    // the persistent body instead. Never append both for one subscription.
+                    let frame = if known {
+                        &animated
+                    } else {
+                        if placed.is_none() {
+                            placed = Some(saved_body_frame(
+                                &zombie.death,
+                                zombie.inventory.clone(),
+                                square,
+                                pose.outfit_id,
+                            )?);
+                        }
+                        placed
+                            .as_ref()
+                            .ok_or(ProtocolError::InvalidField("corpse replay"))?
+                    };
+                    out.push(game(s.peer_id, frame.clone()));
+                    self.corpse_views
+                        .mark(s.peer_id, square.chunk_coord(), body_id);
+                }
             }
         }
         for (target, victim, damage) in players {
@@ -721,7 +760,7 @@ impl ProtocolHandler {
             killer,
             angle: body.pose.angle,
             fall_on_front: body.pose.fall_on_front,
-            reanimate_time: -1.0,
+            reanimate_time: world.reanimate_time(body_id),
             index,
         };
         let mut inventory = CorpseInventory::default();
@@ -730,9 +769,7 @@ impl ProtocolHandler {
         }
         for item in world.container_items(body.key()) {
             if let Some(wire) = self.items.encode_wire_item(item, world)? {
-                if body.was_zombie
-                    && let Some(v) = world.outfit_visual(item.id)
-                {
+                if let Some(v) = world.outfit_visual(item.id) {
                     let ix = i16::try_from(inventory.items.len())
                         .map_err(|_| ProtocolError::InvalidField("corpse worn index"))?;
                     inventory.worn.push((v.slot.clone(), ix));
@@ -743,7 +780,7 @@ impl ProtocolHandler {
         Ok((death, inventory, square))
     }
 
-    fn player_damage(
+    pub(super) fn player_damage(
         &self,
         sessions: &SessionManager,
         world: &WorldState,
@@ -772,13 +809,14 @@ impl ProtocolHandler {
         if let Some(body) = body {
             let (death, inventory, square) =
                 self.death(world, body, CharacterId::Player(victim.0), killer)?;
-            broadcast(
-                sessions,
-                world,
-                square,
-                PlayerDeathPacket { death, inventory }.encode()?,
-                out,
-            );
+            let packet = PlayerDeathPacket { death, inventory }.encode()?;
+            if let Some(ids) = world.subscribers_for_chunk(square.chunk_coord()) {
+                for viewer in sessions.in_world().filter(|s| ids.contains(&s.online_id)) {
+                    out.push(game(viewer.peer_id, packet.clone()));
+                    self.corpse_views
+                        .mark(viewer.peer_id, square.chunk_coord(), body);
+                }
+            }
         }
         Ok(())
     }

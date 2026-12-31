@@ -4,7 +4,7 @@
 //! script definitions into [`ItemWireSpec`] and encode blobs for `0x007D`
 //! (`AddInventoryItemToContainer`).
 
-use super::{ItemVisual, MAX_ITEM_BLOB_BYTES, chunks::read_table, require};
+use super::{AlarmClockState, ItemVisual, MAX_ITEM_BLOB_BYTES, chunks::read_table, require};
 use crate::codec::check_limit;
 use crate::{PacketReader, PacketWriter, ProtocolError};
 
@@ -131,6 +131,35 @@ pub struct MapSymbolSpec {
     pub kind: MapSymbolKind,
 }
 
+/// Non-default food state shared by stored item saves and live item stats.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FoodThermal {
+    pub heat: f32,
+    pub cooking_time: f32,
+    pub cooked: bool,
+    pub burnt: bool,
+}
+impl Default for FoodThermal {
+    fn default() -> Self {
+        Self {
+            heat: 1.0,
+            cooking_time: 0.0,
+            cooked: false,
+            burnt: false,
+        }
+    }
+}
+impl FoodThermal {
+    pub fn valid(self) -> bool {
+        (0.0..=10.0).contains(&self.heat)
+            && (0.0..=1_000_000.0).contains(&self.cooking_time)
+            && !(self.cooked && self.burnt)
+    }
+}
+
+mod hand_fields;
+pub use hand_fields::WeaponWireState;
+
 /// Pure-data specification for serializing any Build `42.23.0` `InventoryItem`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemWireSpec {
@@ -150,6 +179,7 @@ pub struct ItemWireSpec {
     /// Drainable / `WeaponPart` per-use delta (default `0.03125` -> 32 uses).
     pub use_delta: f32,
     // Food fields
+    pub thermal: FoodThermal,
     pub food_age: f32,
     /// Server-side `lastAged` hours; defaults to `-1.0` so `Food.load` initializes to current world age.
     pub food_last_aged: f32,
@@ -185,6 +215,7 @@ pub struct ItemWireSpec {
     pub min_angle: f32,
     pub max_angle: f32,
     pub fire_mode: Option<String>,
+    pub weapon_state: WeaponWireState,
     pub cyclic_rate_multiplier: f32,
     pub min_sight_range: f32,
     pub max_sight_range: f32,
@@ -205,6 +236,8 @@ pub struct ItemWireSpec {
     pub visual_tint: Option<[u8; 3]>,
     /// Optional base texture and texture choice indices in the B42 ItemVisual.
     pub visual_textures: [Option<u8>; 2],
+    /// v253 alarm time and ringing state for clocks and watches.
+    pub alarm: AlarmClockState,
     // Key fields
     pub key_id: i32,
     pub number_of_key: u8,
@@ -238,6 +271,7 @@ impl Default for ItemWireSpec {
             current_ammo: 0,
             remaining_uses: None,
             use_delta: DEFAULT_USE_DELTA,
+            thermal: FoodThermal::default(),
             food_age: 0.0,
             food_last_aged: -1.0,
             hunger_change: 0.0,
@@ -271,6 +305,7 @@ impl Default for ItemWireSpec {
             min_angle: 0.5,
             max_angle: 1.0,
             fire_mode: None,
+            weapon_state: Default::default(),
             cyclic_rate_multiplier: 0.0,
             min_sight_range: 2.0,
             max_sight_range: 6.0,
@@ -284,6 +319,7 @@ impl Default for ItemWireSpec {
             clothing_item: None,
             visual_tint: None,
             visual_textures: [None; 2],
+            alarm: AlarmClockState::default(),
             key_id: -1,
             number_of_key: 0,
             world_sprite: None,
@@ -412,10 +448,10 @@ pub fn encode_inventory_item(spec: &ItemWireSpec) -> Result<Vec<u8>, ProtocolErr
         WireItemClass::Literature => write_literature_trailer(&mut w, spec)?,
         WireItemClass::Container => write_container_trailer(&mut w, spec)?,
         WireItemClass::Key => write_key_trailer(&mut w, spec),
-        WireItemClass::AlarmClock => write_alarm_clock_trailer(&mut w),
+        WireItemClass::AlarmClock => spec.alarm.write(&mut w)?,
         WireItemClass::AlarmClockClothing => {
             write_clothing_trailer(&mut w);
-            write_alarm_clock_trailer(&mut w);
+            spec.alarm.write(&mut w)?;
         }
         WireItemClass::Moveable => write_moveable_trailer(&mut w, spec)?,
         WireItemClass::Radio => write_radio_trailer(&mut w, spec)?,
@@ -715,7 +751,7 @@ fn write_weapon_trailer(w: &mut PacketWriter, spec: &ItemWireSpec) -> Result<(),
     }
 
     let fire_mode = spec.fire_mode.as_deref().filter(|s| !s.is_empty());
-    let mut weapon_bh = 0u32;
+    let mut weapon_bh = spec.weapon_state.header()?;
     if spec.max_range != 1.0 {
         weapon_bh |= 0x0000_0001;
     }
@@ -793,6 +829,7 @@ fn write_weapon_trailer(w: &mut PacketWriter, spec: &ItemWireSpec) -> Result<(),
     if weapon_bh & 0x0000_0200 != 0 {
         w.write_f32_be(spec.min_angle);
     }
+    spec.weapon_state.write_parts(w)?;
     if let Some(mode) = fire_mode {
         w.write_pz_string_i16(mode)?;
     }
@@ -845,7 +882,12 @@ fn write_food_trailer(w: &mut PacketWriter, spec: &ItemWireSpec) -> Result<(), P
         || spec.lipids != 0.0
         || spec.carbohydrates != 0.0;
 
-    let mut food_bh2: u32 = 0;
+    let t = spec.thermal;
+    require(t.valid(), "food temperature")?;
+    let mut food_bh2 = u32::from(t.heat != 1.0)
+        | (u32::from(t.cooking_time != 0.0) << 2)
+        | (u32::from(t.cooked) << 3)
+        | (u32::from(t.burnt) << 4);
     if spec.is_cookable {
         food_bh2 |= 0x0000_0020;
     }
@@ -924,6 +966,12 @@ fn write_food_trailer(w: &mut PacketWriter, spec: &ItemWireSpec) -> Result<(), P
 
     if food_bh2 != 0 {
         w.write_u32_be(food_bh2);
+        if t.heat != 1.0 {
+            w.write_f32_be(t.heat);
+        }
+        if t.cooking_time != 0.0 {
+            w.write_f32_be(t.cooking_time);
+        }
         if food_bh2 & 0x0000_0200 != 0 {
             w.write_i8(
                 spec.poison_power
@@ -1040,14 +1088,6 @@ fn write_container_trailer(w: &mut PacketWriter, spec: &ItemWireSpec) -> Result<
 fn write_key_trailer(w: &mut PacketWriter, spec: &ItemWireSpec) {
     w.write_i32_be(spec.key_id);
     w.write_u8(spec.number_of_key);
-}
-
-fn write_alarm_clock_trailer(w: &mut PacketWriter) {
-    w.write_i32_be(-1); // alarm_hour
-    w.write_i32_be(-1); // alarm_min
-    w.write_u8(0); // alarm_set
-    w.write_f32_be(-1.0); // ring_since
-    w.write_i32_be(-1); // force_dont_ring
 }
 
 fn write_moveable_trailer(w: &mut PacketWriter, spec: &ItemWireSpec) -> Result<(), ProtocolError> {
@@ -1220,5 +1260,4 @@ fn write_map_trailer(w: &mut PacketWriter, spec: &ItemWireSpec) -> Result<(), Pr
 }
 
 #[cfg(test)]
-#[path = "item_codec/tests.rs"]
 mod tests;

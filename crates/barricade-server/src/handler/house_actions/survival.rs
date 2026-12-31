@@ -50,7 +50,6 @@ struct SurvivalRules<'a> {
     items: &'a crate::item_factory::ItemFactory,
     chunks: &'a dyn crate::chunks::ChunkProvider,
     day_seconds: u32,
-    tick_rate_hz: u32,
     minutes_per_page: f32,
 }
 
@@ -60,7 +59,6 @@ impl ProtocolHandler {
             items: &self.items,
             chunks: self.chunks.as_ref(),
             day_seconds: self.day_seconds,
-            tick_rate_hz: self.tick_rate_hz,
             minutes_per_page: self.minutes_per_page,
         }
     }
@@ -132,6 +130,13 @@ impl SurvivalPlan {
                 (time as u64, time as u64, 0.0, Some(r.id))
             }
 
+            HouseActionKind::WashDressing { sink, item, .. }
+                if h.tap_available(world, actor, *sink) =>
+            {
+                let r = owned(world, actor, item)?;
+                h.clean_dressing(r)?;
+                (2000, 2000, 0.0, Some(r.id))
+            }
             HouseActionKind::ReadBook(item) => {
                 let r = owned(world, actor, item)?;
                 let def = h.items.catalog().get(&r.full_type)?;
@@ -279,6 +284,55 @@ impl SurvivalAction {
                     return Ok(SurvivalTick::Done);
                 }
                 Ok(self.next_tick(100))
+            }
+            HouseActionKind::WashDressing { sink, item, .. } => {
+                if player.pos != self.start || !h.tap_available(world, actor, sink) {
+                    return Ok(SurvivalTick::Reject);
+                }
+                let Some((id, kind)) =
+                    owned(world, actor, &item).and_then(|r| h.clean_dressing(r).map(|k| (r.id, k)))
+                else {
+                    return Ok(SurvivalTick::Reject);
+                };
+                let inv = ContainerKey::PlayerInventory(actor);
+                let container = ContainerId::PlayerInventory(actor.0);
+                let deleted = SyncItemDeletePacket {
+                    container: container.clone(),
+                    item_ids: vec![item.item_id],
+                }
+                .encode()?;
+                let Ok(clean) = world.mint_item(&kind, h.items.default_condition(&kind), inv)
+                else {
+                    return Ok(SurvivalTick::Reject);
+                };
+                let result = (|| {
+                    let r = world
+                        .get_item(clean)
+                        .ok_or(ProtocolError::InvalidField("clean dressing"))?;
+                    let wire = h
+                        .items
+                        .encode_wire_item(r, world)?
+                        .ok_or(ProtocolError::InvalidField("clean dressing"))?;
+                    AddInventoryItemToContainerPacket {
+                        container: Some(container),
+                        items: vec![wire],
+                    }
+                    .encode()
+                })();
+                let added = match result {
+                    Ok(added) if world.delete_item(id, inv, actor).is_ok() => added,
+                    failure => {
+                        world
+                            .delete_item(clean, inv, actor)
+                            .map_err(|_| ProtocolError::InvalidField("dressing rollback"))?;
+                        failure?;
+                        return Ok(SurvivalTick::Reject);
+                    }
+                };
+                s.character.detach_item(id);
+                out.push(game(peer, deleted));
+                out.push(game(peer, added));
+                Ok(SurvivalTick::Done)
             }
             HouseActionKind::DrinkFromBottle { item, .. } => {
                 let Some(r) = owned(world, actor, &item) else {
@@ -525,20 +579,28 @@ impl SurvivalRules<'_> {
         })
     }
 
+    fn clean_dressing(&self, r: &ItemRecord) -> Option<String> {
+        if !matches!(
+            r.full_type.as_ref(),
+            "Base.BandageDirty"
+                | "Base.DenimStripsDirty"
+                | "Base.LeatherStripsDirty"
+                | "Base.RippedSheetsDirty"
+        ) {
+            return None;
+        }
+        let clean = self
+            .items
+            .catalog()
+            .get(&r.full_type)?
+            .property("ItemAfterCleaning")?;
+        self.items.is_mintable(clean).then(|| clean.to_owned())
+    }
     fn tap_available(&self, world: &WorldState, actor: OnlineId, target: HouseTarget) -> bool {
-        let days = world.sandbox_f32("WaterShutModifier").map(|v| v as i32);
-        // isUnmovedPipedWaterSource checks world age strictly below WaterShutModifier.
-        // Unknown/expired supply is not a renewable tap; untracked residual tank water is not served.
-        days.is_some_and(|d| {
-            d > 0
-                && world.tick().0
-                    < (d as u64)
-                        .saturating_mul(u64::from(self.day_seconds))
-                        .saturating_mul(u64::from(self.tick_rate_hz))
-        }) && self.fixture(world, actor, target, Fixture::Tap)
+        world.water_grid_available() && self.fixture(world, actor, target, Fixture::Tap)
     }
 }
-fn bottle(world: &WorldState, r: &ItemRecord) -> Option<(f32, f32)> {
+pub(crate) fn bottle(world: &WorldState, r: &ItemRecord) -> Option<(f32, f32)> {
     let (cap, initial) = plain_bottle(&r.full_type)?;
     let amount = world
         .survival_item(r.id)
@@ -547,7 +609,7 @@ fn bottle(world: &WorldState, r: &ItemRecord) -> Option<(f32, f32)> {
     (amount <= cap).then_some((cap, amount))
 }
 
-fn water_frame(
+pub(crate) fn water_frame(
     actor: OnlineId,
     r: &ItemRecord,
     capacity: f32,

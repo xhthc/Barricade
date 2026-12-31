@@ -10,6 +10,9 @@ use crate::world::{
 };
 use crate::zombies::ZombieEntity;
 
+#[path = "body_damage.rs"]
+mod body_damage;
+pub(crate) use body_damage::accept_landing;
 #[path = "combat_armor.rs"]
 mod armor;
 
@@ -40,6 +43,75 @@ fn live_pos(session: &PeerSession, world: &WorldState) -> Option<WorldPos> {
         .then_some(player.pos)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct FiringCycle {
+    chamber: bool,
+    needs_rack: bool,
+    detachable_mag: bool,
+    cost: u16,
+}
+
+impl FiringCycle {
+    fn for_item(
+        def: &barricade_formats::ItemDef,
+        stats: &barricade_formats::ItemTypedStats,
+    ) -> Option<Self> {
+        let yes = |key| {
+            def.property(key)
+                .is_some_and(|s| s.eq_ignore_ascii_case("true"))
+        };
+        if stats.class != ItemClass::Weapon
+            || !(stats.max_ammo > 0 || stats.clip_size > 0 || yes("IsAimedFirearm"))
+        {
+            return None;
+        }
+        Some(Self {
+            // The curated offline catalog has no ammunition metadata; its old
+            // counter is the complete supply rather than a separate magazine.
+            chamber: def
+                .property("HaveChamber")
+                .map_or(stats.ammo_type.is_some(), |s| {
+                    s.eq_ignore_ascii_case("true")
+                }),
+            needs_rack: yes("RackAfterShoot"),
+            detachable_mag: stats.magazine_type.is_some(),
+            cost: def
+                .property("AmmoPerShoot")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(1)
+                .max(1),
+        })
+    }
+
+    /// The stock count excludes the chamber. A manual action stays empty
+    /// until the next rack; an automatic one feeds only from an available supply.
+    fn after_shot(self, world: &WorldState, id: ItemId) -> Option<(u16, bool)> {
+        let gun = world.gun_state(id);
+        if gun.is_some_and(|g| g.jammed) {
+            return None;
+        }
+        let rounds = world.ammo(id);
+        if !self.chamber {
+            return Some((rounds.checked_sub(self.cost)?, false));
+        }
+        if !gun.is_some_and(|g| g.chamber) {
+            return None;
+        }
+        let feed = !self.needs_rack
+            && (!self.detachable_mag || gun.is_some_and(|g| g.clip))
+            && rounds >= self.cost;
+        Some((if feed { rounds - self.cost } else { rounds }, feed))
+    }
+}
+
+pub(crate) fn is_empty_firearm(items: &ItemFactory, world: &WorldState, id: ItemId) -> bool {
+    world
+        .get_item(id)
+        .and_then(|r| items.catalog().get(&r.full_type))
+        .and_then(|def| FiringCycle::for_item(def, &def.typed_stats()))
+        .is_some_and(|cycle| cycle.after_shot(world, id).is_none())
+}
+
 /// Prepare once per discharge, validate each target, then commit only if the batch was accepted.
 #[derive(Debug)]
 pub(crate) struct Attack {
@@ -50,6 +122,7 @@ pub(crate) struct Attack {
     max_range: f32,
     door_damage: i32,
     interval_ms: u64,
+    cycle: Option<FiringCycle>,
     now_ms: u64,
     safety: bool,
     pub damage: f32,
@@ -77,6 +150,7 @@ impl Attack {
             max_range: 1.0,
             door_damage: 2,
             interval_ms: MELEE_MS,
+            cycle: None,
             now_ms,
             safety: session.safety_enabled,
             damage: 0.1,
@@ -99,12 +173,8 @@ impl Attack {
             if let Some(raw) = def.property("DoorDamage") {
                 attack.door_damage = raw.parse::<i32>().ok()?.saturating_mul(2);
             }
-            if stats.max_ammo > 0
-                || stats.clip_size > 0
-                || def
-                    .property("IsAimedFirearm")
-                    .is_some_and(|s| s.eq_ignore_ascii_case("true"))
-            {
+            attack.cycle = FiringCycle::for_item(def, &stats);
+            if attack.cycle.is_some() {
                 attack.interval_ms = if stats
                     .fire_mode
                     .as_deref()
@@ -138,7 +208,7 @@ impl Attack {
                         item.condition > 0
                             && item.location == ContainerKey::PlayerInventory(self.actor)
                     })
-                    && (self.interval_ms == MELEE_MS || world.ammo(id) > 0)
+                    && self.cycle.is_none_or(|c| c.after_shot(world, id).is_some())
             }
         }
     }
@@ -199,15 +269,44 @@ impl Attack {
         ))
     }
 
+    pub(crate) fn weapon_update(
+        &self,
+        world: &WorldState,
+        items: &ItemFactory,
+    ) -> Result<Option<barricade_protocol::GamePacketFrame>, barricade_protocol::ProtocolError>
+    {
+        let (Some(cycle), Some(id)) = (self.cycle, self.weapon) else {
+            return Ok(None);
+        };
+        let invalid = || barricade_protocol::ProtocolError::InvalidField("invalid discharge");
+        let (rounds, chamber) = cycle.after_shot(world, id).ok_or_else(invalid)?;
+        let item = world.get_item(id).ok_or_else(invalid)?;
+        let mut spec = items
+            .projected_spec(item, world, &[], 0)?
+            .ok_or_else(invalid)?;
+        spec.current_ammo = i32::from(rounds);
+        spec.weapon_state.chamber = chamber;
+        barricade_protocol::packets::hand_weapon_fields(&spec, self.actor.0).map(Some)
+    }
+
     pub(crate) fn commit(self, world: &mut WorldState, session: &mut PeerSession) -> bool {
         if !self.ready(world, session) || live_pos(session, world) != Some(self.origin) {
             return false;
         }
-        if self.interval_ms != MELEE_MS
-            && let Some(id) = self.weapon
-            && world.set_ammo(id, world.ammo(id) - 1).is_err()
-        {
-            return false;
+        if let (Some(cycle), Some(id)) = (self.cycle, self.weapon) {
+            let Some((rounds, chamber)) = cycle.after_shot(world, id) else {
+                return false;
+            };
+            if world.set_ammo(id, rounds).is_err() {
+                return false;
+            }
+            if cycle.chamber {
+                let mut gun = world.gun_state(id).cloned().unwrap_or_default();
+                if chamber != gun.chamber {
+                    gun.chamber = chamber;
+                    world.set_gun_state(id, gun);
+                }
+            }
         }
         session.last_attack_ms = Some(self.now_ms);
         true
@@ -356,11 +455,6 @@ pub(crate) fn bleed(
     // are not wall-clock seconds: GameTime.getMultiplier includes the stock 0.8 bias.
     let updates = 30.0 * 0.8;
     let mut loss = 0.0;
-    let healing_parts = parts
-        .iter()
-        .filter(|p| p.bandaged && p.health < 100.0)
-        .count()
-        .max(1) as f32;
     for (index, p) in parts.iter_mut().enumerate() {
         if p.bleeding_time > 0.0 && !p.bandaged && p.bleeding {
             // BodyPart.DamageUpdate @203..250; only the neck has the 5x scaler.
@@ -407,11 +501,8 @@ pub(crate) fn bleed(
                 p.bandage_life = (p.bandage_life - wear * updates).max(0.0);
             }
         }
-        // Normal-rate BodyDamage.standardHealthAddition divided among treated injuries.
-        if p.health < 100.0 {
-            p.health = (p.health + 0.002 * updates / healing_parts).min(100.0);
-        }
     }
+    body_damage::update(world, target, &mut parts, updates);
     general_damage(&mut parts, loss);
     let death = injure(world, target, parts)?;
     target.next_bleed_ms = target
@@ -456,12 +547,24 @@ pub(crate) fn bite(
         world,
         target,
         index,
-        severity(strength, random >> 8) >= 80,
+        if severity(strength, random >> 8) >= 80 {
+            armor::Defense::Bite
+        } else {
+            armor::Defense::Scratch
+        },
         barricade_formats::loot::mix64(random),
     ) {
         return Ok(Contact::Blocked { part: index, gear });
     }
     wound(part, strength, transmission, random >> 8);
+    let initial = if part.bitten {
+        25.0
+    } else if part.scratched {
+        18.0
+    } else {
+        14.0
+    };
+    body_damage::add_trauma_pain(target, index, initial);
     let death = injure(world, target, parts)?;
     target.next_bleed_ms.get_or_insert(now.saturating_add(1000));
     Ok(Contact::Wound { part: index, death })
@@ -560,6 +663,7 @@ mod tests {
     fn zombie(owner: PeerId) -> ZombieEntity {
         ZombieEntity {
             id: ZombieId(5),
+            player_body: None,
             pos: ORIGIN,
             facing: 0.0,
             outfit_id: 0,
@@ -658,6 +762,48 @@ mod tests {
             assert!(prepare(&p, &world, 0).is_none());
             assert_eq!(prepare(&p, &world, 2 * interval).is_none(), firearm);
         }
+    }
+
+    #[test]
+    fn a_chambered_round_is_distinct_from_the_magazine_count() {
+        let mut catalog = ItemFactory::fallback_catalog().unwrap();
+        catalog.ingest_script_str("module Base { item ChamberTest { ItemType = base:weapon, AmmoType = base:bullets_9mm, MagazineType = Base.9mmClip, MaxAmmo = 3, } }").unwrap();
+        let items = ItemFactory::from_catalog(catalog).unwrap();
+        let mut world = WorldState::default();
+        let mut p = player(&mut world, 1);
+        let id = world
+            .mint_item(
+                "Base.ChamberTest",
+                10,
+                ContainerKey::PlayerInventory(p.online_id),
+            )
+            .unwrap();
+        p.character.primary_hand = Some(id);
+        let prepare = |p: &PeerSession, w: &WorldState, now| {
+            Attack::prepare(p, w, &items, p.online_id, Some(id), now)
+        };
+        let mut gun = crate::world::life::GunState {
+            clip: true,
+            ..Default::default()
+        };
+        world.set_gun_state(id, gun.clone());
+        world.set_ammo(id, 1).unwrap();
+        assert!(
+            prepare(&p, &world, 0).is_none(),
+            "full magazine, empty chamber"
+        );
+        gun.chamber = true;
+        gun.jammed = true;
+        world.set_gun_state(id, gun.clone());
+        assert!(prepare(&p, &world, 0).is_none(), "jammed");
+        gun.jammed = false;
+        world.set_gun_state(id, gun);
+        assert!(prepare(&p, &world, 0).unwrap().commit(&mut world, &mut p));
+        assert_eq!(world.ammo(id), 0);
+        assert!(world.gun_state(id).unwrap().chamber);
+        assert!(prepare(&p, &world, 150).unwrap().commit(&mut world, &mut p));
+        assert!(!world.gun_state(id).unwrap().chamber);
+        assert!(prepare(&p, &world, 300).is_none(), "both rounds spent");
     }
 
     #[test]
@@ -786,7 +932,9 @@ mod tests {
             assert!(overall(&p.parts) < *outcomes.last().unwrap());
             p.parts[i].bleeding_time = 0.00001;
             bleed(&mut world, &mut p, 13_000).unwrap();
-            assert!(p.next_bleed_ms.is_none());
+            assert!(!p.parts[i].bleeding && p.parts[i].bleeding_time == 0.);
+            // Blood loss stops, but the uncovered injury still needs damage/healing updates.
+            assert_eq!(p.next_bleed_ms, Some(14_000));
             assert_eq!(world.player_health(p.online_id), Some(overall(&p.parts)));
         }
         assert!(outcomes[0] < outcomes[1]);

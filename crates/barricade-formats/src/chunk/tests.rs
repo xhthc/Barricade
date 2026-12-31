@@ -363,6 +363,116 @@ fn vegetation_chunk(names: &[&str], defs: Option<&TileDefinitions>) -> Vec<u8> {
         .raw_iso_chunk
 }
 
+// The reference areas are single-level forest, with a floor and at most one plant or tree.
+fn forest_squares(raw: &[u8]) -> Vec<(i32, Option<i32>)> {
+    let stats = verify_iso_chunk_42_23(raw).unwrap();
+    assert_eq!(
+        (stats.min_level, stats.max_level, stats.populated_squares),
+        (0, 0, 64)
+    );
+    let mut at = ISO_CHUNK_OUTER_HEADER_LEN;
+    verify_chunk_header_v253(raw, &mut at).unwrap();
+    let mut counts = VerifiedObjectCounts::default();
+    let mut squares = Vec::new();
+    for _ in 0..64 {
+        assert_eq!(read_u64_be(raw, &mut at, "column").unwrap(), 1 << 32);
+        verify_square_erosion(raw, &mut at).unwrap();
+        let flags = read_u8(raw, &mut at, "flags").unwrap();
+        assert!(
+            matches!(flags, 0x11 | 0x13),
+            "roof or unexpected stack at {at}"
+        );
+        assert_eq!(&raw[at..at + 3], &[0, 1, 0]);
+        let floor = i32::from_be_bytes(raw[at + 3..at + 7].try_into().unwrap());
+        verify_iso_object_v253(raw, &mut at, &mut counts).unwrap();
+        let mut tree = None;
+        if flags == 0x13 {
+            if raw[at + 2] == ISO_CLASS_TREE {
+                tree = Some(i32::from_be_bytes(raw[at + 3..at + 7].try_into().unwrap()));
+            }
+            verify_iso_object_v253(raw, &mut at, &mut counts).unwrap();
+        }
+        assert_eq!(read_u8(raw, &mut at, "multiplayer seen mask").unwrap(), 0);
+        squares.push((floor, tree));
+    }
+    assert_eq!(at + stats.trailer_len, raw.len());
+    squares
+}
+
+#[test]
+#[ignore = "requires 42.23 PZ_GAME_DIR and the server-ref save in BARRICADE_SANDBOX_DIR"]
+fn forest_generation_matches_reference_floors_and_sight_blockers() {
+    let game = PathBuf::from(std::env::var_os("PZ_GAME_DIR").unwrap());
+    let map = std::env::var_os("PZ_SERVER_REF_MAP_DIR")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(
+                std::env::var_os("BARRICADE_SANDBOX_DIR")
+                    .expect("set BARRICADE_SANDBOX_DIR or PZ_SERVER_REF_MAP_DIR"),
+            )
+            .join("server-ref/Saves/Multiplayer/barricade_ref/map")
+        });
+    let save = map.parent().unwrap();
+    let mut loader = NativeMapLoader::from_game_dir(&game, "Muldraugh, KY").unwrap();
+    let params = fs::read(save.join("map_worldgen.bin")).unwrap();
+    assert_eq!(&params[..8], b"WGEN\0\0\0\xfd");
+    let len = usize::from(u16::from_be_bytes([params[8], params[9]]));
+    loader.worldgen_seed = std::str::from_utf8(&params[10..10 + len])
+        .unwrap()
+        .encode_utf16()
+        .fold(0i32, |hash, c| {
+            hash.wrapping_mul(31).wrapping_add(i32::from(c))
+        });
+    let mut total = 0;
+    for (cx, cy) in [(1320, 1164), (1320, 1166), (1336, 1162), (1336, 1164)] {
+        // Request the far corner first: a tree can originate in a different 8x8 chunk.
+        for (dx, dy) in [(1, 1), (0, 1), (1, 0), (0, 0)] {
+            let coord = ChunkCoord {
+                x: cx + dx,
+                y: cy + dy,
+            };
+            let raw = NativeMapLoader::load_save_chunk_blob(save, coord)
+                .unwrap()
+                .unwrap();
+            let expected = forest_squares(&raw);
+            let generated = loader.load_chunk(coord).unwrap().unwrap();
+            let actual = forest_squares(&decode_zlib_stored(&generated.wire_compressed).unwrap());
+            let count = |s: &[(i32, Option<i32>)]| s.iter().filter(|(_, t)| t.is_some()).count();
+            assert_eq!(
+                count(&actual),
+                count(&expected),
+                "sight blockers in {coord:?}"
+            );
+            for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(a, b, "{coord:?} local ({},{})", i / 8, i % 8);
+            }
+            total += count(&actual);
+        }
+    }
+    assert_eq!(total, 107);
+
+    // This broader region includes inhabited (and mutable) urban squares. Check density
+    // using the stock save's actual WGEN seed, independently of the default-seed smoke test.
+    let mut stock_trees = 0;
+    let mut actual_trees = 0;
+    for x in 1330..=1342 {
+        for y in 1166..=1178 {
+            let at = ChunkCoord { x, y };
+            let reference = NativeMapLoader::load_save_chunk_blob(save, at)
+                .unwrap()
+                .unwrap();
+            let generated = loader.load_chunk(at).unwrap().unwrap();
+            stock_trees += verify_iso_chunk_42_23(&reference).unwrap().tree_count;
+            actual_trees += verify_iso_chunk_42_23(&generated.raw_iso_chunk)
+                .unwrap()
+                .tree_count;
+        }
+    }
+    assert_eq!(stock_trees, 28);
+    assert_eq!(actual_trees, stock_trees);
+}
+
 #[test]
 fn serializes_spawned_tree_with_trunk_foliage_and_literal_species() {
     // 42.23 server-ref 1333/1175, (10667,9406): erosion at 1114, tree at 1141.

@@ -64,6 +64,10 @@ pub struct PeerSession {
     pub(crate) character: CharacterSnapshot,
     pub(crate) parts: [BodyPartState; 17],
     pub(crate) next_bleed_ms: Option<u64>,
+    pub(crate) next_body_ms: u64,
+    pub(crate) body_stats: Option<PlayerStatsPacket>,
+    pub(crate) pending_fall: Option<(bool, WorldPos, u64)>,
+    pub(crate) last_landing_ms: Option<u64>,
     pub(crate) last_attack_ms: Option<u64>,
     pub(crate) last_world_shout_ms: Option<u64>,
     pub(crate) safety_enabled: bool,
@@ -95,7 +99,15 @@ impl PeerSession {
             return Err(WorldError::InvalidDamage);
         }
         let body = world.change_player_health(self.online_id, HealthChange::Damage(damage))?;
-        if body.is_some() {
+        if let Some(body_id) = body {
+            if let Some(user) = &self.username {
+                world.schedule_reanimation(
+                    body_id,
+                    user,
+                    self.parts.iter().any(|part| part.infected),
+                );
+            }
+            world.remember_worn(&self.character);
             self.character.die();
         }
         Ok(body)
@@ -155,7 +167,14 @@ impl PeerSession {
     }
 
     pub(crate) fn player_stats_packet(&self) -> PlayerStatsPacket {
-        self.character.stats_packet(self.online_id)
+        let mut stats = self.character.stats_packet(self.online_id);
+        if let Some(player) = &self.appearance {
+            player.restore_moodles(&mut stats);
+        }
+        if let Some(body) = &self.body_stats {
+            stats.carry_moodles(body);
+        }
+        stats
     }
 }
 
@@ -213,6 +232,10 @@ impl SessionManager {
             character: CharacterSnapshot::default(),
             parts: std::array::from_fn(|_| BodyPartState::default()),
             next_bleed_ms: None,
+            next_body_ms: 0,
+            body_stats: None,
+            pending_fall: None,
+            last_landing_ms: None,
             last_attack_ms: None,
             last_world_shout_ms: None,
             safety_enabled: true,

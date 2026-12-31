@@ -15,6 +15,18 @@ impl ProtocolHandler {
         world: &WorldState,
         visible: impl Fn(ChunkCoord) -> bool,
     ) -> Result<(), DispatchError> {
+        for (&key, &generator) in world
+            .generators()
+            .filter(|(k, _)| visible(k.square.chunk_coord()))
+        {
+            if out.len() >= 4096 {
+                return Err(DispatchError::Denied("world update too large"));
+            }
+            out.push(game(
+                peer,
+                super::utilities::generator_sync(world, key, generator).encode()?,
+            ));
+        }
         let mut curtain_chunks = BTreeSet::new();
         for key in world.curtain_anchors() {
             let coord = key.square.chunk_coord();

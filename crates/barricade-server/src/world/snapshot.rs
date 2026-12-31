@@ -225,9 +225,12 @@ pub(crate) fn encode(world: &WorldState, world_name: &str) -> Result<PacketWrite
                 write_square(&mut w, square);
             }
             ContainerKey::DeadBody { square, index } => {
-                let body = world
-                    .corpse_at(square, index)
-                    .ok_or(StorageError::InvalidData("unknown corpse"))?;
+                let body = if index < 0 {
+                    world.corpse(!index).filter(|b| b.key() == item.location)
+                } else {
+                    world.corpse_at(square, index)
+                }
+                .ok_or(StorageError::InvalidData("unknown corpse"))?;
                 w.write_u8(3);
                 w.write_i16_be(body.body_id);
             }
@@ -320,6 +323,8 @@ pub(crate) fn encode(world: &WorldState, world_name: &str) -> Result<PacketWrite
     }
     world.write_house_extension(&mut w)?;
     world.write_outfit_items(&mut w)?;
+    world.write_life(&mut w)?;
+    world.write_cooking(&mut w)?;
     Ok(w)
 }
 
@@ -672,20 +677,28 @@ pub(crate) fn decode(payload: &[u8], version: u16) -> Result<LoadedWorld, Storag
     if version >= 5 {
         world.validate_characters()?;
         read_interactables(&mut r, &mut world)?;
-        if r.remaining() > 0
-            && !payload
+        let next_is = |r: &PacketReader<'_>, tag: &[u8]| {
+            payload
                 .get(r.position()..)
-                .ok_or(StorageError::InvalidLength)?
-                .starts_with(outfits::TAG)
-        {
+                .is_some_and(|tail| tail.starts_with(tag))
+        };
+        if next_is(&r, b"WV21") {
             world.read_house_extension(&mut r)?;
             world.validate_characters()?;
         }
-        if r.remaining() > 0 {
+        if next_is(&r, outfits::TAG) {
             world.read_outfit_items(&mut r)?;
+        }
+        if next_is(&r, b"W3LF") {
+            r.read_bytes_exact(4)?;
+            world.read_life(&mut r)?;
+        }
+        if next_is(&r, b"COOK") {
+            world.read_cooking(&mut r)?;
         }
     }
     r.ensure_eof()?;
     world.restore_counters(tick, revision, next_item_id, seed);
+    world.validate_life()?;
     Ok(LoadedWorld { world_name, world })
 }

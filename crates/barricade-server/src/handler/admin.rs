@@ -384,11 +384,7 @@ fn relocate(
         world.refresh_chunk_interest(id);
         out.push(game(
             s.peer_id,
-            ServerMapPacket {
-                chunk_grid_width: s.chunk_grid_width,
-                ..ServerMapPacket::initial(0, to)
-            }
-            .encode()?,
+            ServerMapPacket::for_grid(0, to, s.chunk_grid_width)?.encode()?,
         ));
     }
     Ok(true)

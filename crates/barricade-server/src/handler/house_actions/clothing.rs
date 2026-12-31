@@ -15,6 +15,8 @@ use barricade_protocol::packets::{
 use barricade_protocol::{GamePacketFrame, ProtocolError};
 
 use super::ProtocolHandler;
+#[path = "clothing_extra.rs"]
+mod extra;
 use crate::session::PeerSession;
 use crate::world::{CharacterSnapshot, ContainerKey, ItemId, WorldState};
 
@@ -107,16 +109,12 @@ fn description(
     id: i32,
     location: &str,
     full_type: &str,
-    visual: Option<&barricade_protocol::packets::ItemVisual>,
+    textures: [Option<u8>; 2],
+    tint: Option<[u8; 3]>,
 ) -> SyncClothingItem {
     // Null ItemVisual/colour: use the exact vanilla ItemDescription constructor sentinels.
-    let [base, choice] = visual
-        .map_or([None; 2], |v| v.textures)
-        .map(|n| n.map_or(-1, i32::from));
-    let [r, g, b] = visual
-        .and_then(|v| v.tint)
-        .unwrap_or([255; 3])
-        .map(|c| f32::from(c) / 255.);
+    let [base, choice] = textures.map(|n| n.map_or(-1, i32::from));
+    let [r, g, b] = tint.unwrap_or([255; 3]).map(|c| f32::from(c) / 255.);
     SyncClothingItem {
         item_id: id,
         body_location: location.into(),
@@ -144,7 +142,8 @@ fn full_set(
             worn.item_id,
             worn.location,
             &visual.full_type,
-            Some(visual),
+            visual.textures,
+            visual.tint,
         ));
     }
     for (location, (id, full_type)) in &character.worn_items {
@@ -152,6 +151,7 @@ fn full_set(
             i32::try_from(id.0).map_err(|_| invalid())?,
             location,
             full_type,
+            [None; 2],
             None,
         ));
     }
@@ -202,7 +202,8 @@ impl ProtocolHandler {
             return self.items.worn_metadata(registry.registry_id).map(|m| m.0);
         }
         let record = world.get_item(id)?;
-        (record.location == ContainerKey::PlayerInventory(session.online_id))
+        (record.location == ContainerKey::PlayerInventory(session.online_id)
+            && record.condition > 0)
             .then(|| self.items.body_location_for_type(&record.full_type))
             .flatten()
     }
@@ -228,18 +229,26 @@ impl ProtocolHandler {
         candidate
             .items
             .retain(|i| !self.clothing_rules.conflicts(&i.body_location, location));
+        let outfit = world.outfit_visual(id);
         let next = if let Some((_, entry)) = starter_item {
             let barricade_protocol::packets::SpawnItemKind::Clothing { visual, .. } = &entry.kind
             else {
                 return Err(invalid());
             };
-            description(raw, location, &visual.full_type, Some(visual))
+            description(
+                raw,
+                location,
+                &visual.full_type,
+                visual.textures,
+                visual.tint,
+            )
         } else {
             description(
                 raw,
                 location,
                 &world.get_item(id).ok_or_else(invalid)?.full_type,
-                None,
+                outfit.map_or([None; 2], |v| v.textures),
+                outfit.and_then(|v| v.tint),
             )
         };
         candidate.items.push(next);
@@ -247,6 +256,7 @@ impl ProtocolHandler {
         let Ok(frame) = candidate.encode() else {
             return Ok(None);
         };
+        let worn = candidate.items.pop().ok_or_else(invalid)?;
         let character = &mut session.character;
         let mut displaced: Vec<_> = player
             .replace_starter_worn(location, starter, |a, b| {
@@ -266,10 +276,12 @@ impl ProtocolHandler {
             character.worn_visuals.remove(&i);
         }
         if starter.is_none() {
-            let record = world.get_item(id).ok_or_else(invalid)?;
             character
                 .worn_items
-                .insert(location.into(), (id, record.full_type.clone()));
+                .insert(location.into(), (id, worn.full_type.clone()));
+            if outfit.is_some() {
+                character.worn_visuals.insert(id, worn);
+            }
         }
         // The container branch of ISWearClothing.complete explicitly removes it from the hands.
         if world
@@ -563,6 +575,161 @@ mod tests {
         assert_eq!(left.items.len(), 1);
         assert_eq!(left.items[0].tint, [0.1, 0.2, 0.3, 1.]);
         assert_eq!(world.get_item(bag).unwrap().location, root);
+    }
+
+    #[test]
+    fn wrist_switch_preserves_starter_keys_and_looted_visuals_after_rewear() {
+        use crate::{
+            chunks::FlatWorldChunkProvider, config::ServerConfig, item_factory::ItemFactory,
+            session::SessionManager, world::CorpsePose,
+        };
+        use barricade_core::PeerId;
+        let pos = WorldPos {
+            x: 8.5,
+            y: 1.5,
+            z: 0,
+        };
+        let mut world = WorldState::default();
+        let mut handler = ProtocolHandler::new(
+            &ServerConfig::default(),
+            Box::new(FlatWorldChunkProvider),
+            pos,
+            &mut world,
+        )
+        .unwrap();
+        let mut catalog = ItemFactory::fallback_catalog().unwrap();
+        catalog.ingest_script_str(r#"module Base {
+            item Left { ItemType = base:clothing, BodyLocation = base:leftwrist, ClothingItem = Bracelet_L, ClothingItemExtra = Right;Belt2, ClothingItemExtraOption = RightWrist, }
+            item Right { ItemType = base:clothing, BodyLocation = base:rightwrist, ClothingItem = Bracelet_R, ClothingItemExtra = Base.Left, ClothingItemExtraOption = LeftWrist, }
+        }"#).unwrap();
+        handler.items = ItemFactory::from_catalog(catalog).unwrap();
+        let mut sessions = SessionManager::new(2).unwrap();
+        for n in 0..2 {
+            sessions
+                .admit_peer(
+                    PeerId(n),
+                    ([127, 0, 0, 1], 722).into(),
+                    n,
+                    1400,
+                    world.tick(),
+                    crate::tests::test_limiter(),
+                )
+                .unwrap();
+        }
+        let peer = PeerId(1);
+        let s = sessions.get_mut(peer).unwrap();
+        s.was_in_world = true;
+        let actor = s.online_id;
+        assert!(world.spawn_player(actor, peer, "wearer".into(), pos));
+        let broken = world
+            .mint_item("Base.Left", 0, ContainerKey::PlayerInventory(actor))
+            .unwrap();
+        let request = CreatePlayerRequest {
+            slot: 0,
+            spawn_region: "test".into(),
+            descriptor: Default::default(),
+            visual: Default::default(),
+            traits: vec![],
+            worn: vec![WornItem {
+                body_location: "base:leftwrist".into(),
+                item_type: "Left".into(),
+                texture: String::new(),
+                color: [1.; 4],
+                texture_indices: [3, 5],
+                tint: [1.; 4],
+            }],
+        };
+        let player = CreatePlayerResponse::from_request(&request, 2, pos, "wearer", |ft| {
+            handler.items.registry_id(ft)
+        })
+        .unwrap();
+        let starter = ItemId(player.starter_outfit().next().unwrap().unwrap().item_id as u64);
+        s.appearance = Some(player);
+        assert!(!handler.can_clothing_extra(s, &world, broken, "Base.Right"));
+        assert!(
+            handler
+                .apply_wear(s, &world, broken, "base:leftwrist")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            handler
+                .commit_clothing_extra(
+                    peer,
+                    starter,
+                    "Base.Right",
+                    &mut sessions,
+                    &mut world,
+                    &mut vec![]
+                )
+                .unwrap()
+        );
+        let s = sessions.get_mut(peer).unwrap();
+        s.checkpoint(&mut world).unwrap();
+        let worn = s
+            .appearance
+            .as_ref()
+            .unwrap()
+            .starter_outfit()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(worn.location, "base:rightwrist");
+        assert_eq!(worn.visual.clothing_item, "Bracelet_R");
+        assert_eq!(worn.visual.textures, [Some(3), Some(5)]);
+        let body = world.create_corpse(pos, 77, CorpsePose::default()).unwrap();
+        let source = world.corpse(body).unwrap().key();
+        let loot = world
+            .mint_outfit_item(
+                barricade_formats::ResolvedOutfitItem {
+                    full_type: "Base.Left".into(),
+                    body_location: "base:leftwrist".into(),
+                    base_texture: 4,
+                    texture_choice: 2,
+                    tint_rgb: Some([51, 153, 255]),
+                },
+                8,
+                source,
+            )
+            .unwrap();
+        world
+            .transfer_item(loot, source, ContainerKey::PlayerInventory(actor), actor)
+            .unwrap();
+        let frame = handler
+            .apply_wear(s, &world, loot, "base:leftwrist")
+            .unwrap()
+            .unwrap();
+        let worn = SyncClothingPacket::decode(&frame.payload).unwrap();
+        let bracelet = worn
+            .items
+            .iter()
+            .find(|i| i.item_id == loot.0 as i32)
+            .unwrap();
+        assert_eq!((bracelet.base_texture, bracelet.texture_choice), (4, 2));
+        assert_eq!(bracelet.tint, [0.2, 0.6, 1., 1.]);
+        assert_eq!(ProtocolHandler::clothing_frame(s).unwrap(), frame);
+        assert!(!handler.can_clothing_extra(s, &world, loot, "Base.Belt2"));
+        assert!(!handler.can_clothing_extra(s, &world, loot, "Right"));
+        assert!(
+            handler
+                .commit_clothing_extra(
+                    peer,
+                    loot,
+                    "Base.Right",
+                    &mut sessions,
+                    &mut world,
+                    &mut vec![]
+                )
+                .unwrap()
+        );
+        let s = sessions.get_mut(peer).unwrap();
+        let new_id = s.character.worn_items["base:rightwrist"].0;
+        assert_ne!(new_id, loot);
+        assert!(world.get_item(loot).is_none());
+        assert_eq!(world.outfit_visual(new_id).unwrap().slot, "base:rightwrist");
+        assert_eq!(s.character.worn_visuals.len(), 1);
+        assert_eq!(s.character.worn_visuals[&new_id].tint, bracelet.tint);
+        s.checkpoint(&mut world).unwrap();
     }
 
     #[test]

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use barricade_core::{CHUNK_SIZE_SQUARES, CHUNKS_PER_CELL, CellCoord, ChunkCoord, SquareCoord};
 
+use super::forest::Forest;
 use crate::error::FormatError;
 use crate::lotpack::{
     LotChunkTiles, LotHeaderFull, LotPackIndex, parse_lotheader_full, parse_lotpack_chunk_indexed,
@@ -23,6 +24,7 @@ pub(super) struct CachedCell {
     pub(super) header: LotHeaderFull,
     pub(super) lotpack_bytes: Vec<u8>,
     pub(super) index: LotPackIndex,
+    pub(super) forest: Option<Box<Forest>>,
 }
 
 pub(super) enum CellCacheEntry {
@@ -53,10 +55,17 @@ pub(super) fn ensure_cell_cached(
         (Some(lh_bytes), Some(lp_bytes)) => {
             let header = parse_lotheader_full(&lh_bytes)?;
             let index = LotPackIndex::parse(&lp_bytes)?;
+            let path = map_dir
+                .join("maps")
+                .join(format!("biomemap_{}_{}.png", cell.x, cell.y));
+            let forest = read_bounded_file_optional(&path, 65536, "biome raster")?
+                .map(|bytes| Forest::new(&bytes).map(Box::new))
+                .transpose()?;
             CellCacheEntry::Loaded(CachedCell {
                 header,
                 lotpack_bytes: lp_bytes,
                 index,
+                forest,
             })
         }
         _ => CellCacheEntry::Missing,
@@ -74,10 +83,10 @@ pub(super) fn load_cached_chunk_tiles<'a>(
     max_cached_cells: usize,
     cache: &'a mut VecDeque<(CellCoord, CellCacheEntry)>,
     coord: ChunkCoord,
-) -> Result<Option<(&'a CachedCell, LotChunkTiles, u8, u8)>, FormatError> {
+) -> Result<Option<(&'a mut CachedCell, LotChunkTiles, u8, u8)>, FormatError> {
     let cell = coord.cell_coord();
     ensure_cell_cached(map_dir, max_cached_cells, cache, cell)?;
-    let Some((_, entry)) = cache.back() else {
+    let Some((_, entry)) = cache.back_mut() else {
         return Err(FormatError::InvalidLayout {
             context: "cell cache",
             message: "cache unexpectedly empty after load".to_owned(),

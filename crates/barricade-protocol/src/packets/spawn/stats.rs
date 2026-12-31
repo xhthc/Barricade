@@ -7,6 +7,10 @@ use barricade_core::OnlineId;
 #[derive(Debug, Clone, PartialEq)]
 pub struct BodyPartState {
     pub stiffness: f32,
+    pub fracture_time: f32,
+    pub splint_factor: f32,
+    pub have_bullet: bool,
+    pub burn_time: f32,
     pub health: f32,
     pub cut: bool,
     pub bitten: bool,
@@ -38,6 +42,10 @@ impl Default for BodyPartState {
         Self {
             health: 100.0,
             stiffness: 0.0,
+            fracture_time: 0.0,
+            splint_factor: 0.0,
+            have_bullet: false,
+            burn_time: 0.0,
             cut: false,
             bitten: false,
             scratched: false,
@@ -67,15 +75,54 @@ impl Default for BodyPartState {
 
 impl BodyPartState {
     pub fn needs_wound_tick(&self) -> bool {
-        (self.stitch_time > 0.0 && self.stitch_time < 50.0)
-            || (self.bleeding && self.bleeding_time > 0.0)
-            || (self.infected_wound && self.alcohol_level > 0.0)
-            || (self.bandaged
-                && (self.bleeding_time > 0.0
-                    || self.bite_time > 0.0
-                    || self.scratch_time > 0.0
-                    || self.cut_time > 0.0
-                    || self.health < 100.0))
+        self.health < 100.0
+            || self.have_bullet
+            || self.have_glass
+            || ((self.bleeding || self.bandaged) && self.bleeding_time > 0.0)
+            || self.scratch_time > 0.0
+            || self.cut_time > 0.0
+            || self.bite_time > 0.0
+            || self.deep_wound_time > 0.0
+            || self.fracture_time > 0.0
+            || self.burn_time > 0.0
+            || self.additional_pain > 0.0
+            || self.stiffness > 0.0
+            || self.wound_infection_level > 0.0
+            || (self.stitch_time > 0.0 && self.stitch_time < 50.0)
+    }
+
+    /// Only changed fields from a natural wound tick, in stock BodyPartSync wire order.
+    /// Changes to health travel via the separate seventeen-part PlayerHealth packet.
+    pub fn wound_tick_mask(&self, before: &Self) -> i64 {
+        let changes = [
+            (2, self.bitten != before.bitten),
+            (3, self.bleeding != before.bleeding),
+            (6, self.scratched != before.scratched),
+            (8, self.deep_wounded != before.deep_wounded),
+            (11, self.bandage_life != before.bandage_life),
+            (12, self.scratch_time != before.scratch_time),
+            (13, self.bite_time != before.bite_time),
+            (14, self.alcoholic_bandage != before.alcoholic_bandage),
+            (
+                15,
+                self.wound_infection_level != before.wound_infection_level,
+            ),
+            (16, self.infected_wound != before.infected_wound),
+            (17, self.bleeding_time != before.bleeding_time),
+            (18, self.deep_wound_time != before.deep_wound_time),
+            (20, self.stitch_time != before.stitch_time),
+            (21, self.alcohol_level != before.alcohol_level),
+            (22, self.additional_pain != before.additional_pain),
+            (24, self.bandage_xp != before.bandage_xp),
+            (27, self.fracture_time != before.fracture_time),
+            (31, self.burn_time != before.burn_time),
+            (38, self.cut != before.cut),
+            (39, self.cut_time != before.cut_time),
+            (40, self.stiffness != before.stiffness),
+        ];
+        changes
+            .into_iter()
+            .fold(0, |mask, (bit, changed)| mask | (i64::from(changed) << bit))
     }
 
     pub(super) fn validate(&self) -> Result<(), ProtocolError> {
@@ -93,6 +140,9 @@ impl BodyPartState {
                     self.deep_wound_time,
                     self.alcohol_level,
                     self.additional_pain,
+                    self.fracture_time,
+                    self.splint_factor,
+                    self.burn_time,
                 ]
                 .iter()
                 .all(|n| n.is_finite()),
@@ -142,6 +192,9 @@ impl BodyPartState {
                 23 => w.write_f32_be(self.additional_pain),
                 24 => super::write_text(&mut w, self.bandage_type.as_deref().unwrap_or(""))?,
                 25 => w.write_bool(self.bandage_xp),
+                28 => w.write_f32_be(self.fracture_time),
+                31 => w.write_bool(self.have_bullet),
+                32 => w.write_f32_be(self.burn_time),
                 39 => w.write_bool(self.cut),
                 40 => w.write_f32_be(self.cut_time),
                 41 => w.write_f32_be(self.stiffness),
@@ -263,6 +316,21 @@ pub struct PlayerStatsPacket {
 
 impl PlayerStatsPacket {
     pub const PAYLOAD_LEN: usize = 160;
+    pub(super) fn carry_body_stats(&mut self, fields: &[f32; 24]) {
+        for (i, (slot, &value)) in self.stats.iter_mut().zip(fields).enumerate() {
+            if matches!(i, 0 | 2 | 5 | 6 | 8 | 10..=16 | 18 | 21..=23) {
+                *slot = value;
+            }
+        }
+    }
+
+    /// Retain the body and environmental stats not replaced by a food, rest or dose update.
+    pub fn carry_moodles(&mut self, src: &Self) {
+        self.carry_body_stats(&src.stats);
+        self.pain_reduction = src.pain_reduction;
+        self.infection_time = src.infection_time;
+        self.infection_mortality_duration = src.infection_mortality_duration;
+    }
 
     /// Constructs healthy Build `42.23.0` default player stats (`endurance/morale/sanity=1.0`,
     /// `temperature=37.0`, `calories=1600.0`, `weight=80.0`).

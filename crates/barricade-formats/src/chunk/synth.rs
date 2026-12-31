@@ -639,6 +639,7 @@ pub(super) fn encode_iso_chunk_v253(
                             o.sprite_name.starts_with("vegetation_foliage_")
                                 || o.sprite_name.starts_with("vegetation_groundcover_01_")
                                 || o.sprite_name.starts_with("blends_grassoverlays_01_")
+                                || o.sprite_name.starts_with("e_newgrass_1_")
                                 || o.sprite_name.starts_with("f_bushes_1_")
                         });
                     }

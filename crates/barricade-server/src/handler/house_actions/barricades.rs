@@ -471,12 +471,7 @@ impl ProtocolHandler {
         let ty = axe.full_type.as_str();
         let def = self.items.catalog().get(ty).ok_or_else(err)?;
         let weight = self.items.item_weight(ty);
-        let float = |name: &str| {
-            def.property(name)
-                .and_then(|v| v.parse::<f32>().ok())
-                .filter(|v| v.is_finite() && *v >= 0.0)
-                .unwrap_or(1.0)
-        };
+        let float = |name: &str| WorldState::item_property_f32(def, name, 1.0);
         let one_handed = s.character.secondary_hand != Some(id)
             && def
                 .property("TwoHandWeapon")
@@ -545,12 +540,7 @@ impl ProtocolHandler {
                 i32::from(condition),
                 weight,
             );
-            if let Some((&slot, attachment)) = s.character.hotbar.iter().find(|(_, a)| a.item == id)
-            {
-                pkt.attached_slot = i32::from(slot);
-                pkt.attached_slot_type = attachment.slot_type.clone();
-                pkt.attached_to_model = attachment.model.clone();
-            }
+            Self::sync_hotbar_fields(s, id, &mut pkt);
             pkt.current_ammo_count = i32::from(world.ammo(id));
             pkt.sharpness = def.property("Sharpness").and_then(|v| v.parse().ok());
             pkt.head_condition = def

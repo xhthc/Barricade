@@ -270,7 +270,7 @@ impl PacketRegistry {
                 256,
                 1,
             ),
-            (SERVER_MAP, "ServerMap", ServerToClientOnly, 23, 1),
+            (SERVER_MAP, "ServerMap", ServerToClientOnly, 30, 1),
             (META_DATA, "MetaData", ServerToClientOnly, 16, 1),
             (
                 CLIMATE_MANAGER,
@@ -313,6 +313,13 @@ impl PacketRegistry {
             (PLAY_WORLD_SOUND, "PlayWorldSound", Bidirectional, 270, 2),
             (PLAYER_EFFECTS, "PlayerEffects", ServerToClientOnly, 38, 1),
             (SYNC_ITEM_FIELDS, "SyncItemFields", Bidirectional, 60_000, 4),
+            (
+                SYNC_HAND_WEAPON_FIELDS,
+                "SyncHandWeaponFields",
+                ServerToClientOnly,
+                60_000,
+                1,
+            ),
             (
                 SYNC_PLAYER_FIELDS,
                 "SyncPlayerFields",

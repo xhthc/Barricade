@@ -15,6 +15,11 @@ use crate::world::{ContainerKey, ItemId, ObjectKey, WorldState};
 
 const MAX_PENDING_ACTIONS_PER_PEER: usize = 8;
 pub(super) enum ScheduledActionKind {
+    Maintenance(MaintenanceAction),
+    ClothingExtra {
+        item_id: ItemId,
+        extra: String,
+    },
     Medical {
         action: MedicalAction,
         guard: (u64, [f32; 2]),
@@ -51,6 +56,70 @@ pub(super) enum ScheduledActionKind {
 }
 
 impl ProtocolHandler {
+    pub(super) fn poll_maintenance_action(
+        &mut self,
+        mut pending: PendingTimedAction,
+        now: Instant,
+        sessions: &mut SessionManager,
+        world: &mut WorldState,
+        out: &mut Vec<ServerCommand>,
+    ) {
+        use MaintenanceKind as K;
+        if let Some(id) = pending.reserved_item {
+            self.reserved_items.remove(&id);
+        }
+        let Some(s) = sessions.get(pending.peer) else {
+            return;
+        };
+        if s.state != SessionState::InWorld
+            || s.character.dead
+            || s.session_generation != pending.session_generation
+            || s.online_id != pending.online_id
+        {
+            return;
+        }
+        let ScheduledActionKind::Maintenance(a) = &mut pending.kind else {
+            return;
+        };
+        let done = match self.commit_maintenance(sessions, world, pending.online_id, a, out) {
+            Ok(done) => done,
+            Err(error) => {
+                debug!(%error,"failed committing maintenance");
+                false
+            }
+        };
+        let repeat = match &mut a.kind {
+            K::LoadMagazine { count, .. } if *count > 1 => {
+                *count -= 1;
+                true
+            }
+            K::UnloadMagazine(_) | K::Reload(_) => true,
+            _ => false,
+        };
+        if done
+            && repeat
+            && let Some((ms, Some(id))) = self.plan_maintenance(world, pending.online_id, a)
+            && self.reserved_items.insert(id)
+        {
+            pending.due_at = now + Duration::from_millis(ms as u64);
+            self.pending_actions.push(pending);
+            return;
+        }
+        let response = NetTimedActionPacket {
+            transaction_id: pending.transaction_id,
+            player_ref: pending.online_id.0,
+            action: if done {
+                TimedAction::Done
+            } else {
+                TimedAction::Reject
+            },
+        };
+        match response.encode() {
+            Ok(frame) => out.push(game(pending.peer, frame)),
+            Err(error) => debug!(%error,"failed encoding maintenance reply"),
+        }
+    }
+
     pub(super) fn commit_timed_action(
         &self,
         action: PendingTimedAction,
@@ -94,6 +163,20 @@ impl ProtocolHandler {
 
         let relevant = |s: &&PeerSession| player_relevant(world, s.online_id, action.online_id);
         match action.kind {
+            ScheduledActionKind::Maintenance(a) => {
+                if self.commit_maintenance(sessions, world, action.online_id, &a, out)? {
+                    send_done(out)
+                } else {
+                    send_reject(out)
+                }
+            }
+            ScheduledActionKind::ClothingExtra { item_id, extra } => {
+                if self.commit_clothing_extra(action.peer, item_id, &extra, sessions, world, out)? {
+                    send_done(out)
+                } else {
+                    send_reject(out)
+                }
+            }
             ScheduledActionKind::Medical { action: med, guard } => {
                 if self.commit_medical(sessions, world, action.online_id, &med, guard, out)? {
                     send_done(out)
@@ -374,6 +457,7 @@ impl ProtocolHandler {
     }
 
     pub(super) fn cancel_action(&mut self, peer: PeerId, transaction_id: u8) {
+        self.cancel_craft(peer, Some(transaction_id));
         if let Some(pos) = self
             .pending_actions
             .iter()
@@ -426,6 +510,12 @@ impl ProtocolHandler {
             return reject();
         };
 
+        if let TimedAction::Handcraft(a) = &request.action {
+            return self.start_craft(sessions, world, peer, actor, transaction_id, a);
+        }
+        if self.craft_pending(peer) {
+            return reject();
+        }
         if let TimedAction::House(action) = &request.action {
             return self.start_house(sessions, world, peer, actor, transaction_id, action.clone());
         }
@@ -502,6 +592,49 @@ impl ProtocolHandler {
 
         let owner_inv = ContainerKey::PlayerInventory(actor);
         let (duration_ms, reserved_item, kind) = match request.action {
+            TimedAction::Maintenance(a) => {
+                let Some((duration_ms, reserved_item)) = self.plan_maintenance(world, actor, &a)
+                else {
+                    return reject();
+                };
+                if reserved_item.is_some_and(|id| !self.reserved_items.insert(id)) {
+                    return reject();
+                }
+                (
+                    duration_ms,
+                    reserved_item,
+                    ScheduledActionKind::Maintenance(a),
+                )
+            }
+            TimedAction::ClothingExtra {
+                character_id,
+                item_container,
+                item_id,
+                extra,
+            } => {
+                let id = ItemId(item_id as u64);
+                let Some(sess) = sessions.get(peer) else {
+                    return reject();
+                };
+                if character_id != actor.0
+                    || self.container_key(world, &item_container, actor) != Some(owner_inv)
+                    || self.reserved_items.contains(&id)
+                    || !self.can_clothing_extra(sess, world, id, &extra)
+                {
+                    return reject();
+                }
+                self.reserved_items.insert(id);
+                let duration = if sess.character.worn_items.values().any(|(i, _)| *i == id) {
+                    20
+                } else {
+                    1000
+                };
+                (
+                    duration,
+                    Some(id),
+                    ScheduledActionKind::ClothingExtra { item_id: id, extra },
+                )
+            }
             TimedAction::Medical(med) => {
                 let Some(plan) = self.plan_medical(sessions, world, actor, &med) else {
                     return reject();

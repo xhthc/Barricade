@@ -38,7 +38,13 @@ fn coverage(location: &str) -> u32 {
     }
 }
 
-fn layer(items: &ItemFactory, ty: &str, part: usize, bite: bool) -> f32 {
+#[derive(Clone, Copy)]
+pub(super) enum Defense {
+    Scratch,
+    Bite,
+}
+
+fn layer(items: &ItemFactory, ty: &str, part: usize, defense: Defense) -> f32 {
     let Some(def) = items.catalog().get(ty) else {
         return 0.0;
     };
@@ -51,10 +57,9 @@ fn layer(items: &ItemFactory, ty: &str, part: usize, bite: bool) -> f32 {
     {
         return 0.0;
     }
-    let defense = if bite {
-        stats.bite_defense
-    } else {
-        stats.scratch_defense
+    let defense = match defense {
+        Defense::Bite => stats.bite_defense,
+        Defense::Scratch => stats.scratch_defense,
     };
     let neck = if part == 9 {
         def.property("NeckProtectionModifier")
@@ -72,13 +77,13 @@ pub(super) fn guard(
     world: &WorldState,
     session: &PeerSession,
     part: usize,
-    bite: bool,
+    defense: Defense,
     roll: u64,
 ) -> Option<ItemId> {
     let mut total = 0.0;
     let mut outer = None;
     let mut add = |id: ItemId, ty: &str| {
-        let amount = layer(items, ty, part, bite);
+        let amount = layer(items, ty, part, defense);
         if amount > 0.0 {
             outer = Some(id);
             total += amount;

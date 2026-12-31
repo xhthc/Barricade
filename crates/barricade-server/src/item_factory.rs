@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use barricade_formats::{ItemCatalog, ItemClass, ItemDef, ItemTypedStats};
 use barricade_protocol::ProtocolError;
 use barricade_protocol::packets::{
-    InventoryItem, ItemWireSpec, STARTER_ITEM_BASE, WireItemClass, WorldDictWireEntry,
-    world_dict_ordered_short_names,
+    InventoryItem, ItemWireSpec, STARTER_ITEM_BASE, WeaponWireState, WireItemClass,
+    WorldDictWireEntry, world_dict_ordered_short_names,
 };
 
 use crate::ServerError;
@@ -169,6 +169,14 @@ module Base {
         ReplaceOnUse = Base.BandageDirty,
         Weight = 0.1,
         ConditionMax = 100,
+    }
+    item BandageDirty {
+        ItemType = base:normal,
+        CanBandage = true,
+        BandagePower = 0.5,
+        ItemAfterCleaning = Base.Bandage,
+        Tags = base:canbewashed;base:reusablebandage,
+        Weight = 0.1,
     }
     item BaseballBat {
         ItemType = base:weapon,
@@ -362,6 +370,11 @@ module Base {
         ))
     }
 
+    pub(crate) fn is_alarm_watch(&self, registry_id: i16) -> Option<bool> {
+        let def = self.catalog.get(self.id_to_full_type.get(&registry_id)?)?;
+        Some(def.typed_stats().class == ItemClass::AlarmClockClothing)
+    }
+
     /// Returns the safely clamped full condition (signed `i8::MAX` = 127) for freshly minted items.
     #[must_use]
     pub fn default_condition(&self, full_type: &str) -> u16 {
@@ -396,13 +409,47 @@ module Base {
     #[must_use]
     pub fn body_location_for_type(&self, full_type: &str) -> Option<String> {
         let def = self.lookup_def(full_type)?;
-        match def.typed_stats().class {
-            ItemClass::Container => get_non_empty_prop_ci(def, "CanBeEquipped"),
-            ItemClass::Clothing | ItemClass::AlarmClockClothing => {
-                get_non_empty_prop_ci(def, "BodyLocation")
-            }
-            _ => None,
+        let class = def.typed_stats().class;
+        let wearable = def.property("Tags").is_some_and(|s| {
+            s.split(';')
+                .any(|tag| tag.trim().eq_ignore_ascii_case("base:wearable"))
+        });
+        if (class == ItemClass::Container || wearable)
+            && let Some(slot) = get_non_empty_prop_ci(def, "CanBeEquipped")
+        {
+            return Some(slot);
         }
+        matches!(class, ItemClass::Clothing | ItemClass::AlarmClockClothing)
+            .then(|| get_non_empty_prop_ci(def, "BodyLocation"))
+            .flatten()
+    }
+
+    pub(crate) fn clothing_extra_slot(&self, source: &str, target: &str) -> Option<String> {
+        let def = self.lookup_def(source)?;
+        let (module, short) = target.split_once('.')?;
+        let same = def.full_type == target
+            && matches!(
+                def.typed_stats().class,
+                ItemClass::Clothing | ItemClass::AlarmClockClothing | ItemClass::Container
+            )
+            && get_non_empty_prop_ci(def, "ClothingExtraSubmenu").is_some();
+        if !same {
+            let options = def.property("ClothingItemExtraOption")?.split(';');
+            let listed = def
+                .property("ClothingItemExtra")?
+                .split(';')
+                .zip(options)
+                .any(|(s, option)| {
+                    let name = s.trim();
+                    !option.trim().is_empty()
+                        && (name == target || (module == def.module && name == short))
+                });
+            if !listed {
+                return None;
+            }
+        }
+        self.registry_id(target)?;
+        self.body_location_for_type(target)
     }
 
     /// Returns a human-readable display name for `full_type`.
@@ -466,6 +513,7 @@ module Base {
             max_ammo: stats.max_ammo,
             current_ammo: 0,
             use_delta,
+            thermal: Default::default(),
             food_age: 0.0,
             food_last_aged: -1.0,
             hunger_change: stats.hunger_change,
@@ -498,6 +546,7 @@ module Base {
             hit_chance: stats.hit_chance,
             min_angle: stats.min_angle,
             max_angle: stats.max_angle,
+            weapon_state: Default::default(),
             fire_mode: stats.fire_mode,
             cyclic_rate_multiplier: stats.cyclic_rate_multiplier,
             min_sight_range: stats.min_sight_range,
@@ -512,6 +561,7 @@ module Base {
             clothing_item: stats.clothing_item,
             visual_tint: None,
             visual_textures: [None; 2],
+            alarm: Default::default(),
             key_id: -1,
             number_of_key: if stats.is_padlock { 2 } else { 0 },
             world_sprite: get_non_empty_prop_ci(def, "WorldObjectSprite"),
@@ -608,6 +658,65 @@ module Base {
         moves: &[(ItemId, ContainerKey, ContainerKey)],
         depth: usize,
     ) -> Result<Option<InventoryItem>, ProtocolError> {
+        self.projected_spec(record, world, moves, depth)?
+            .as_ref()
+            .map(InventoryItem::from_wire_spec)
+            .transpose()
+    }
+
+    pub(crate) fn apply_weapon_state(
+        &self,
+        weapon: &mut ItemWireSpec,
+        gun: &crate::world::life::GunState,
+    ) -> Result<(), ProtocolError> {
+        let mut parts = Vec::with_capacity(gun.parts.len());
+        for part in gun.parts.values() {
+            let def = self
+                .lookup_def(&part.ty)
+                .ok_or(ProtocolError::InvalidField("attached part type"))?;
+            let spec = self
+                .build_wire_spec(&part.ty, part.id, part.condition)
+                .filter(|s| s.class == WireItemClass::WeaponPart)
+                .ok_or(ProtocolError::InvalidField("attached part type"))?;
+            let modifier = |key| {
+                def.property(key)
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or_default()
+            };
+            weapon.max_range += modifier("MaxRangeModifier");
+            weapon.recoil_delay =
+                (weapon.recoil_delay as f32 + modifier("RecoilDelayModifier")) as i32;
+            weapon.reload_time = weapon
+                .reload_time
+                .saturating_add(modifier("ReloadTimeModifier") as i32);
+            weapon.aiming_time = weapon
+                .aiming_time
+                .saturating_add(modifier("AimingTimeModifier") as i32);
+            weapon.hit_chance = weapon
+                .hit_chance
+                .saturating_add(modifier("HitChanceModifier") as i32);
+            let damage = modifier("DamageModifier");
+            weapon.min_damage += damage;
+            weapon.max_damage += damage;
+            parts.push(barricade_protocol::packets::encode_inventory_item(&spec)?);
+        }
+        weapon.weapon_state = WeaponWireState {
+            clip: gun.clip,
+            chamber: gun.chamber,
+            jammed: gun.jammed,
+            parts,
+        };
+        Ok(())
+    }
+
+    pub(crate) fn projected_spec(
+        &self,
+        record: &ItemRecord,
+        world: &WorldState,
+        moves: &[(ItemId, ContainerKey, ContainerKey)],
+        depth: usize,
+    ) -> Result<Option<ItemWireSpec>, ProtocolError> {
         if depth > 8 {
             return Err(ProtocolError::InvalidField("inventory depth"));
         }
@@ -624,8 +733,9 @@ module Base {
             spec.visual_tint = visual.tint;
             spec.visual_textures = visual.textures;
         }
-        if spec.class == WireItemClass::Weapon {
-            spec.current_ammo = i32::from(world.ammo(record.id));
+        spec.current_ammo = i32::from(world.ammo(record.id));
+        if let Some(gun) = world.gun_state(record.id) {
+            self.apply_weapon_state(&mut spec, gun)?;
         }
         if spec.class == WireItemClass::Container {
             let key = ContainerKey::Bag(record.id);
@@ -649,6 +759,7 @@ module Base {
                 spec.contents.push(blob.to_vec());
             }
         }
+        spec.thermal = world.food_thermal(record.id);
         // The v5 remaining-fraction slot also stores drainable charges. Preserve them on reconnect.
         if spec.class == WireItemClass::Drainable && record.food_fraction < 1.0 {
             spec.remaining_uses = Some((record.food_fraction / spec.use_delta).round() as i32);
@@ -668,7 +779,7 @@ module Base {
             spec.unhappy_change *= remaining;
             spec.boredom_change *= remaining;
         }
-        Ok(Some(InventoryItem::from_wire_spec(&spec)?))
+        Ok(Some(spec))
     }
 
     fn lookup_def(&self, full_type: &str) -> Option<&ItemDef> {

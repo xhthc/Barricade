@@ -52,6 +52,9 @@ pub struct ServerConfig {
     pub animation_checksum: Option<String>,
     /// Optional stock game root containing media/scripts.
     pub game_dir: Option<PathBuf>,
+    /// Optional vehicle definitions for an embedded server without installed game data.
+    #[serde(skip)]
+    pub vehicle_script: Option<String>,
     pub sandbox_preset: String,
     #[serde(deserialize_with = "sandbox_values")]
     pub sandbox: BTreeMap<String, String>,
@@ -91,6 +94,7 @@ impl Default for ServerConfig {
             script_checksum: None,
             animation_checksum: None,
             game_dir: None,
+            vehicle_script: None,
             sandbox_preset: "Apocalypse".into(),
             sandbox: BTreeMap::new(),
             autosave_interval_secs: 60,
@@ -167,8 +171,62 @@ pub(crate) struct PvpSettings {
     pub disconnect_delay: u8,
 }
 
+/// Stock presets and save files may already provide an exact day. Only an
+/// explicit mode change without such a day needs to be resolved, before the
+/// shared sandbox settings are sent to clients.
+fn resolve_utility_days(
+    sandbox: &mut SandboxConfig,
+    overrides: &BTreeMap<String, String>,
+    world_seed: u64,
+) -> Result<(), crate::ServerError> {
+    for (mode, day_key, short_min, salt) in [
+        ("WaterShut", "WaterShutModifier", 0_u64, *b"WaterDay"),
+        ("ElecShut", "ElecShutModifier", 14_u64, *b"PowerDay"),
+    ] {
+        if !overrides.contains_key(mode) {
+            continue;
+        }
+        let day = match sandbox.get_i32(mode) {
+            Some(1) => -1,
+            Some(9) => i32::MAX,
+            Some(n @ 2..=8) => {
+                let (min, end) = match n {
+                    2 => (short_min, 30),
+                    3 => (short_min, 60),
+                    4 => (short_min, 180),
+                    5 => (short_min, 360),
+                    6 => (short_min, 1800),
+                    7 => (60, 180),
+                    _ => (180, 360),
+                };
+                let roll = barricade_formats::loot::mix64(world_seed ^ u64::from_be_bytes(salt));
+                (min + roll % (end - min)) as i32
+            }
+            _ => return Err(ConfigError::Invalid("utility shutoff mode must be in 1..=9").into()),
+        };
+        if !overrides.contains_key(day_key) {
+            sandbox.set(day_key, day.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 impl ServerConfig {
-    pub(crate) fn load_sandbox(&self) -> Result<(SandboxConfig, PvpSettings), crate::ServerError> {
+    pub(crate) fn vehicle_catalog(
+        &self,
+    ) -> Result<barricade_formats::VehicleCatalog, barricade_formats::FormatError> {
+        use barricade_formats::VehicleCatalog;
+        match (&self.game_dir, &self.vehicle_script) {
+            (Some(root), _) => VehicleCatalog::load_from_game_dir(root),
+            (None, Some(script)) => VehicleCatalog::parse_vehicles_str(script),
+            (None, None) => Ok(VehicleCatalog::default()),
+        }
+    }
+
+    pub(crate) fn load_sandbox(
+        &self,
+        world_seed: u64,
+    ) -> Result<(SandboxConfig, PvpSettings), crate::ServerError> {
         let mut overrides = SandboxConfig::save_overrides(&self.save_dir)?;
         let path = self.save_dir.join("sandbox.toml");
         match read_config(&path) {
@@ -215,6 +273,12 @@ impl ServerConfig {
                 ("ZombieLore.Strength", "2"),
                 ("ZombieLore.Toughness", "2"),
                 ("ZombieLore.Transmission", "1"),
+                ("ZombieLore.Mortality", "5"),
+                ("ZombieLore.Reanimate", "3"),
+                ("GeneratorFuelConsumption", "1.0"),
+                ("GeneratorTileRange", "20"),
+                ("GeneratorVerticalPowerRange", "3"),
+                ("TimeSinceApo", "1"),
                 ("ZombieConfig.PopulationMultiplier", "1.0"),
                 ("ZombieConfig.PopulationStartMultiplier", "1.0"),
                 ("FoodLootNew", "0.6"),
@@ -233,6 +297,7 @@ impl ServerConfig {
             )?
         };
         sandbox.apply_overrides(&overrides)?;
+        resolve_utility_days(&mut sandbox, &overrides, world_seed)?;
         Ok((sandbox, pvp))
     }
 

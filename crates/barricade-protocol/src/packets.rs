@@ -1,5 +1,8 @@
 //! Stock 42.23.0, non-Steam. Decoders receive the body after the wire header.
 
+#[path = "packets/item_codec/alarm.rs"]
+mod alarm;
+pub use alarm::AlarmClockState;
 mod auth;
 #[path = "packets/connection/bootstrap.rs"]
 mod bootstrap;

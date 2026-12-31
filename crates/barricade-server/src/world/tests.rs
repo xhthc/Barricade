@@ -298,6 +298,38 @@ fn death_transfers_inventory_once_and_corpse_loot_survives_restart() {
 }
 
 #[test]
+fn reanimation_moves_loot_once_and_closes_the_gap_in_a_stack() {
+    let mut world = two_players();
+    let item = world.mint_item("Base.Axe", 80, A).unwrap();
+    let id = world
+        .change_player_health(ALICE, HealthChange::Damage(100.))
+        .unwrap()
+        .unwrap();
+    let old = world.corpse(id).unwrap().key();
+    let second = world.create_corpse(POS, 5, CorpsePose::default()).unwrap();
+    let other = world
+        .mint_item("Base.Hat", 50, world.corpse(second).unwrap().key())
+        .unwrap();
+    world.life.risen.insert(id, 1.0);
+    world.lift_body(id);
+    assert_eq!(world.get_item(other).unwrap().location, old);
+    assert!(world.transfer_item(item, old, B, BOB).is_err());
+    world.assert_invariants();
+    let bytes = snapshot::encode(&world, "test").unwrap();
+    let mut restored = snapshot::decode(bytes.as_slice(), 5).unwrap().world;
+    restored.lift_body(id);
+    let dead = restored
+        .create_corpse(MOVED, 7, CorpsePose::default())
+        .unwrap();
+    restored.drop_carried_body(id, dead);
+    assert!(restored.corpse(id).is_none());
+    assert!(restored.life.risen.is_empty());
+    assert_eq!(restored.corpse(dead).unwrap().container_items, [item]);
+    assert_eq!(restored.get_item(other).unwrap().location, old);
+    restored.assert_invariants();
+}
+
+#[test]
 fn removing_empty_corpses_never_rebinds_ids_or_pending_loot() {
     let mut world = two_players();
     let first = world.create_corpse(POS, 5, CorpsePose::default()).unwrap();

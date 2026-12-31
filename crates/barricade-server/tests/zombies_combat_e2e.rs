@@ -462,6 +462,18 @@ async fn a_discharge_with_two_targets_consumes_one_round() {
         entries: vec![zombie_hit(0), zombie_hit(1)],
     };
     client.send(&shot.encode().unwrap().encode()).await;
+    let fields = client.game_reply(SYNC_HAND_WEAPON_FIELDS).await;
+    let mut r = fields.reader();
+    assert_eq!(r.read_i16_be().unwrap(), 0, "source player");
+    assert_eq!(r.read_u8().unwrap(), 7, "player inventory");
+    assert_eq!(r.read_i16_be().unwrap(), 0, "container owner");
+    assert_eq!(r.read_i32_be().unwrap(), 1, "equipped weapon");
+    assert_eq!(r.read_i32_be().unwrap(), 1, "only one round spent");
+    assert!(
+        !r.read_bool().unwrap(),
+        "offline fixture uses a single counter"
+    );
+    assert!(!r.read_bool().unwrap(), "no attached magazine");
     let reply = PlayerHitPacket::decode(&client.game_reply(PLAYER_HIT).await.payload).unwrap();
     assert!(reply.entries.iter().all(|e| e.hits[0].damage == 1.0));
     for _ in 0..2 {
@@ -856,7 +868,7 @@ async fn moving_across_cells_refreshes_server_map_and_delivers_every_chunk() {
             .await;
         let map = client.game_reply(SERVER_MAP).await;
         let map = ServerMapPacket::decode(&map.payload).unwrap();
-        assert_eq!((map.x, map.y, map.loaded), (pos.x, pos.y, [true; 9]));
+        assert_eq!((map.x, map.y, map.loaded), (pos.x, pos.y, vec![true; 9]));
         let center = pos.chunk_coord();
         let entries = (0..13)
             .map(|i| ZipRequest {
@@ -1093,3 +1105,6 @@ async fn vehicle_inventory_requires_an_existing_part_and_a_direct_bag() {
 
 #[path = "udp_e2e/medical.rs"]
 mod medical;
+
+#[path = "udp_e2e/thump_door.rs"]
+mod thump_door;

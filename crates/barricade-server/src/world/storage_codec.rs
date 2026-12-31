@@ -35,3 +35,20 @@ pub(super) fn count<E: From<ProtocolError>>(
     }
     Ok(len)
 }
+
+use super::ObjectKey;
+pub(super) fn write_key(w: &mut PacketWriter, k: ObjectKey) {
+    write_square(w, k.square);
+    w.write_u8(k.object_index);
+}
+pub(super) fn read_key(r: &mut PacketReader<'_>) -> Result<ObjectKey, ProtocolError> {
+    let square = read_square(r, ProtocolError::InvalidField("saved object square"))?;
+    let object_index = r.read_u8()?;
+    if object_index > 127 {
+        return Err(ProtocolError::InvalidField("invalid saved object key"));
+    }
+    Ok(ObjectKey {
+        square,
+        object_index,
+    })
+}

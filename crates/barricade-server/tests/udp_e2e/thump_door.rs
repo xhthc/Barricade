@@ -2,9 +2,7 @@
 
 //! Headless Build 42.23 door destruction, including mutable square-list indices.
 
-mod common;
-#[path = "common/udp.rs"]
-pub mod udp;
+use crate::{common, udp};
 
 use barricade_core::{ChunkCoord, SquareCoord, WorldPos};
 use barricade_formats::{ExtractedDoor, ExtractedWindow};

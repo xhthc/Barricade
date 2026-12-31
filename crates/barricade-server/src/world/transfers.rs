@@ -5,6 +5,24 @@ use barricade_core::{OnlineId, SquareCoord};
 use super::{ContainerKey, ItemId, WorldError, WorldState};
 
 impl WorldState {
+    pub(crate) fn restore_weapon_part(
+        &mut self,
+        part: super::life::SavedPart,
+        actor: OnlineId,
+    ) -> Result<(), WorldError> {
+        let location = ContainerKey::PlayerInventory(actor);
+        self.validate_destination(location)?;
+        self.insert_item(super::ItemRecord {
+            id: ItemId(part.id as u64),
+            full_type: part.ty,
+            condition: part.condition,
+            location,
+            food_fraction: 1.0,
+        })?;
+        self.changed();
+        Ok(())
+    }
+
     /// The stock bag reference names an item, never a path supplied by a client.
     pub(crate) fn container_root(&self, mut key: ContainerKey) -> Option<ContainerKey> {
         for _ in 0..8 {
@@ -47,6 +65,16 @@ impl WorldState {
             }
             _ => Ok(()),
         }
+    }
+
+    pub(crate) fn craft_source_valid(
+        &self,
+        id: ItemId,
+        key: ContainerKey,
+        actor: OnlineId,
+    ) -> bool {
+        self.validate_source(id, key, actor).is_ok()
+            && !self.container_index.contains_key(&ContainerKey::Bag(id))
     }
 
     pub(super) fn validate_source(

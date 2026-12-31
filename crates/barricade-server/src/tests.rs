@@ -58,7 +58,7 @@ fn save_overrides_merge_in_order_and_reject_bad_bounds() {
         "DayLength=3\nStatsDecrease=1\nZombieLore.Toughness=3\nFoodLoot=0.25\nPVP=true\n",
     )
     .unwrap();
-    let (cfg, pvp) = config.load_sandbox().unwrap();
+    let (cfg, pvp) = config.load_sandbox(config.world_seed).unwrap();
     assert!(pvp.enabled);
     assert_eq!(cfg.get_i32("DayLength"), Some(4));
     assert_eq!(cfg.get_i32("StatsDecrease"), Some(1));
@@ -73,8 +73,53 @@ fn save_overrides_merge_in_order_and_reject_bad_bounds() {
         "MuscleStrainFactor=nan",
     ] {
         std::fs::write(&toml, bad).unwrap();
-        assert!(config.load_sandbox().is_err(), "{bad}");
+        assert!(config.load_sandbox(config.world_seed).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn utility_modes_resolve_to_saved_world_days() {
+    fn days(seed: u64, mode: i32, override_water: Option<i32>) -> (i32, i32) {
+        let dir = crate::common::TestDir::new();
+        let mut config = ServerConfig {
+            save_dir: dir.0.clone(),
+            sandbox: [
+                ("WaterShut".into(), mode.to_string()),
+                ("ElecShut".into(), mode.to_string()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        if let Some(value) = override_water {
+            config
+                .sandbox
+                .insert("WaterShutModifier".into(), value.to_string());
+        }
+        let mut world = WorldState::with_seed(seed);
+        let (options, _) = world.configure_sandbox(&config).unwrap();
+        (
+            options.get_i32("WaterShutModifier").unwrap(),
+            options.get_i32("ElecShutModifier").unwrap(),
+        )
+    }
+    assert_eq!(days(17, 1, None), (-1, -1));
+    assert_eq!(days(17, 9, None), (i32::MAX, i32::MAX));
+    assert_eq!(days(17, 9, Some(41)), (41, i32::MAX));
+    for (mode, water_min, power_min, max) in [
+        (2, 0, 14, 30),
+        (3, 0, 14, 60),
+        (4, 0, 14, 180),
+        (5, 0, 14, 360),
+        (6, 0, 14, 1800),
+        (7, 60, 60, 180),
+        (8, 180, 180, 360),
+    ] {
+        let (water, power) = days(17, mode, None);
+        assert!((water_min..max).contains(&water));
+        assert!((power_min..max).contains(&power));
+        assert_eq!(days(17, mode, None), (water, power));
+    }
+    assert_ne!(days(17, 6, None), days(29, 6, None));
 }
 
 #[test]

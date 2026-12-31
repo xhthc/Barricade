@@ -765,7 +765,9 @@ mod tests {
                     .unwrap();
             }
         }
-        assert_eq!(totals, [169, 69, 243, 76, 50]); // chunks, doors (incl. 12 double/garage), containers, windows, trees
+        // A newly synthesized world uses seed zero. The same 169 chunks in the stock
+        // save contain 28 trees under its recorded seed (see the formats parity test).
+        assert_eq!(totals, [169, 69, 243, 76, 29]);
         assert_eq!(world.doors().len(), 69);
         assert!(world.door_for_object(door.square, 4).is_some());
         let key = crate::world::ContainerKey::object(table.square, 4, 0);

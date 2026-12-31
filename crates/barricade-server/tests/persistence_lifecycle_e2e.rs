@@ -876,7 +876,6 @@ async fn multi_class_loot_transfer_race_and_restart_no_reseed_over_udp() {
     create_alice.write_i16_be(0);
     alice.send(create_alice.as_slice()).await;
     alice.game_reply(packet_id::CREATE_PLAYER).await;
-    alice.game_reply(packet_id::SERVER_MAP).await;
     alice.game_reply(packet_id::META_DATA).await;
     alice.game_reply(packet_id::CLIMATE_MANAGER).await;
     alice.finish_loading().await;
@@ -892,6 +891,7 @@ async fn multi_class_loot_transfer_race_and_restart_no_reseed_over_udp() {
     alice.game_reply(packet_id::PLAYER_ROLE).await;
     alice.game_reply(packet_id::SERVER_MAP).await;
     alice.game_reply(packet_id::CLIMATE_MANAGER).await;
+    alice.game_reply(packet_id::SYNC_CLOCK).await;
     alice.game_reply(packet_id::META_DATA).await;
 
     let chest_cid = ContainerId::ObjectContainer {
@@ -1030,6 +1030,7 @@ async fn multi_class_loot_transfer_race_and_restart_no_reseed_over_udp() {
     alice2.game_reply(packet_id::PLAYER_ROLE).await;
     alice2.game_reply(packet_id::SERVER_MAP).await;
     alice2.game_reply(packet_id::CLIMATE_MANAGER).await;
+    alice2.game_reply(packet_id::SYNC_CLOCK).await;
     alice2.game_reply(packet_id::META_DATA).await;
     alice2.game_reply(packet_id::PLAYER_STATS).await;
 

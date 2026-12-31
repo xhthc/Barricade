@@ -97,6 +97,8 @@ pub struct Client {
     pending: std::collections::VecDeque<WireEnvelope>,
     pub joined_clothing: std::collections::BTreeMap<i16, SyncClothingPacket>,
     pub native_muldraugh: bool,
+    pub bootstrap_clock: Option<GameTimePacket>,
+    pub join_climate: Option<ClimateManagerPacket>,
 }
 
 impl Client {
@@ -116,6 +118,8 @@ impl Client {
             pending: Default::default(),
             joined_clothing: Default::default(),
             native_muldraugh: false,
+            bootstrap_clock: None,
+            join_climate: None,
         };
         let request = OfflinePacket::OpenConnectionRequest1(OpenConnectionRequest1 {
             protocol_version: DEFAULT_PROTOCOL_VERSION,
@@ -375,6 +379,7 @@ impl Client {
                                     | 20
                                     | 28
                                     | 149
+                                    | 151
                                     | 180
                                     | 183
                                     | 198
@@ -475,27 +480,35 @@ impl Client {
     }
 
     pub async fn game_reply(&mut self, id: PacketId) -> GamePacketFrame {
-        let WireEnvelope::Game(frame) = self.receive_app().await else {
-            panic!("expected game packet")
-        };
-        assert_eq!(frame.id, id);
-        frame
+        self.next_reply(id, false).await
     }
 
     pub async fn game_reply_skip_heartbeat(&mut self, id: PacketId) -> GamePacketFrame {
-        loop {
-            let WireEnvelope::Game(frame) = self.receive_app().await else {
-                panic!("expected game packet")
-            };
-            if (frame.id == packet_id::PLAYER_UPDATE_RELIABLE
-                || frame.id == packet_id::PLAYER_STATS)
-                && id != frame.id
-            {
-                continue;
+        self.next_reply(id, true).await
+    }
+
+    async fn next_reply(&mut self, id: PacketId, skip_heartbeat: bool) -> GamePacketFrame {
+        timeout(DEADLINE, async {
+            loop {
+                let WireEnvelope::Game(frame) = self.receive_app().await else {
+                    panic!("expected game packet")
+                };
+                if id != frame.id
+                    && (matches!(frame.id, packet_id::SYNC_CLOCK | packet_id::CLIMATE_MANAGER)
+                        || skip_heartbeat
+                            && matches!(
+                                frame.id,
+                                packet_id::PLAYER_UPDATE_RELIABLE | packet_id::PLAYER_STATS
+                            ))
+                {
+                    continue;
+                }
+                assert_eq!(frame.id, id);
+                return frame;
             }
-            assert_eq!(frame.id, id);
-            return frame;
-        }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("waiting for {id}"))
     }
 
     pub async fn begin_login(&mut self, username: &str, pipelined: bool) {
@@ -572,10 +585,9 @@ impl Client {
         assert!(details.len() > 1024 && details.ends_with(b"DICTIONARY_PACKET_END"));
         self.send(&[134, 0, 43, 3, 0]).await;
         let clock = self.game_reply(packet_id::SYNC_CLOCK).await;
-        assert_eq!(
-            GameTimePacket::decode(&clock.payload).unwrap().time_of_day,
-            9.0
-        );
+        let clock = GameTimePacket::decode(&clock.payload).unwrap();
+        assert!((0.0..24.0).contains(&clock.time_of_day) && clock.nights_survived >= 0);
+        self.bootstrap_clock = Some(clock);
         self.send(
             &LoadPlayerProfileRequest { slot: 0 }
                 .encode()
@@ -813,7 +825,6 @@ impl Client {
                 );
             }
             for (id, len) in [
-                (packet_id::SERVER_MAP, 26),
                 (packet_id::META_DATA, 19),
                 (packet_id::CLIMATE_MANAGER, 152),
             ] {
@@ -852,18 +863,18 @@ impl Client {
             assert_eq!(decoded.role, WireRole::user());
         }
         let server_map = self.game_reply(packet_id::SERVER_MAP).await;
-        assert_eq!(server_map.payload.len() + 3, 26);
+        let flags = if grid_width <= 17 { 9 } else { 16 };
+        assert_eq!(server_map.payload.len(), 10 + flags + 4);
+        assert!(server_map.payload[10..10 + flags].iter().all(|b| *b == 1));
+        assert_eq!(&server_map.payload[10 + flags..], &[0; 4]);
         let decoded_map = ServerMapPacket::decode(&server_map.payload).unwrap();
         assert_eq!(decoded_map.slot, 0);
         assert_eq!(decoded_map.chunk_grid_width, grid_width);
-        assert_eq!(
-            self.game_reply(packet_id::CLIMATE_MANAGER)
-                .await
-                .payload
-                .len()
-                + 3,
-            152
-        );
+        let climate = self.game_reply(packet_id::CLIMATE_MANAGER).await;
+        assert_eq!(climate.payload.len() + 3, 152);
+        self.join_climate = Some(ClimateManagerPacket::decode(&climate.payload).unwrap());
+        let clock = self.game_reply(packet_id::SYNC_CLOCK).await;
+        GameTimePacket::decode(&clock.payload).unwrap();
         let meta = self.game_reply(packet_id::META_DATA).await;
         assert_eq!(meta.payload.len() + 3, 19);
         assert_eq!(

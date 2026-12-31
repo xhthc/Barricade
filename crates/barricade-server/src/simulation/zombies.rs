@@ -105,6 +105,7 @@ impl ZombiePeer {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ZombieEntity {
     pub id: ZombieId,
+    pub player_body: Option<i16>,
     pub pos: WorldPos,
     pub facing: f32,
     pub outfit_id: i32,
@@ -247,6 +248,7 @@ impl ZombieAuthorityManager {
         let id = self.ids.allocate(self.now_ms)?;
         let mut zombie = ZombieEntity {
             id,
+            player_body: None,
             pos,
             facing: 0.0,
             outfit_id,
@@ -262,6 +264,12 @@ impl ZombieAuthorityManager {
         zombie.update_owner(self.now_ms, &self.peers);
         self.entities.insert(id, zombie);
         Some(id)
+    }
+
+    pub(crate) fn reanimate(&mut self, body: i16, pos: WorldPos, outfit: i32) -> Option<()> {
+        let id = self.spawn_zombie(pos, outfit)?;
+        self.entities.get_mut(&id)?.player_body = Some(body);
+        Some(())
     }
 
     /// Retire the runtime ID; the former owner can still report the corpse's final pose.

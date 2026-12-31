@@ -62,6 +62,52 @@ impl HealthChange {
 }
 
 impl WorldState {
+    // Keep the persistent inventory under a negative, non-addressable index while
+    // the zombie lives. On restart the saved body and deadline recreate the owner.
+    pub(crate) fn lift_body(&mut self, id: i16) {
+        let Some(body) = self.corpse(id) else { return };
+        let sq = square(body.pos);
+        let index = body.static_moving_index as usize;
+        let Some(ids) = self.corpse_ids.get_mut(&sq) else {
+            return;
+        };
+        if ids.get(index) != Some(&id) {
+            return;
+        }
+        ids.remove(index);
+        let shifted: Vec<_> = ids.iter().skip(index).copied().collect();
+        self.reindex_body(id, !id);
+        for (offset, body) in shifted.into_iter().enumerate() {
+            self.reindex_body(body, (index + offset) as i16);
+        }
+        self.changed();
+    }
+
+    fn reindex_body(&mut self, id: i16, index: i16) {
+        if let Some(Some(body)) = self.corpses.get_mut(id as usize) {
+            let from = body.key();
+            body.static_moving_index = index;
+            let to = body.key();
+            self.rebind_inventory(from, to);
+        }
+    }
+
+    pub(crate) fn drop_carried_body(&mut self, id: i16, dead: i16) {
+        let Some(to) = self.corpse(dead).map(CorpseRecord::key) else {
+            return;
+        };
+        if let Some(slot) = self.corpses.get_mut(id as usize)
+            && let Some(carried) = slot.take_if(|body| body.static_moving_index == !id)
+        {
+            self.rebind_inventory(carried.key(), to);
+            if let Some(target) = self.corpse_mut(to) {
+                target.container_items = carried.container_items;
+            }
+            self.life.risen.remove(&id);
+            self.changed();
+        }
+    }
+
     pub(super) fn has_combat_state(&self) -> bool {
         !self.corpses.is_empty()
             || !self.ammo.is_empty()
@@ -75,7 +121,7 @@ impl WorldState {
         self.corpses.iter().map(Option::as_ref)
     }
 
-    /// Available discharges including any chambered round. New weapons are empty.
+    /// Stock currentAmmoCount, excluding any separately recorded chambered round.
     pub fn ammo(&self, id: ItemId) -> u16 {
         self.ammo.get(&id).copied().unwrap_or_default()
     }
@@ -117,6 +163,9 @@ impl WorldState {
 
     /// Only the last body can leave a square without shifting the other wire indices.
     pub(crate) fn remove_empty_corpse(&mut self, body_id: i16) -> bool {
+        if self.life.risen.contains_key(&body_id) {
+            return false;
+        }
         let Ok(slot) = usize::try_from(body_id) else {
             return false;
         };

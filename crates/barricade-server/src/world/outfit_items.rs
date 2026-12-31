@@ -14,6 +14,49 @@ impl WorldState {
         self.outfit_items.get(&id)
     }
 
+    /// Re-key the exact owned wearable and its direct children without re-minting bag contents.
+    /// All ownership and allocation checks precede the first mutation.
+    pub(crate) fn replace_wearable(
+        &mut self,
+        old: ItemId,
+        new: super::ItemRecord,
+        slot: &str,
+        actor: barricade_core::OnlineId,
+    ) -> Result<(), WorldError> {
+        let root = ContainerKey::PlayerInventory(actor);
+        self.validate_source(old, root, actor)?;
+        self.validate_destination(root)?;
+        if new.id.0 != self.next_item_id
+            || new.location != root
+            || new.id.0 >= barricade_protocol::packets::STARTER_ITEM_BASE as u64
+        {
+            return Err(WorldError::InvalidItemId(new.id));
+        }
+        let fresh = new.id;
+        self.insert_item(new)?;
+        self.next_item_id += 1;
+        if let Some(children) = self.container_index.remove(&ContainerKey::Bag(old)) {
+            for id in &children {
+                if let Some(child) = self.items.get_mut(id) {
+                    child.location = ContainerKey::Bag(fresh);
+                }
+            }
+            self.container_index
+                .insert(ContainerKey::Bag(fresh), children);
+        }
+        self.unindex_item(old, root);
+        self.items.remove(&old);
+        if let Some(mut appearance) = self.outfit_items.remove(&old) {
+            appearance.slot = slot.to_owned();
+            self.outfit_items.insert(fresh, appearance);
+        }
+        if let Some(state) = self.survival_items.remove(&old) {
+            self.survival_items.insert(fresh, state);
+        }
+        self.changed();
+        Ok(())
+    }
+
     pub(crate) fn mint_outfit_item(
         &mut self,
         item: ResolvedOutfitItem,

@@ -511,6 +511,52 @@ impl StatePacket {
         CLIMB_VAULT_STATES.contains(&self.state_class.as_str())
     }
 
+    /// Extract only the two stock falling-state parameter types. The rest of the table
+    /// stays opaque for forwarding; a duplicate or mistyped injury parameter is rejected.
+    pub fn landing_params(&self) -> Result<(bool, Option<f32>, bool), ProtocolError> {
+        let mut r = PacketReader::new(&self.params_raw);
+        let mut budget = MAX_P_ENTRIES;
+        let count = usize::try_from(r.read_i32_be()?)
+            .map_err(|_| ProtocolError::InvalidField("state params"))?;
+        check_limit("state params", count, budget)?;
+        budget -= count;
+        let (mut trip, mut speed, mut climb) = (None, None, None);
+        for _ in 0..count {
+            let key = match r.read_u8()? {
+                1 => Some(r.read_string_limited(MAX_TEXT)?),
+                0 => {
+                    r.read_i32_be()?;
+                    None
+                }
+                2 => {
+                    require(r.read_f64_be()?.is_finite(), "state param key")?;
+                    None
+                }
+                _ => return Err(ProtocolError::InvalidField("state param key")),
+            };
+            let tag = r.read_u8()?;
+            match key.as_deref() {
+                Some("bump_fall") => {
+                    require(tag == 5 && trip.is_none(), "bump fall")?;
+                    trip = Some(r.read_bool()?);
+                }
+                Some("landing_impact") => {
+                    require(tag == 28 && speed.is_none(), "landing impact")?;
+                    let v = r.read_f32_be()?;
+                    require(v.is_finite(), "landing speed")?;
+                    speed = Some(v);
+                }
+                Some("climbing") => {
+                    require(tag == 5 && climb.is_none(), "landing climbing")?;
+                    climb = Some(r.read_bool()?);
+                }
+                _ => skip_p_value(&mut r, tag, 0, &mut budget)?,
+            }
+        }
+        r.ensure_eof()?;
+        Ok((trip.unwrap_or(false), speed, climb.unwrap_or(false)))
+    }
+
     #[must_use]
     pub fn with_player_online_id(mut self, online_id: OnlineId) -> Self {
         self.char_online_id = online_id.0;
@@ -842,6 +888,12 @@ impl ItemStatsPacket {
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
+        Self::decode_with_thermal(payload).map(|(packet, _)| packet)
+    }
+
+    pub fn decode_with_thermal(
+        payload: &[u8],
+    ) -> Result<(Self, super::FoodThermal), ProtocolError> {
         check_limit("ItemStats", payload.len(), 4096)?;
         let mut r = PacketReader::new(payload);
         let container = ContainerId::read(&mut r)?;
@@ -854,11 +906,18 @@ impl ItemStatsPacket {
         require(!r.read_bool()?, "item stats fluid container unsupported")?;
         let heat = r.read_f32_be()?;
         require(heat.is_finite(), "item stats heat")?;
+        let mut thermal = super::FoodThermal {
+            heat,
+            ..Default::default()
+        };
         let food = if r.read_bool()? {
             let mask = r.read_u32_be()?;
+            thermal.cooked = mask & 4 != 0;
+            thermal.burnt = mask & 8 != 0;
             require(mask & !0x03FF_FFFF == 0, "item stats food mask")?;
             if mask & 0x0000_0010 != 0 {
-                require(r.read_f32_be()?.is_finite(), "cookingTime")?;
+                thermal.cooking_time = r.read_f32_be()?;
+                require(thermal.cooking_time.is_finite(), "cookingTime")?;
             }
             if mask & 0x0000_0020 != 0 {
                 require(r.read_f32_be()?.is_finite(), "minutesToCook")?;
@@ -982,26 +1041,69 @@ impl ItemStatsPacket {
             None
         };
         r.ensure_eof()?;
-        Ok(Self {
-            container,
-            item_id,
-            condition,
-            uses,
-            used_delta,
-            heat,
-            food,
-            wet_cooldown,
-        })
+        Ok((
+            Self {
+                container,
+                item_id,
+                condition,
+                uses,
+                used_delta,
+                heat,
+                food,
+                wet_cooldown,
+            },
+            thermal,
+        ))
     }
 
     pub fn encode(&self) -> Result<GamePacketFrame, ProtocolError> {
+        self.encode_item_stats(
+            super::FoodThermal {
+                heat: self.heat,
+                ..Default::default()
+            },
+            0.0,
+            0.0,
+        )
+    }
+
+    /// The receiver clears absent cooking thresholds, so preserve the script values when updating food.
+    pub fn encode_with_cooking(
+        &self,
+        thermal: super::FoodThermal,
+        minutes_to_cook: f32,
+        minutes_to_burn: f32,
+    ) -> Result<GamePacketFrame, ProtocolError> {
+        require(
+            self.food.is_some()
+                && minutes_to_cook.is_finite()
+                && minutes_to_cook >= 0.0
+                && minutes_to_burn.is_finite()
+                && minutes_to_burn >= 0.0,
+            "food cooking thresholds",
+        )?;
+        self.encode_item_stats(thermal, minutes_to_cook, minutes_to_burn)
+    }
+
+    fn encode_item_stats(
+        &self,
+        t: super::FoodThermal,
+        minutes_to_cook: f32,
+        minutes_to_burn: f32,
+    ) -> Result<GamePacketFrame, ProtocolError> {
+        require(t.valid() && t.heat == self.heat, "food temperature")?;
         let mut w = PacketWriter::with_capacity(64);
         self.write_common_fields(&mut w)?;
         w.write_bool(false); // no FluidContainer delta
         w.write_f32_be(self.heat);
         if let Some(food) = &self.food {
             w.write_bool(true);
-            let mut mask = 0x0004_0000u32; // poisonPower always written by stock ItemStatsPacket
+            let mut mask = 0x0004_0000u32
+                | (u32::from(t.cooked) << 2)
+                | (u32::from(t.burnt) << 3)
+                | (u32::from(t.cooking_time != 0.0) << 4)
+                | (u32::from(minutes_to_cook != 0.0) << 5)
+                | (u32::from(minutes_to_burn != 0.0) << 6); // poisonPower always written by stock ItemStatsPacket
             if food.hung_change.is_some() {
                 mask |= 0x0000_0080;
             }
@@ -1021,6 +1123,15 @@ impl ItemStatsPacket {
                 mask |= 0x0020_0000;
             }
             w.write_u32_be(mask);
+            if t.cooking_time != 0.0 {
+                w.write_f32_be(t.cooking_time);
+            }
+            if minutes_to_cook != 0.0 {
+                w.write_f32_be(minutes_to_cook);
+            }
+            if minutes_to_burn != 0.0 {
+                w.write_f32_be(minutes_to_burn);
+            }
             if let Some(v) = food.hung_change {
                 require(v.is_finite(), "hungChange")?;
                 w.write_f32_be(v);

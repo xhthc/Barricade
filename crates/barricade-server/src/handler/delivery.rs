@@ -52,7 +52,7 @@ pub(super) fn packet_delivery_policy(id: PacketId) -> (Reliability, ChannelId) {
             | 301..=304,
         ) => (ReliableOrdered, ChannelId(0)),
         PacketId(33 | 58 | 120..=130 | 132 | 143 | 199 | 305) => (ReliableOrdered, ChannelId(1)),
-        PacketId(149..=151) => (Reliable, ChannelId(1)),
+        SYNC_ITEM_FIELDS | PacketId(150) | SYNC_HAND_WEAPON_FIELDS => (Reliable, ChannelId(1)),
         SYNC_ISO_OBJECT | PacketId(215 | 216) => (Reliable, ChannelId(3)),
         SERVER_MAP => (ReliableOrdered, ChannelId(4)),
         PacketId(40..=44) => (Reliable, ChannelId(4)),

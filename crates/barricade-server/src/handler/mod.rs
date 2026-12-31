@@ -12,9 +12,13 @@ mod chunks;
 mod clothing;
 #[path = "simulation/combat.rs"]
 mod combat;
+#[path = "player_actions/crafting.rs"]
+mod crafting;
 #[path = "house_actions/curtains.rs"]
 mod curtains;
 mod delivery;
+#[path = "player_actions/firearms.rs"]
+mod firearms;
 #[path = "player_actions/hotbar.rs"]
 mod hotbar;
 #[path = "house_actions/house.rs"]
@@ -28,6 +32,8 @@ mod medical;
 mod player_sync;
 #[path = "house_actions/survival.rs"]
 mod survival;
+#[path = "simulation/utilities.rs"]
+mod utilities;
 mod world_objects;
 #[path = "simulation/zombies.rs"]
 mod zombies;
@@ -106,6 +112,8 @@ struct PmChatRoom {
 
 pub(crate) struct ProtocolHandler {
     accounts: crate::auth::AccountStore,
+    crafting: crafting::CraftingState,
+    corpse_views: combat::CorpseViews,
     auth_policy: crate::auth::AuthPolicy,
     login_jobs: crate::auth::LoginJobs,
     outfits: Option<barricade_formats::OutfitCatalog>,
@@ -136,6 +144,7 @@ pub(crate) struct ProtocolHandler {
     zombies: Option<zombies::Replication>,
 }
 
+#[derive(Debug)]
 pub(crate) enum DispatchError {
     Invalid(ProtocolError),
     AccessDenied(String),
@@ -191,12 +200,65 @@ fn resource_frames(parts: Vec<WorldDataChunk>) -> Result<Vec<Vec<GamePacketFrame
 }
 
 impl ProtocolHandler {
+    fn build_equip_sync(
+        &self,
+        online_id: OnlineId,
+        primary_id: Option<ItemId>,
+        secondary_id: Option<ItemId>,
+        world: &WorldState,
+    ) -> Result<EquipSync, ProtocolError> {
+        let hand = |id: Option<ItemId>| -> Result<_, ProtocolError> {
+            let Some(item) = id.and_then(|id| world.get_item(id)) else {
+                return Ok(HandStatus::Empty);
+            };
+            Ok(self
+                .items
+                .encode_wire_item_blob(item, world)?
+                .map_or(HandStatus::Empty, HandStatus::item))
+        };
+        let primary = hand(primary_id)?;
+        let secondary = match (primary_id, secondary_id) {
+            (Some(p), Some(s)) if p == s && !matches!(primary, HandStatus::Empty) => {
+                HandStatus::SameAsPrimary
+            }
+            _ => hand(secondary_id)?,
+        };
+        Ok(EquipSync {
+            online_id,
+            primary,
+            secondary,
+        })
+    }
+
     pub fn new(
         config: &ServerConfig,
         chunks: Box<dyn ChunkProvider>,
         spawn: WorldPos,
         world: &mut WorldState,
     ) -> Result<Self, ServerError> {
+        let vehicles = config.vehicle_catalog()?;
+        if !vehicles.is_empty() {
+            let parts = vehicles
+                .iter()
+                .map(|(_, def)| def.parts.len())
+                .max()
+                .unwrap_or_default();
+            for key in world.occupied_containers() {
+                if let ContainerKey::VehiclePart {
+                    vehicle_id,
+                    part_index,
+                    ..
+                } = key
+                    && part_index as usize >= parts
+                {
+                    warn!(
+                        vehicle_id,
+                        part_index, "saved vehicle part is outside the installed catalog"
+                    );
+                }
+            }
+            info!(vehicles = vehicles.len(), "loaded vehicle catalog");
+        }
         let catalog = if let Some(root) = &config.game_dir {
             let report = ItemCatalog::load_dir(&root.join("media/scripts"))?;
             info!(
@@ -333,6 +395,8 @@ impl ProtocolHandler {
         let auth_policy = config.auth_policy()?;
         Ok(Self {
             accounts,
+            crafting: crafting::CraftingState::load(config.game_dir.as_deref())?,
+            corpse_views: Default::default(),
             auth_policy,
             login_jobs: Default::default(),
             outfits,
@@ -412,6 +476,8 @@ impl ProtocolHandler {
         self.pending_data.remove(&peer);
         self.pending_chunks.remove(&peer);
         self.disconnect_house(peer);
+        self.corpse_views.disconnect(peer);
+        self.cancel_craft(peer, None);
         for tx in self
             .pending_transactions
             .extract_if(.., |tx| tx.peer == peer)
@@ -440,7 +506,7 @@ impl ProtocolHandler {
     ) -> Vec<ServerCommand> {
         let mut out = Vec::new();
 
-        out.extend(self.poll_logins(sessions));
+        out.extend(self.poll_logins(sessions, world));
         self.flush_chunks(sessions, world, &mut out);
 
         let due_tx: Vec<_> = self
@@ -461,6 +527,10 @@ impl ProtocolHandler {
             .extract_if(.., |action| action.due_at <= now)
             .collect();
         for action in due_actions {
+            if matches!(&action.kind, ScheduledActionKind::Maintenance(_)) {
+                self.poll_maintenance_action(action, now, sessions, world, &mut out);
+                continue;
+            }
             if let Some(id) = action.reserved_item {
                 self.reserved_items.remove(&id);
             }
@@ -469,6 +539,9 @@ impl ProtocolHandler {
             }
         }
 
+        self.poll_crafting(now, sessions, world, &mut out);
+        self.tick_world_life(sessions, world, &mut out);
+        self.poll_cooking(now, sessions, world, &mut out);
         self.poll_house(now, sessions, world, &mut out);
         if let Some(zombies) = &mut self.zombies {
             let elapsed = now.saturating_duration_since(self.started);

@@ -192,6 +192,41 @@ impl ProtocolHandler {
                 {
                     return Err(ProtocolError::InvalidField("state character").into());
                 }
+                if let Some((wounds, death)) = crate::combat::accept_landing(
+                    session,
+                    world,
+                    &self.items,
+                    &pkt,
+                    self.started.elapsed().as_millis() as u64,
+                )
+                .map_err(|_| invalid())?
+                {
+                    let stats = session.player_stats_packet().encode()?;
+                    let mask = Treatment::Bandage { apply: false }.sync_mask()
+                        | (1 << 6)
+                        | (1 << 27)
+                        | (1 << 40);
+                    let frames = session
+                        .parts
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| wounds & (1 << i) != 0)
+                        .map(|(i, p)| p.sync_treatment(online_id, i as u8, mask))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    for wound in frames {
+                        out.push(game(peer, wound.clone()));
+                        Self::relay_player(sessions, world, online_id, wound, &mut out);
+                    }
+                    self.player_damage(
+                        sessions,
+                        world,
+                        online_id,
+                        CharacterId::Unknown,
+                        death,
+                        &mut out,
+                    )?;
+                    out.push(game(peer, stats));
+                }
                 pkt.with_player_online_id(online_id).encode()?
             }
             PLAYER_UPDATE_RELIABLE | PLAYER_UPDATE_UNRELIABLE => {
@@ -214,13 +249,12 @@ impl ProtocolHandler {
                 }
                 if before != world.player(online_id).ok_or_else(invalid)?.chunk() {
                     world.refresh_chunk_interest(online_id);
+                    if let Some(player) = world.player(online_id) {
+                        self.corpse_views.retain(peer, &player.loaded_chunks);
+                    }
                     out.push(game(
                         peer,
-                        ServerMapPacket {
-                            chunk_grid_width: session.chunk_grid_width,
-                            ..ServerMapPacket::initial(0, pos)
-                        }
-                        .encode()?,
+                        ServerMapPacket::for_grid(0, pos, session.chunk_grid_width)?.encode()?,
                     ));
                 }
                 session.last_movement_tx = Some(Instant::now());
@@ -235,35 +269,6 @@ impl ProtocolHandler {
         };
         Self::relay_player(sessions, world, online_id, relay, &mut out);
         Ok(out)
-    }
-    pub(super) fn build_equip_sync(
-        &self,
-        online_id: OnlineId,
-        primary_id: Option<ItemId>,
-        secondary_id: Option<ItemId>,
-        world: &WorldState,
-    ) -> Result<EquipSync, ProtocolError> {
-        let hand = |id: Option<ItemId>| -> Result<_, ProtocolError> {
-            let Some(item) = id.and_then(|id| world.get_item(id)) else {
-                return Ok(HandStatus::Empty);
-            };
-            Ok(self
-                .items
-                .encode_wire_item_blob(item, world)?
-                .map_or(HandStatus::Empty, HandStatus::item))
-        };
-        let primary = hand(primary_id)?;
-        let secondary = match (primary_id, secondary_id) {
-            (Some(p), Some(s)) if p == s && !matches!(primary, HandStatus::Empty) => {
-                HandStatus::SameAsPrimary
-            }
-            _ => hand(secondary_id)?,
-        };
-        Ok(EquipSync {
-            online_id,
-            primary,
-            secondary,
-        })
     }
 }
 

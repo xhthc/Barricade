@@ -20,6 +20,7 @@ pub mod packet_id {
     pub const PLAY_WORLD_SOUND: PacketId = PacketId(183);
     pub const PLAYER_EFFECTS: PacketId = PacketId(171);
     pub const SYNC_ITEM_FIELDS: PacketId = PacketId(149);
+    pub const SYNC_HAND_WEAPON_FIELDS: PacketId = PacketId(151);
     pub const SYNC_PLAYER_FIELDS: PacketId = PacketId(28);
     pub const ADD_XP_MULTIPLIER: PacketId = PacketId(20);
     pub const EQUIP: PacketId = PacketId(19);

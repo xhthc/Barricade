@@ -130,27 +130,7 @@ pub(crate) struct BarricadeStore {
 fn invalid() -> ProtocolError {
     ProtocolError::InvalidField("invalid house barricade/tree snapshot")
 }
-fn write_key(w: &mut PacketWriter, k: ObjectKey) {
-    w.write_i32_be(k.square.x);
-    w.write_i32_be(k.square.y);
-    w.write_i8(k.square.z);
-    w.write_u8(k.object_index);
-}
-fn read_key(r: &mut PacketReader<'_>) -> Result<ObjectKey, ProtocolError> {
-    let square = SquareCoord {
-        x: r.read_i32_be()?,
-        y: r.read_i32_be()?,
-        z: r.read_i8()?,
-    };
-    let object_index = r.read_u8()?;
-    if !SquareCoord::is_valid_z(square.z) || object_index > 127 {
-        return Err(invalid());
-    }
-    Ok(ObjectKey {
-        square,
-        object_index,
-    })
-}
+use super::storage_codec::{read_key, write_key};
 impl BarricadeStore {
     pub(crate) fn is_empty(&self) -> bool {
         self.layers.is_empty() && self.trees.is_empty() && self.felled.is_empty()
@@ -288,10 +268,7 @@ impl WorldState {
         actor: barricade_core::OnlineId,
     ) -> bool {
         let inv = super::ContainerKey::PlayerInventory(actor);
-        self.validate_source(id, inv, actor).is_ok()
-            && !self
-                .container_index
-                .contains_key(&super::ContainerKey::Bag(id))
+        self.craft_source_valid(id, inv, actor)
     }
     pub(crate) fn preview_house_item(
         &self,

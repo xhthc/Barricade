@@ -1,5 +1,7 @@
 //! Build `42.23.0` (`WorldVersion 253`) `IsoChunk` synthesizer, verifier, and bounded `NativeMapLoader`.
 
+mod biome;
+mod forest;
 mod loader;
 mod synth;
 mod verify;
@@ -381,6 +383,7 @@ pub struct NativeMapLoader {
     max_cached_cells: usize,
     cache: VecDeque<(CellCoord, CellCacheEntry)>,
     tile_defs: Option<TileDefinitions>,
+    worldgen_seed: i32,
 }
 
 impl NativeMapLoader {
@@ -400,6 +403,7 @@ impl NativeMapLoader {
             max_cached_cells: cap,
             cache: VecDeque::with_capacity(cap),
             tile_defs: None,
+            worldgen_seed: 0,
         }
     }
 
@@ -465,17 +469,38 @@ impl NativeMapLoader {
         .transpose()
     }
 
-    /// Read tile stacks against their own cached cell dictionary, including at cell boundaries.
+    /// Read tile stacks with the same forest placements used for streamed chunks.
     pub fn with_chunk_tiles<T>(
         &mut self,
         coord: ChunkCoord,
         visit: impl FnOnce(&LotChunkTiles, &LotHeaderFull, Option<&TileDefinitions>) -> T,
     ) -> Result<Option<T>, FormatError> {
-        let Some((loaded, tiles, _, _)) =
+        let Some((loaded, mut tiles, _, _)) =
             load_cached_chunk_tiles(&self.map_dir, self.max_cached_cells, &mut self.cache, coord)?
         else {
             return Ok(None);
         };
+        if let (Some(forest), Some(defs)) = (&mut loaded.forest, &self.tile_defs) {
+            forest.apply(
+                &mut tiles,
+                &loaded.header,
+                coord,
+                defs,
+                self.worldgen_seed,
+                |x, y| {
+                    crate::lotpack::parse_lotpack_chunk_indexed(
+                        &loaded.lotpack_bytes,
+                        &loaded.index,
+                        &loaded.header,
+                        x,
+                        y,
+                    )
+                },
+            )?;
+            return Ok(Some(forest.with_names(&mut loaded.header, |header| {
+                visit(&tiles, header, Some(defs))
+            })));
+        }
         Ok(Some(visit(&tiles, &loaded.header, self.tile_defs.as_ref())))
     }
 

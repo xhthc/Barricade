@@ -437,6 +437,7 @@ impl ProtocolHandler {
                 ));
             }
         }
+        self.corpse_views.retain(peer, subscribed);
         self.sync_corpses(out, peer, world, visible)?;
         for key in world.occupied_containers() {
             match key {
@@ -683,6 +684,9 @@ mod tests {
                 panic!("expected reply")
             };
             let frame = GamePacketFrame::decode(packet.payload).unwrap();
+            if matches!(frame.id, packet_id::SYNC_CLOCK | packet_id::CLIMATE_MANAGER) {
+                continue;
+            }
             if frame.id == packet_id::CANCEL_ZIP_LIST {
                 assert_eq!(&frame.payload[..], same.as_slice());
                 unchanged = true;

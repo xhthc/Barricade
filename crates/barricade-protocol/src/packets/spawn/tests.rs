@@ -90,6 +90,63 @@ fn customization_is_variable_length_and_strictly_bounded() {
 }
 
 #[test]
+fn starter_watch_saves_and_switches_the_v253_alarm_subclass() {
+    let mut req = request();
+    req.worn.truncate(1);
+    req.worn[0].item_type = "WristWatch_Left_ClassicBrown".into();
+    req.worn[0].body_location = "base:leftwrist".into();
+    let mut player =
+        CreatePlayerResponse::from_request(&req, 31, POS, "test", |_| Some(1)).unwrap();
+    let stats = fresh_stats();
+    let legacy = player.encode_saved(&stats).unwrap();
+    let mut previous = CreatePlayerResponse::decode_saved(2, &legacy, &stats).unwrap();
+    previous.resolve_starter_alarms(|_| Some(true)).unwrap();
+    let SpawnItemKind::Clothing { alarm, .. } = &mut previous.inventory[0].kind else {
+        unreachable!()
+    };
+    assert_eq!(*alarm, Some(AlarmClockState::default()));
+    *alarm = Some(AlarmClockState {
+        hour: 7,
+        minutes: 25,
+        set: true,
+        ring_since: 1.5,
+        force_dont_ring: 12,
+    });
+    let saved = previous.encode_saved(&stats).unwrap();
+    assert_eq!(saved.len(), legacy.len() + 17);
+    player = CreatePlayerResponse::decode_saved(2, &saved, &stats).unwrap();
+    assert_eq!(player, previous);
+    let mut framed = PacketWriter::new();
+    player.inventory[0].write(&mut framed).unwrap();
+    let bytes = framed.finish();
+    let start = bytes.len() - 17;
+    assert_eq!(
+        &bytes[start..],
+        crate::tests::hex("0000000700000019013fc000000000000c")
+    );
+    for n in 1..17 {
+        let mut partial = bytes[..start + n].to_vec();
+        let len = (partial.len() - 8) as u32;
+        partial[4..8].copy_from_slice(&len.to_be_bytes());
+        assert!(SpawnItem::read(&mut PacketReader::new(&partial)).is_err());
+    }
+    let id = player.inventory[0].item_id;
+    let (_, _, changed) = player
+        .replace_starter_clothing(id, 2, "Base.Right", "Right", true)
+        .unwrap();
+    assert_eq!(
+        changed,
+        Some(AlarmClockState {
+            hour: 7,
+            minutes: 25,
+            set: true,
+            ..Default::default()
+        })
+    );
+    assert!(player.resolve_starter_alarms(|_| Some(false)).is_err());
+}
+
+#[test]
 fn saved_character_has_no_slot_prefix_and_preserves_survival_stats() {
     let player =
         CreatePlayerResponse::from_request(&request(), 31, POS, "test", |_| Some(1)).unwrap();
@@ -357,16 +414,24 @@ fn join_world_packets_enforce_layouts() {
     let body = map.encode().unwrap().payload;
     assert_eq!(body.len(), 23);
     assert_eq!(ServerMapPacket::decode(&body).unwrap(), map);
-    for width in [12u8, 20] {
-        let wide = ServerMapPacket {
-            chunk_grid_width: width,
-            ..map
-        };
-        assert_eq!(
-            ServerMapPacket::decode(&wide.encode().unwrap().payload).unwrap(),
-            wide
-        );
+    for width in 12..=20 {
+        let mut expected = ServerMapPacket::for_grid(2, POS, width).unwrap();
+        let size = if width < 18 { 9 } else { 16 };
+        expected.loaded[size - 1] = false;
+        let mut wire = body[..10].to_vec();
+        wire[9] = width;
+        wire.extend(std::iter::repeat_n(1, size - 1));
+        wire.push(0);
+        wire.extend_from_slice(&0i32.to_be_bytes());
+        assert_eq!(expected.encode().unwrap().payload.as_ref(), wire);
+        assert_eq!(ServerMapPacket::decode(&wire).unwrap(), expected);
     }
+    let mut stale = body.to_vec();
+    stale[9] = 20;
+    assert!(ServerMapPacket::decode(&stale).is_err());
+    let mut stale_map = map.clone();
+    stale_map.chunk_grid_width = 20;
+    assert!(stale_map.encode().is_err());
     for bad_width in [11u8, 21] {
         let mut bad = body.to_vec();
         bad[9] = bad_width;

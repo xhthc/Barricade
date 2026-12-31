@@ -72,6 +72,19 @@ impl PillEffects {
         pair[1] += delta;
     }
 
+    pub(crate) fn pain_time(&self) -> f32 {
+        self.pain[0]
+    }
+
+    pub(crate) fn advance_pain(&mut self, frames: f32) -> f32 {
+        let active = frames.min(self.pain[0]).max(0.0);
+        self.pain[0] -= active;
+        if self.pain[0] <= 0.0 {
+            self.pain = [0.0; 2];
+        }
+        active
+    }
+
     pub(crate) fn packet(&self, player_id: i16) -> PlayerEffectsPacket {
         PlayerEffectsPacket {
             player_id,

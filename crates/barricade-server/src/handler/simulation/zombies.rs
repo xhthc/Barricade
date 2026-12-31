@@ -45,6 +45,8 @@ fn record(entity: ZombieEntity, goal: Option<barricade_core::SquareCoord>) -> Zo
         y: entity.pos.y,
         z: (entity.pos.z != 0).then_some(entity.pos.z),
         outfit: entity.outfit_id,
+        variables: entity.player_body.map(|_| 1 << 5),
+        body_id: entity.player_body,
         health: entity.health,
         goal: goal.map(|p| ZombieGoal::Sound([p.x as f32, p.y as f32, f32::from(p.z)])),
         walk: entity.walk_type,
@@ -100,6 +102,14 @@ fn sync(
 }
 
 impl Replication {
+    pub(super) fn reanimate(&mut self, body: i16, pos: WorldPos, outfit: i32) -> bool {
+        self.remaining_capacity() > 0 && self.authority.reanimate(body, pos, outfit).is_some()
+    }
+
+    fn remaining_capacity(&self) -> usize {
+        self.capacity.saturating_sub(self.authority.active_count())
+    }
+
     pub(super) fn new(capacity: usize, sandbox: &barricade_formats::SandboxConfig) -> Self {
         let factor = |key| sandbox.get_f32(key).unwrap_or(1.0);
         Self {
@@ -175,18 +185,11 @@ impl Replication {
         Some(zombie)
     }
 
-    pub(super) fn broadcast_death(
-        &mut self,
-        id: ZombieId,
-        frame: GamePacketFrame,
-        out: &mut Vec<ServerCommand>,
-    ) {
-        for (&peer, view) in &mut self.views {
-            // DeadZombiePacket postpones corpse creation. A subsequent delete removes its victim.
-            if view.visible.remove(&id) {
-                out.push(game(peer, frame.clone()));
-            }
-        }
+    pub(super) fn retire_from_view(&mut self, peer: PeerId, id: ZombieId) -> bool {
+        // A later delete would interrupt DeadZombiePacket's postponed death animation.
+        self.views
+            .get_mut(&peer)
+            .is_some_and(|v| v.visible.remove(&id))
     }
 
     pub(super) fn load_chunk(
@@ -195,7 +198,7 @@ impl Replication {
         provider: &dyn ChunkProvider,
         world: &WorldState,
     ) {
-        let remaining = self.capacity.saturating_sub(self.authority.active_count());
+        let remaining = self.remaining_capacity();
         if remaining == 0 || self.seeded.contains(&coord) {
             return;
         }
