@@ -1,8 +1,8 @@
 #![cfg(test)]
-#[path = "udp_e2e/body29.rs"]
+#[path = "common/scenarios/body29.rs"]
 mod body29;
 mod common;
-#[path = "udp_e2e/stacked_bodies.rs"]
+#[path = "common/scenarios/stacked_bodies.rs"]
 mod stacked_bodies;
 #[path = "common/udp.rs"]
 pub mod udp;

@@ -19,6 +19,25 @@ fn only_a_known_empty_blowtorch_encodes_an_explicit_zero() {
     assert!(encode_inventory_item(&spec).is_err());
 }
 
+#[test]
+fn stock_car_battery_charge_uses_the_native_full_range() {
+    for name in ["Base.CarBattery1", "Base.CarBattery2", "Base.CarBattery3"] {
+        let mut spec = ItemWireSpec {
+            class: WireItemClass::Drainable,
+            full_type: Some(name.into()),
+            use_delta: 0.00001,
+            ..ItemWireSpec::default()
+        };
+        for count in [0_i32, 54_321, 100_000] {
+            spec.remaining_uses = Some(count);
+            let bytes = encode_inventory_item(&spec).unwrap();
+            assert_eq!(&bytes[8..12], &count.to_be_bytes());
+        }
+        spec.remaining_uses = Some(100_001);
+        assert!(encode_inventory_item(&spec).is_err());
+    }
+}
+
 fn non_animal_classes() -> [WireItemClass; 15] {
     [
         WireItemClass::Normal,

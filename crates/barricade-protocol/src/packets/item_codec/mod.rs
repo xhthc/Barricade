@@ -684,15 +684,17 @@ fn drainable_uses(spec: &ItemWireSpec) -> Result<Option<i32>, ProtocolError> {
         return Ok(None);
     }
     if let Some(uses) = spec.remaining_uses {
-        // Base.BlowTorch has KeepOnDeplete=true: its last use leaves the ordinary
-        // drainable header's explicit i32 count at zero, not the absent default (one).
-        let empty_torch = uses == 0
-            && spec.class == WireItemClass::Drainable
-            && spec.full_type.as_deref() == Some("Base.BlowTorch");
-        require(
-            empty_torch || (1..=10_000).contains(&uses),
-            "drainable remaining uses",
-        )?;
+        // Stock torch and vehicle batteries keep the item when depleted. The
+        // latter have UseDelta=.00001, hence up to 100,000 actual uses.
+        let valid = match (spec.class, spec.full_type.as_deref()) {
+            (WireItemClass::Drainable, Some("Base.BlowTorch")) => (0..=10_000).contains(&uses),
+            (
+                WireItemClass::Drainable,
+                Some("Base.CarBattery1" | "Base.CarBattery2" | "Base.CarBattery3"),
+            ) => (0..=100_000).contains(&uses),
+            _ => (1..=10_000).contains(&uses),
+        };
+        require(valid, "drainable remaining uses")?;
         return Ok((uses != 1).then_some(uses));
     }
     require(spec.use_delta.is_finite(), "drainable use_delta")?;

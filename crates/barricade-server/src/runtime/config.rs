@@ -55,6 +55,8 @@ pub struct ServerConfig {
     /// Optional vehicle definitions for an embedded server without installed game data.
     #[serde(skip)]
     pub vehicle_script: Option<String>,
+    /// Allow live vehicles when a compatible vehicle catalogue is available.
+    pub vehicles_enabled: bool,
     pub sandbox_preset: String,
     #[serde(deserialize_with = "sandbox_values")]
     pub sandbox: BTreeMap<String, String>,
@@ -95,6 +97,7 @@ impl Default for ServerConfig {
             animation_checksum: None,
             game_dir: None,
             vehicle_script: None,
+            vehicles_enabled: true,
             sandbox_preset: "Apocalypse".into(),
             sandbox: BTreeMap::new(),
             autosave_interval_secs: 60,
@@ -216,6 +219,9 @@ impl ServerConfig {
         &self,
     ) -> Result<barricade_formats::VehicleCatalog, barricade_formats::FormatError> {
         use barricade_formats::VehicleCatalog;
+        if !self.vehicles_enabled {
+            return Ok(VehicleCatalog::default());
+        }
         match (&self.game_dir, &self.vehicle_script) {
             (Some(root), _) => VehicleCatalog::load_from_game_dir(root),
             (None, Some(script)) => VehicleCatalog::parse_vehicles_str(script),
@@ -239,6 +245,9 @@ impl ServerConfig {
             Err(err) => return Err(err.into()),
         }
         overrides.extend(self.sandbox.clone());
+        if !self.vehicles_enabled {
+            overrides.insert("EnableVehicles".into(), "false".into());
+        }
         let mut pvp = PvpSettings {
             enabled: self.pvp,
             safety: self.safety_system,
@@ -285,12 +294,24 @@ impl ServerConfig {
                 ("WeaponLootNew", "0.6"),
                 ("MedicalLootNew", "0.6"),
                 ("RemoveZombieLoot", "false"),
+                ("EnableVehicles", "true"),
+                ("CarSpawnRate", "3"),
+                ("VehicleEasyUse", "false"),
+                ("CarGasConsumption", "1.0"),
             ];
             SandboxConfig::from_defaults(
                 OFFLINE_SANDBOX
                     .iter()
                     .chain(extra.iter().filter(|(k, _)| {
-                        overrides.contains_key(*k)
+                        (self.vehicle_script.is_some()
+                            && matches!(
+                                *k,
+                                "EnableVehicles"
+                                    | "CarSpawnRate"
+                                    | "VehicleEasyUse"
+                                    | "CarGasConsumption"
+                            ))
+                            || overrides.contains_key(*k)
                             || overrides.contains_key(k.trim_end_matches("New"))
                     }))
                     .map(|&(k, v)| (k.into(), v.into())),

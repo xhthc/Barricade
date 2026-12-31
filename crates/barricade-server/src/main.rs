@@ -46,6 +46,9 @@ struct Cli {
     /// Populate outdoor tiles from the map's zombie intensity data.
     #[arg(long)]
     zombies: bool,
+    /// Disable vehicles even if supplied by the stock game catalogue.
+    #[arg(long)]
+    no_vehicles: bool,
     /// Set a tracing filter, e.g. info,barricade_server=debug.
     #[arg(long, value_name = "FILTER", default_value = "info")]
     log_level: String,
@@ -98,6 +101,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     config.steam_auth_required |= cli.steam_auth_required;
     config.allow_insecure_nosteam_bind = cli.allow_insecure_nosteam_bind;
     config.zombies_enabled |= cli.zombies;
+    config.vehicles_enabled &= !cli.no_vehicles;
     if let Some(path) = cli.game_dir {
         config.game_dir = Some(path);
     }
@@ -146,6 +150,18 @@ mod tests {
         use clap::Parser;
         assert!(!super::ServerConfig::default().zombies_enabled);
         assert!(super::Cli::try_parse_from(["server", "--zombies"]).is_ok());
+    }
+
+    #[test]
+    fn vehicles_are_default_and_can_be_disabled() {
+        use clap::Parser;
+        assert!(super::ServerConfig::default().vehicles_enabled);
+        assert!(!super::Cli::try_parse_from(["server"]).unwrap().no_vehicles);
+        assert!(
+            super::Cli::try_parse_from(["server", "--no-vehicles"])
+                .unwrap()
+                .no_vehicles
+        );
     }
 
     #[test]

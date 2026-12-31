@@ -333,7 +333,11 @@ impl ServerEngine {
                     s.logout_until =
                         Some(now + Duration::from_secs(u64::from(pvp.disconnect_delay)));
                     s.state = SessionState::Disconnecting;
-                    return Some(self.protocol.on_peer_disconnected(peer, &self.sessions));
+                    return Some(self.protocol.on_peer_disconnected(
+                        peer,
+                        &self.sessions,
+                        &mut self.world,
+                    ));
                 }
                 self.handle_disconnect(peer)
             }
@@ -489,7 +493,8 @@ impl ServerEngine {
         let mut commands = Vec::new();
         // Cancel pending transactions/actions, release item locks, and close PM chats (0x010F).
         let teardown_cmds = if self.sessions.get(peer)?.logout_until.is_none() {
-            self.protocol.on_peer_disconnected(peer, &self.sessions)
+            self.protocol
+                .on_peer_disconnected(peer, &self.sessions, &mut self.world)
         } else {
             Vec::new()
         };

@@ -3,7 +3,7 @@
 mod common;
 #[path = "common/udp.rs"]
 pub mod udp;
-#[path = "udp_e2e/zombies.rs"]
+#[path = "common/scenarios/zombies.rs"]
 mod zombies;
 
 use barricade_core::{ChunkCoord, OnlineId};

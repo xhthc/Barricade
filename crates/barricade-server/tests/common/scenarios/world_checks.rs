@@ -69,6 +69,9 @@ async fn reply(client: &mut Client, want: PacketId) -> GamePacketFrame {
             if frame.id == want {
                 return frame;
             }
+            if client.record_vehicle_spawn(&frame) {
+                continue;
+            }
             assert!(
                 matches!(
                     frame.id,

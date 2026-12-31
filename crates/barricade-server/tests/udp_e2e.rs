@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-#[path = "udp_e2e/direct_pressure.rs"]
+#[path = "common/scenarios/direct_pressure.rs"]
 mod direct_pressure;
 
 mod common;

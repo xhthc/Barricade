@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use barricade_formats::{ItemCatalog, ItemClass, ItemDef, ItemTypedStats};
 use barricade_protocol::ProtocolError;
 use barricade_protocol::packets::{
-    InventoryItem, ItemWireSpec, STARTER_ITEM_BASE, WeaponWireState, WireItemClass,
-    WorldDictWireEntry, world_dict_ordered_short_names,
+    AddInventoryItemToContainerPacket, ContainerId, InventoryItem, ItemWireSpec, STARTER_ITEM_BASE,
+    VehicleContainerWire, WeaponWireState, WireItemClass, WorldDictWireEntry,
+    world_dict_ordered_short_names,
 };
 
 use crate::ServerError;
@@ -606,6 +607,84 @@ module Base {
                 return false;
             }
         }
+        self.vehicle_cargo_fits(world, moves)
+    }
+
+    fn vehicle_cargo_fits(
+        &self,
+        world: &WorldState,
+        moves: &[(ItemId, ContainerKey, ContainerKey)],
+    ) -> bool {
+        let mut checked = std::collections::BTreeSet::new();
+        for &(_, _, destination) in moves {
+            let Some(
+                root @ ContainerKey::VehiclePart {
+                    square,
+                    vehicle_id,
+                    part_index,
+                },
+            ) = world.container_root(destination)
+            else {
+                continue;
+            };
+            let Some(capacity) = world.vehicle_cargo_capacity(root) else {
+                // Older standalone v5 test/compatibility parts have no live script capacity.
+                continue;
+            };
+            if !checked.insert(root) {
+                continue;
+            }
+            let retained = world
+                .container_items(root)
+                .filter(|item| !moves.iter().any(|m| m.0 == item.id));
+            let incoming = moves
+                .iter()
+                .filter(|m| m.2 == root)
+                .filter_map(|m| world.get_item(m.0));
+            let mut weight = 0.0;
+            let mut snapshot = Vec::new();
+            for item in retained.chain(incoming) {
+                if snapshot.len() == VehicleContainerWire::MAX_ITEMS {
+                    return false;
+                }
+                let Some(stats) = self.typed_stats(&item.full_type) else {
+                    return false;
+                };
+                let mass = match stats.class {
+                    ItemClass::Container => self.projected_bag_mass(world, item, moves, 1),
+                    ItemClass::Food => Some(stats.weight * item.food_fraction),
+                    _ => Some(stats.weight),
+                };
+                let Some(mass) = mass.filter(|v| v.is_finite() && *v >= 0.0) else {
+                    return false;
+                };
+                weight += mass;
+                if weight > capacity as f32 {
+                    return false;
+                }
+                // Encode the projected direct item, recursively including a bag's pending contents.
+                let Ok(Some(wire)) = self.encode_projected(item, world, moves, 0) else {
+                    return false;
+                };
+                snapshot.push(wire);
+            }
+            // A legal weight alone is insufficient: this entire part must also be readable
+            // via a single 0x007D response. Reuse its real encoder's aggregate byte limit.
+            if !snapshot.is_empty()
+                && (AddInventoryItemToContainerPacket {
+                    container: Some(ContainerId::Vehicle {
+                        square,
+                        vehicle_id,
+                        part_index,
+                    }),
+                    items: snapshot,
+                })
+                .encode()
+                .is_err()
+            {
+                return false;
+            }
+        }
         true
     }
 
@@ -917,5 +996,136 @@ module Base {
                 .class,
             ItemClass::Normal
         );
+    }
+
+    fn cargo_world() -> (WorldState, ContainerKey, ContainerKey, ContainerId) {
+        let catalog = barricade_formats::VehicleCatalog::parse_vehicles_str(
+            r#"
+module Base {
+    vehicle CarNormal {
+        mass = 800, engineForce = 4000, maxSpeed = 90, extents = 0.9 0.7 2.6,
+        passenger FrontLeft {} passenger FrontRight {}
+        part TruckBed { container { capacity = 150, } }
+        part GasTank { container { capacity = 40, contentType = Gasoline, } }
+    }
+}"#,
+        )
+        .unwrap();
+        let mut world = WorldState::default();
+        world
+            .configure_vehicles(catalog, true, true, |_| None)
+            .unwrap();
+        let vehicle = world.vehicles().next().unwrap();
+        let vehicle_id = vehicle.id;
+        let square = vehicle.square();
+        let pos = barricade_core::WorldPos {
+            x: vehicle.motion.pos[0],
+            y: vehicle.motion.pos[1],
+            z: square.z,
+        };
+        let part_index = world.vehicle_part_index(vehicle_id, "TruckBed").unwrap();
+        let cargo = ContainerKey::VehiclePart {
+            square,
+            vehicle_id,
+            part_index,
+        };
+        let wire = ContainerId::Vehicle {
+            square,
+            vehicle_id,
+            part_index,
+        };
+        assert!(world.spawn_player(OnlineId(1), barricade_core::PeerId(1), "player".into(), pos));
+        (
+            world,
+            cargo,
+            ContainerKey::PlayerInventory(OnlineId(1)),
+            wire,
+        )
+    }
+
+    #[test]
+    fn cargo_rejects_the_513th_direct_item_with_weight_to_spare() {
+        let factory = ItemFactory::fallback_minimal().unwrap();
+        let (mut world, cargo, inventory, wire) = cargo_world();
+        for _ in 0..VehicleContainerWire::MAX_ITEMS - 1 {
+            world.mint_item("Base.Nails", 10, cargo).unwrap();
+        }
+        let first = world.mint_item("Base.Nails", 10, inventory).unwrap();
+        let last = world.mint_item("Base.Nails", 10, inventory).unwrap();
+        assert!(factory.bags_fit(&world, &[(first, inventory, cargo)]));
+        world
+            .transfer_item(first, inventory, cargo, OnlineId(1))
+            .unwrap();
+        assert!(!factory.bags_fit(&world, &[(last, inventory, cargo)]));
+        assert_eq!(world.get_item(last).unwrap().location, inventory);
+        let old = AddInventoryItemToContainerPacket {
+            container: Some(wire),
+            items: world
+                .container_items(cargo)
+                .map(|r| factory.encode_wire_item(r, &world).unwrap().unwrap())
+                .collect(),
+        };
+        assert_eq!(old.items.len(), VehicleContainerWire::MAX_ITEMS);
+        assert!(old.encode().is_ok());
+    }
+
+    #[test]
+    fn nested_cargo_growth_cannot_make_the_existing_part_snapshot_unreadable() {
+        // A small mass per item isolates the real packet byte bound from the weight bound.
+        let mut catalog = ItemCatalog::new();
+        catalog.ingest_script_str(r#"
+module Base {
+    item Tiny { ItemType = base:normal, Weight = 0.001, ConditionMax = 10, }
+    item TestBag { ItemType = base:container, Weight = 1.0, Capacity = 18, WeightReduction = 65, BodyLocation = base:back, ClothingItem = Bag_Hiking, }
+}"#).unwrap();
+        let factory = ItemFactory::from_catalog(catalog).unwrap();
+        let (mut world, cargo, inventory, wire) = cargo_world();
+        let bags: Vec<_> = (0..8)
+            .map(|_| world.mint_item("Base.TestBag", 10, cargo).unwrap())
+            .collect();
+        for bag in bags {
+            let destination = ContainerKey::Bag(bag);
+            for _ in 0..8 {
+                let moves: Vec<_> = (0..64)
+                    .map(|_| {
+                        (
+                            world.mint_item("Base.Tiny", 10, inventory).unwrap(),
+                            inventory,
+                            destination,
+                        )
+                    })
+                    .collect();
+                if factory.bags_fit(&world, &moves) {
+                    world.transfer_batch(&moves, OnlineId(1)).unwrap();
+                    continue;
+                }
+                // Every projected bag still fits its own item codec; only the full part is too large.
+                let packet = |projection: &[(ItemId, ContainerKey, ContainerKey)]| {
+                    AddInventoryItemToContainerPacket {
+                        container: Some(wire.clone()),
+                        items: world
+                            .container_items(cargo)
+                            .map(|r| {
+                                factory
+                                    .encode_projected(r, &world, projection, 0)
+                                    .unwrap()
+                                    .unwrap()
+                            })
+                            .collect(),
+                    }
+                };
+                let before = packet(&[]);
+                assert!(before.encode().is_ok());
+                assert!(packet(&moves).encode().is_err());
+                assert_eq!(packet(&[]), before);
+                assert!(
+                    moves
+                        .iter()
+                        .all(|(id, _, _)| world.get_item(*id).unwrap().location == inventory)
+                );
+                return;
+            }
+        }
+        panic!("projected nested cargo never reached the actual packet byte limit");
     }
 }

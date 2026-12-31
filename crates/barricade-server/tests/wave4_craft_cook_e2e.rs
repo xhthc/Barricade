@@ -1,6 +1,6 @@
 #![cfg(test)]
 mod common;
-#[path = "udp_e2e/stove29.rs"]
+#[path = "common/scenarios/stove29.rs"]
 mod stove;
 #[path = "common/udp.rs"]
 pub mod udp;

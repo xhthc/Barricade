@@ -1103,8 +1103,8 @@ async fn vehicle_inventory_requires_an_existing_part_and_a_direct_bag() {
     server.stop().await;
 }
 
-#[path = "udp_e2e/medical.rs"]
+#[path = "common/scenarios/medical.rs"]
 mod medical;
 
-#[path = "udp_e2e/thump_door.rs"]
+#[path = "common/scenarios/thump_door.rs"]
 mod thump_door;

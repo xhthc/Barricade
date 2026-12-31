@@ -359,6 +359,7 @@ impl ProtocolHandler {
         if terrain == TerrainSync::Fresh {
             replay_native_removals(out, peer, world, visible)?;
             self.replay_house_terrain(out, peer, world, visible)?;
+            self.replay_vehicles(out, peer, world, visible)?;
         }
         for (&key, door) in world.doors() {
             if !door.destroyed()

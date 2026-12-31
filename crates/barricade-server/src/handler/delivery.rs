@@ -8,6 +8,12 @@ pub(super) fn packet_delivery_policy(id: PacketId) -> (Reliability, ChannelId) {
     use Reliability::{Reliable, ReliableOrdered, Unreliable, UnreliableSequenced};
     use barricade_protocol::packet_id::*;
     match id {
+        VEHICLE_REQUEST
+        | VEHICLE_PASSENGER_POSITION
+        | VEHICLE_PASSENGER_REQUEST
+        | VEHICLE_PASSENGER_RESPONSE => (Reliable, ChannelId(0)),
+        VEHICLE_FULL_UPDATE | VEHICLE_UPDATE | VEHICLE_REMOVE | VEHICLE_ENTER | VEHICLE_EXIT
+        | VEHICLE_SWITCH_SEAT => (ReliableOrdered, ChannelId(0)),
         ACCESS_DENIED | KICKED | WORLD_SOUND | PacketId(20 | 28 | 183) => (Reliable, ChannelId(0)),
         PacketId(45 | 46 | 48 | 93 | 116 | 289..=291) => (Unreliable, ChannelId(0)),
         PacketId(118 | 186) => (UnreliableSequenced, ChannelId(0)),
@@ -31,12 +37,8 @@ pub(super) fn packet_delivery_policy(id: PacketId) -> (Reliability, ChannelId) {
             | 53
             | 57
             | 64
-            | 69
-            | 70
             | 73
             | 74
-            | 76
-            | 81..=83
             | 87
             | 103
             | 104
@@ -63,8 +65,8 @@ pub(super) fn packet_delivery_policy(id: PacketId) -> (Reliability, ChannelId) {
         PacketId(59) => (ReliableOrdered, ChannelId(7)),
         PacketId(60 | 62) => (Unreliable, ChannelId(7)),
         PacketId(61 | 63 | 67) => (Reliable, ChannelId(7)),
-        PacketId(71 | 84..=86) => (Reliable, ChannelId(8)),
-        PacketId(72) => (Unreliable, ChannelId(8)),
+        VEHICLE_PHYSICS_RELIABLE | PacketId(84..=86) => (Reliable, ChannelId(8)),
+        VEHICLE_PHYSICS_UNRELIABLE => (Unreliable, ChannelId(8)),
         PacketId(170) => (ReliableOrdered, ChannelId(9)),
         PacketId(167) => (ReliableOrdered, ChannelId(10)),
         PacketId(172) => (ReliableOrdered, ChannelId(11)),
@@ -87,7 +89,18 @@ fn delivery_matches_build_42_23_channels() {
         (40, Reliable, 4),
         (45, Unreliable, 0),
         (60, Unreliable, 7),
+        (68, Reliable, 0),
+        (69, ReliableOrdered, 0),
+        (70, ReliableOrdered, 0),
         (71, Reliable, 8),
+        (72, Unreliable, 8),
+        (76, ReliableOrdered, 0),
+        (78, Reliable, 0),
+        (79, Reliable, 0),
+        (80, Reliable, 0),
+        (81, ReliableOrdered, 0),
+        (82, ReliableOrdered, 0),
+        (83, ReliableOrdered, 0),
         (120, ReliableOrdered, 1),
         (144, ReliableOrdered, 0),
         (167, ReliableOrdered, 10),

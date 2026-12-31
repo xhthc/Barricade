@@ -6,7 +6,7 @@
 mod common;
 #[path = "common/udp.rs"]
 pub mod udp;
-#[path = "udp_e2e/world_checks.rs"]
+#[path = "common/scenarios/world_checks.rs"]
 mod world_checks;
 
 use barricade_core::OnlineId;

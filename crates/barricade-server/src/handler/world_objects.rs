@@ -20,6 +20,7 @@ impl ProtocolHandler {
             return Ok(Vec::new());
         }
         match r.read_bytes_u16_be()? {
+            b"vehicle" => return Ok(self.handle_vehicle_command(sessions, world, actor, r)?),
             b"object" if r.read_bytes_u16_be()? == b"openCloseCurtain" => {
                 return Ok(self.direct_curtain(sessions, world, actor, r)?);
             }

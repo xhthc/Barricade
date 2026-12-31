@@ -34,6 +34,12 @@ mod player_sync;
 mod survival;
 #[path = "simulation/utilities.rs"]
 mod utilities;
+#[path = "simulation/vehicle_controls.rs"]
+mod vehicle_controls;
+#[path = "simulation/vehicle_projection.rs"]
+mod vehicle_projection;
+#[path = "simulation/vehicles.rs"]
+mod vehicles;
 mod world_objects;
 #[path = "simulation/zombies.rs"]
 mod zombies;
@@ -238,25 +244,6 @@ impl ProtocolHandler {
     ) -> Result<Self, ServerError> {
         let vehicles = config.vehicle_catalog()?;
         if !vehicles.is_empty() {
-            let parts = vehicles
-                .iter()
-                .map(|(_, def)| def.parts.len())
-                .max()
-                .unwrap_or_default();
-            for key in world.occupied_containers() {
-                if let ContainerKey::VehiclePart {
-                    vehicle_id,
-                    part_index,
-                    ..
-                } = key
-                    && part_index as usize >= parts
-                {
-                    warn!(
-                        vehicle_id,
-                        part_index, "saved vehicle part is outside the installed catalog"
-                    );
-                }
-            }
             info!(vehicles = vehicles.len(), "loaded vehicle catalog");
         }
         let catalog = if let Some(root) = &config.game_dir {
@@ -393,7 +380,9 @@ impl ProtocolHandler {
         let accounts =
             crate::auth::AccountStore::open(&config.save_dir).map_err(StorageError::from)?;
         let auth_policy = config.auth_policy()?;
-        Ok(Self {
+        let enabled = config.vehicles_enabled && sandbox.get_bool("EnableVehicles").unwrap_or(true);
+        let spawn_enabled = sandbox.get_i32("CarSpawnRate") != Some(1);
+        let handler = Self {
             accounts,
             crafting: crafting::CraftingState::load(config.game_dir.as_deref())?,
             corpse_views: Default::default(),
@@ -427,7 +416,16 @@ impl ProtocolHandler {
             zombies: config
                 .zombies_enabled
                 .then(|| zombies::Replication::new(config.max_active_zombies, sandbox)),
-        })
+        };
+        world
+            .configure_vehicles(vehicles, enabled, spawn_enabled, |name| {
+                handler
+                    .items
+                    .is_mintable(name)
+                    .then(|| handler.items.default_condition(name))
+            })
+            .map_err(StorageError::from)?;
+        Ok(handler)
     }
 
     fn resource_windows(
@@ -469,6 +467,7 @@ impl ProtocolHandler {
         &mut self,
         peer: PeerId,
         sessions: &SessionManager,
+        world: &mut WorldState,
     ) -> Vec<ServerCommand> {
         if let Some(zombies) = &mut self.zombies {
             zombies.disconnect(peer);
@@ -494,7 +493,12 @@ impl ProtocolHandler {
                 self.reserved_items.remove(&item);
             }
         }
-        self.close_chats(peer, sessions)
+        let mut out = self.close_chats(peer, sessions);
+        match self.release_peer_vehicle(sessions, world, peer) {
+            Ok(commands) => out.extend(commands),
+            Err(error) => warn!(?error, "vehicle disconnect sync"),
+        }
+        out
     }
 
     /// Commits every due `0x0078` item transfer and `0x007A` timed action on each server tick.
@@ -584,6 +588,16 @@ impl ProtocolHandler {
             return Ok(Vec::new());
         }
         let reply = match frame.id {
+            VEHICLE_REQUEST
+            | VEHICLE_PHYSICS_RELIABLE
+            | VEHICLE_PHYSICS_UNRELIABLE
+            | VEHICLE_ENTER
+            | VEHICLE_EXIT
+            | VEHICLE_SWITCH_SEAT
+            | VEHICLE_PASSENGER_POSITION
+            | VEHICLE_PASSENGER_REQUEST => {
+                return self.handle_vehicles(sessions, world, peer, frame);
+            }
             WORLD_SOUND
             | PLAYER_HIT
             | ZOMBIE_HIT_PLAYER
@@ -781,7 +795,8 @@ fn can_access(world: &WorldState, id: OnlineId, key: ContainerKey) -> bool {
             .subscribers_for_chunk(square.chunk_coord())
             .is_some_and(|ids| ids.contains(&id)),
         ContainerKey::VehiclePart { square, .. } => {
-            within_reach(world, id, root)
+            world.vehicle_cargo_access(id, root)
+                && within_reach(world, id, root)
                 && world
                     .subscribers_for_chunk(square.chunk_coord())
                     .is_some_and(|ids| ids.contains(&id))

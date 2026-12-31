@@ -230,14 +230,29 @@ impl ProtocolHandler {
                 pkt.with_player_online_id(online_id).encode()?
             }
             PLAYER_UPDATE_RELIABLE | PLAYER_UPDATE_UNRELIABLE => {
+                // Seated actors follow the accepted vehicle pose, not their independent walk packet.
+                let seated_pos = world
+                    .vehicle_seat(online_id)
+                    .and_then(|_| world.player(online_id).map(|p| p.pos));
                 let (pos, relay) = if frame.id == PLAYER_UPDATE_UNRELIABLE {
-                    let update = PlayerUpdateUnreliable::decode(body)?.with_online_id(online_id);
+                    let mut update =
+                        PlayerUpdateUnreliable::decode(body)?.with_online_id(online_id);
+                    if let Some(pos) = seated_pos {
+                        update.pos = pos;
+                        update.prediction_type = 0;
+                        update.path = None;
+                    }
                     if update.disconnected {
                         return Err(invalid().into());
                     }
                     (update.pos, update.encode()?)
                 } else {
-                    let update = PlayerUpdateReliable::decode(body)?.with_online_id(online_id);
+                    let mut update = PlayerUpdateReliable::decode(body)?.with_online_id(online_id);
+                    if let Some(pos) = seated_pos {
+                        update.pos = pos;
+                        update.prediction_type = 0;
+                        update.path = None;
+                    }
                     if update.disconnected {
                         return Err(invalid().into());
                     }

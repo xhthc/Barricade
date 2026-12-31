@@ -96,6 +96,8 @@ pub struct Client {
     in_world: bool,
     pending: std::collections::VecDeque<WireEnvelope>,
     pub joined_clothing: std::collections::BTreeMap<i16, SyncClothingPacket>,
+    /// Unsolicited stock spawns seen while waiting for a different join or game packet.
+    pub joined_vehicles: std::collections::BTreeMap<i16, GamePacketFrame>,
     pub native_muldraugh: bool,
     pub bootstrap_clock: Option<GameTimePacket>,
     pub join_climate: Option<ClimateManagerPacket>,
@@ -117,6 +119,7 @@ impl Client {
             in_world: false,
             pending: Default::default(),
             joined_clothing: Default::default(),
+            joined_vehicles: Default::default(),
             native_muldraugh: false,
             bootstrap_clock: None,
             join_climate: None,
@@ -390,6 +393,9 @@ impl Client {
                                     | 50
                                     | 54
                                     | 55
+                                    | 68
+                                    | 71
+                                    | 78..=80
                                     | 56
                                     | 89
                                     | 100
@@ -415,7 +421,7 @@ impl Client {
                             ..
                         }) => assert_eq!(frame.reliability, WireReliability::Reliable),
                         WireEnvelope::Game(GamePacketFrame {
-                            id: PacketId(45 | 48 | 116 | 174),
+                            id: PacketId(45 | 48 | 72 | 116 | 174),
                             ..
                         }) => assert_eq!(frame.reliability, WireReliability::Unreliable),
                         WireEnvelope::Game(GamePacketFrame {
@@ -487,12 +493,24 @@ impl Client {
         self.next_reply(id, true).await
     }
 
+    pub fn record_vehicle_spawn(&mut self, frame: &GamePacketFrame) -> bool {
+        if frame.id != packet_id::VEHICLE_FULL_UPDATE {
+            return false;
+        }
+        let vehicle_id = frame.reader().read_i16_be().unwrap();
+        self.joined_vehicles.insert(vehicle_id, frame.clone());
+        true
+    }
+
     async fn next_reply(&mut self, id: PacketId, skip_heartbeat: bool) -> GamePacketFrame {
         timeout(DEADLINE, async {
             loop {
                 let WireEnvelope::Game(frame) = self.receive_app().await else {
                     panic!("expected game packet")
                 };
+                if id != frame.id && self.record_vehicle_spawn(&frame) {
+                    continue;
+                }
                 if id != frame.id
                     && (matches!(frame.id, packet_id::SYNC_CLOCK | packet_id::CLIMATE_MANAGER)
                         || skip_heartbeat

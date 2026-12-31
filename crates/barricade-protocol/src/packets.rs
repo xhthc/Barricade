@@ -34,6 +34,7 @@ mod player_sync;
 mod roles;
 mod spawn;
 mod transfer;
+mod vehicles;
 #[path = "packets/connection/znet.rs"]
 mod znet;
 
@@ -55,6 +56,7 @@ pub use player_sync::*;
 pub use roles::*;
 pub use spawn::*;
 pub use transfer::*;
+pub use vehicles::*;
 pub use znet::*;
 
 use barricade_core::{MAX_Z_LEVEL, MIN_Z_LEVEL, SquareCoord};

@@ -1,7 +1,7 @@
 #![cfg(test)]
 
 mod common;
-#[path = "udp_e2e/hotbar.rs"]
+#[path = "common/scenarios/hotbar.rs"]
 mod hotbar;
 #[path = "common/udp.rs"]
 pub mod udp;

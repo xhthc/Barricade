@@ -171,6 +171,14 @@ impl ProtocolHandler {
         if !tick.is_multiple_of(hz) {
             return;
         }
+        let mut vehicle_updates = world.purge_vehicle_occupants();
+        vehicle_updates.extend(world.tick_vehicle_resources(self.day_seconds));
+        for (id, mask) in vehicle_updates {
+            match self.sync_vehicle_control(sessions, world, id, mask) {
+                Ok(updates) => out.extend(updates),
+                Err(err) => tracing::warn!(%err, "vehicle resource sync"),
+            }
+        }
         let clock = world.clock_packet().encode();
         let climate = tick
             .is_multiple_of(10 * hz)

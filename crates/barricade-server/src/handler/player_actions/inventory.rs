@@ -154,15 +154,35 @@ impl ProtocolHandler {
                     .encode()?
                 }
             };
+            let source_vehicle = matches!(
+                world.container_root(from),
+                Some(ContainerKey::VehiclePart { .. })
+            );
+            let destination_vehicle = matches!(
+                world.container_root(to),
+                Some(ContainerKey::VehiclePart { .. })
+            );
             for session in sessions.in_world() {
-                let source = can_access(world, session.online_id, from);
-                let destination = can_access(world, session.online_id, to);
-                if source || ground.is_none() && destination {
+                let source = container_update_visible(world, session.online_id, from);
+                let destination = container_update_visible(world, session.online_id, to);
+                // Vehicle observers need cargo updates, not a forced update of another player's
+                // private inventory. The actor always receives both effects of the transfer.
+                let owner = session.peer_id == pending.peer;
+                let (remove_visible, add_visible) = if source_vehicle || destination_vehicle {
+                    (owner || source, owner || destination)
+                } else {
+                    (
+                        source || ground.is_none() && destination,
+                        destination
+                            || source
+                                && ground.is_none()
+                                && !matches!(to, ContainerKey::GroundSquare(_)),
+                    )
+                };
+                if remove_visible {
                     out.push(game(session.peer_id, remove.clone()));
                 }
-                if destination
-                    || source && ground.is_none() && !matches!(to, ContainerKey::GroundSquare(_))
-                {
+                if add_visible {
                     // Item hydration depends on the new root-inventory item already existing.
                     if to == ContainerKey::PlayerInventory(session.online_id)
                         && let Some(record) = world.get_item(id)
@@ -408,6 +428,15 @@ impl ProtocolHandler {
     }
 }
 
+fn container_update_visible(world: &WorldState, player: OnlineId, key: ContainerKey) -> bool {
+    if let Some(ContainerKey::VehiclePart { square, .. }) = world.container_root(key) {
+        return world
+            .subscribers_for_chunk(square.chunk_coord())
+            .is_some_and(|ids| ids.contains(&player));
+    }
+    can_access(world, player, key)
+}
+
 fn accessible(world: &WorldState, actor: OnlineId, from: ContainerKey, to: ContainerKey) -> bool {
     [from, to]
         .into_iter()
@@ -513,5 +542,175 @@ impl ProtocolHandler {
             }),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use barricade_core::WorldPos;
+
+    #[test]
+    fn cargo_endpoints_follow_the_live_vehicle_and_never_its_old_square() {
+        let script = r#"
+module Base {
+    vehicle CarNormal {
+        mass = 800, engineForce = 4000, maxSpeed = 90, extents = 0.9 0.7 2.6,
+        passenger FrontLeft {} passenger FrontRight {}
+        part DoorFrontLeft {} part DoorFrontRight {}
+        part TruckBed { container { capacity = 40, } }
+        part GloveBox { container { capacity = 3, } }
+        part GasTank { container { capacity = 40, contentType = Gasoline, } }
+    }
+}"#;
+        let mut world = WorldState::default();
+        let catalog = barricade_formats::VehicleCatalog::parse_vehicles_str(script).unwrap();
+        world
+            .configure_vehicles(catalog, true, true, |_| Some(10))
+            .unwrap();
+        let (vehicle_id, mut motion) = {
+            let v = world.vehicles().next().unwrap();
+            (v.id, v.motion.clone())
+        };
+        let pos = WorldPos {
+            x: motion.pos[0],
+            y: motion.pos[1],
+            z: 0,
+        };
+        let config = crate::config::ServerConfig {
+            vehicle_script: Some(script.into()),
+            ..Default::default()
+        };
+        let handler = ProtocolHandler::new(
+            &config,
+            Box::new(crate::chunks::FlatWorldChunkProvider),
+            pos,
+            &mut world,
+        )
+        .unwrap();
+        let actor = OnlineId(1);
+        assert!(world.spawn_player(actor, PeerId(1), "driver".into(), pos));
+        world.refresh_chunk_interest(actor);
+
+        let square = world.vehicle(vehicle_id).unwrap().square();
+        let glove = world.vehicle_part_index(vehicle_id, "GloveBox").unwrap();
+        let trunk = world.vehicle_part_index(vehicle_id, "TruckBed").unwrap();
+        let fuel = world.vehicle_part_index(vehicle_id, "GasTank").unwrap();
+        let part = |part_index| ContainerKey::VehiclePart {
+            square,
+            vehicle_id,
+            part_index,
+        };
+        let wire = |part_index| ContainerId::Vehicle {
+            square,
+            vehicle_id,
+            part_index,
+        };
+        assert_eq!(
+            handler.container_key(&world, &wire(glove), actor),
+            Some(part(glove)),
+            "empty glovebox is present"
+        );
+        assert!(handler.container_key(&world, &wire(fuel), actor).is_none());
+        assert!(can_access(&world, actor, part(glove)));
+        let bag = world
+            .mint_item("Base.Bag_DuffelBag", 10, part(glove))
+            .unwrap();
+        let item = world
+            .mint_item("Base.Bandage", 10, ContainerKey::Bag(bag))
+            .unwrap();
+        let nested = |part_index, square| ContainerId::ObjectInVehicle {
+            square,
+            vehicle_id,
+            part_index,
+            world_item_id: bag.0 as i32,
+        };
+        assert_eq!(
+            handler.container_key(&world, &nested(glove, square), actor),
+            Some(ContainerKey::Bag(bag))
+        );
+        assert!(
+            handler
+                .container_key(&world, &nested(trunk, square), actor)
+                .is_none(),
+            "foreign part cannot name the nested bag"
+        );
+
+        let inventory = ContainerKey::PlayerInventory(actor);
+        let log = world.mint_item("Base.Log", 10, inventory).unwrap();
+        assert!(
+            !handler
+                .items
+                .bags_fit(&world, &[(log, inventory, part(glove))]),
+            "projected load cannot overflow direct cargo"
+        );
+        assert!(
+            handler
+                .items
+                .bags_fit(&world, &[(item, ContainerKey::Bag(bag), part(trunk))])
+        );
+
+        world
+            .edit_vehicle(vehicle_id, |v| v.trunk_locked = true)
+            .unwrap();
+        assert!(!can_access(&world, actor, part(trunk)));
+        assert!(can_access(&world, actor, part(glove)));
+        world
+            .edit_vehicle(vehicle_id, |v| {
+                v.trunk_locked = false;
+                v.locked = true;
+            })
+            .unwrap();
+        assert!(!can_access(&world, actor, ContainerKey::Bag(bag)));
+        world
+            .edit_vehicle(vehicle_id, |v| v.seats[0] = Some(actor))
+            .unwrap();
+        assert!(can_access(&world, actor, ContainerKey::Bag(bag)));
+        assert!(!can_access(&world, actor, part(trunk)));
+        world
+            .edit_vehicle(vehicle_id, |v| {
+                v.seats[0] = None;
+                v.locked = false;
+            })
+            .unwrap();
+
+        // A pending transfer carrying the old position must reject, including nested-bag references.
+        motion.pos[0] += 10.0;
+        assert!(world.move_vehicle(vehicle_id, motion.clone(), 1));
+        assert!(world.update_player_pos(
+            actor,
+            WorldPos {
+                x: motion.pos[0],
+                ..pos
+            }
+        ));
+        world.refresh_chunk_interest(actor);
+        let moved = world.vehicle(vehicle_id).unwrap().square();
+        assert!(handler.container_key(&world, &wire(glove), actor).is_none());
+        assert!(
+            handler
+                .container_key(&world, &nested(glove, square), actor)
+                .is_none()
+        );
+        let new_key = ContainerKey::VehiclePart {
+            square: moved,
+            vehicle_id,
+            part_index: glove,
+        };
+        assert_eq!(world.get_item(bag).unwrap().location, new_key);
+        assert_eq!(
+            handler.container_key(&world, &nested(glove, moved), actor),
+            Some(ContainerKey::Bag(bag))
+        );
+        assert!(can_access(&world, actor, ContainerKey::Bag(bag)));
+        world
+            .transfer_item(item, ContainerKey::Bag(bag), inventory, actor)
+            .unwrap();
+        assert!(
+            world
+                .transfer_item(item, ContainerKey::Bag(bag), inventory, actor)
+                .is_err()
+        );
+        assert_eq!(world.get_item(item).unwrap().location, inventory);
     }
 }

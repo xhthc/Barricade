@@ -16,6 +16,7 @@ use crate::world::{ContainerKey, ItemId, ObjectKey, WorldState};
 const MAX_PENDING_ACTIONS_PER_PEER: usize = 8;
 pub(super) enum ScheduledActionKind {
     Maintenance(MaintenanceAction),
+    Vehicle(crate::world::vehicle_authority::VehicleControl),
     ClothingExtra {
         item_id: ItemId,
         extra: String,
@@ -163,6 +164,14 @@ impl ProtocolHandler {
 
         let relevant = |s: &&PeerSession| player_relevant(world, s.online_id, action.online_id);
         match action.kind {
+            ScheduledActionKind::Vehicle(vehicle) => {
+                if let Some((id, mask)) = world.apply_vehicle_action(action.online_id, &vehicle) {
+                    out.extend(self.sync_vehicle_control(sessions, world, id, mask)?);
+                    send_done(out)
+                } else {
+                    send_reject(out)
+                }
+            }
             ScheduledActionKind::Maintenance(a) => {
                 if self.commit_maintenance(sessions, world, action.online_id, &a, out)? {
                     send_done(out)
@@ -592,6 +601,18 @@ impl ProtocolHandler {
 
         let owner_inv = ContainerKey::PlayerInventory(actor);
         let (duration_ms, reserved_item, kind) = match request.action {
+            TimedAction::Vehicle {
+                character_id,
+                action,
+            } => {
+                if character_id != actor.0 {
+                    return reject();
+                }
+                let Some((duration_ms, plan)) = world.plan_vehicle_action(actor, &action) else {
+                    return reject();
+                };
+                (duration_ms, None, ScheduledActionKind::Vehicle(plan))
+            }
             TimedAction::Maintenance(a) => {
                 let Some((duration_ms, reserved_item)) = self.plan_maintenance(world, actor, &a)
                 else {

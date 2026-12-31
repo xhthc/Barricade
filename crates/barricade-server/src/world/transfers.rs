@@ -34,7 +34,85 @@ impl WorldState {
         (!matches!(key, ContainerKey::Bag(_))).then_some(key)
     }
 
+    /// A live vehicle contributes only the named item-bearing cargo parts at its current square.
+    /// A legacy v5 standalone inventory is handled by the existing container index.
+    pub(crate) fn vehicle_cargo_capacity(&self, key: ContainerKey) -> Option<i32> {
+        let ContainerKey::VehiclePart {
+            square,
+            vehicle_id,
+            part_index,
+        } = key
+        else {
+            return None;
+        };
+        let vehicle = self.vehicle(vehicle_id)?;
+        if !self.vehicles_enabled() || square != vehicle.square() {
+            return None;
+        }
+        super::vehicles::cargo_part_capacity(
+            self.vehicle_def(vehicle_id)?,
+            usize::try_from(part_index).ok()?,
+        )
+    }
+
+    pub(super) fn live_vehicle_part_known(&self, key: ContainerKey) -> Option<bool> {
+        let ContainerKey::VehiclePart { vehicle_id, .. } = key else {
+            return None;
+        };
+        self.vehicle(vehicle_id)?;
+        Some(self.vehicle_cargo_capacity(key).is_some())
+    }
+
+    pub(crate) fn vehicle_cargo_access(&self, actor: OnlineId, key: ContainerKey) -> bool {
+        let ContainerKey::VehiclePart {
+            square,
+            vehicle_id,
+            part_index,
+        } = key
+        else {
+            return false;
+        };
+        let Some(vehicle) = self.vehicle(vehicle_id) else {
+            return self.known_container(key);
+        };
+        if self.vehicle_cargo_capacity(key).is_none() {
+            return false;
+        }
+        let Some(part) = self
+            .vehicle_def(vehicle_id)
+            .and_then(|def| def.parts.get(part_index as usize))
+        else {
+            return false;
+        };
+        let Some(player) = self.player(actor) else {
+            return false;
+        };
+        let seat = self.vehicle_seat(actor);
+        // The front occupants can reach their own glovebox; an unlocked reachable exterior
+        // access point is the headless subset of the native open-door/part-area test.
+        if let Some((id, seat)) = seat {
+            return id == vehicle_id && seat <= 1 && part.id == "GloveBox";
+        }
+        if vehicle.motion.speed_kmh.abs() > 1.0 {
+            return false;
+        }
+        let dx = f64::from(player.pos.x) - f64::from(vehicle.motion.pos[0]);
+        let dy = f64::from(player.pos.y) - f64::from(vehicle.motion.pos[1]);
+        if player.pos.z != square.z || dx.hypot(dy) > 4.0 {
+            return false;
+        }
+        match part.id.as_str() {
+            "GloveBox" => self.vehicle_door_locked(vehicle_id, "DoorFrontRight") == Some(false),
+            "TruckBedOpen" | "TrailerTrunk" => true,
+            "TruckBed" => !vehicle.trunk_locked,
+            _ => false,
+        }
+    }
+
     pub(super) fn validate_destination(&self, key: ContainerKey) -> Result<(), WorldError> {
+        if self.live_vehicle_part_known(key) == Some(false) {
+            return Err(WorldError::InventoryUnavailable);
+        }
         match key {
             ContainerKey::Bag(_) if self.container_root(key).is_none() => {
                 Err(WorldError::InventoryUnavailable)
@@ -175,6 +253,13 @@ impl WorldState {
                 return Err(WorldError::InvalidItemId(id));
             }
             self.validate_source(id, from, actor)?;
+            for key in [from, to] {
+                if let Some(root @ ContainerKey::VehiclePart { .. }) = self.container_root(key)
+                    && !self.vehicle_cargo_access(actor, root)
+                {
+                    return Err(WorldError::InventoryUnavailable);
+                }
+            }
             if from == to {
                 return Err(WorldError::SameContainer);
             }

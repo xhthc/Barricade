@@ -1,6 +1,6 @@
 #![cfg(test)]
 mod common;
-#[path = "udp_e2e/world_life29.rs"]
+#[path = "common/scenarios/world_life29.rs"]
 mod life;
 #[path = "common/udp.rs"]
 pub mod udp;

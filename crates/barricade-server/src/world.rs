@@ -26,6 +26,8 @@ mod cooking;
 #[path = "simulation/clock_climate.rs"]
 pub(crate) mod life;
 mod loot_match;
+#[path = "simulation/vehicles.rs"]
+pub(crate) mod vehicle_authority;
 use loot_match::container_loot_seed;
 pub use loot_match::{match_container_room, match_container_room_exact};
 mod storage_codec;
@@ -37,6 +39,7 @@ mod damage;
 mod doors;
 mod outfit_items;
 mod transfers;
+pub mod vehicles;
 pub(crate) use damage::{CorpsePose, CorpseRecord, HealthChange};
 pub(crate) mod snapshot;
 #[cfg(test)]
@@ -450,6 +453,8 @@ pub enum WorldError {
     InvalidSquare(SquareCoord),
     #[error("invalid item type")]
     InvalidItemType,
+    #[error("invalid vehicle: {0}")]
+    InvalidVehicle(&'static str),
     #[error("invalid saved character")]
     InvalidCharacter,
     #[error("invalid damage or target")]
@@ -479,6 +484,7 @@ pub struct WorldState {
     sandbox: Option<barricade_formats::SandboxConfig>,
     life: life::WorldLife,
     cooking: cooking::CookingState,
+    fleet: vehicles::WorldVehicles,
     tick: ServerTick,
     world_revision: u64,
     next_item_id: u64,
@@ -518,6 +524,7 @@ impl Default for WorldState {
             sandbox: None,
             life: Default::default(),
             cooking: Default::default(),
+            fleet: Default::default(),
             tick: ServerTick(0),
             world_revision: 0,
             next_item_id: 1,
@@ -1239,6 +1246,9 @@ impl WorldState {
     }
 
     pub(crate) fn known_container(&self, key: ContainerKey) -> bool {
+        if let Some(known) = self.live_vehicle_part_known(key) {
+            return known;
+        }
         if let ContainerKey::DeadBody { square, index } = key {
             return self.corpse_at(square, index).is_some();
         }

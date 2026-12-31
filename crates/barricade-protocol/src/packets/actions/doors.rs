@@ -17,6 +17,9 @@ pub use firearms::{MaintenanceAction, MaintenanceKind};
 #[path = "crafting.rs"]
 mod crafting;
 pub use crafting::HandcraftAction;
+#[path = "vehicle.rs"]
+mod vehicle;
+pub use vehicle::VehicleTimedAction;
 
 const DOOR_ACTION: &str = "ISOpenCloseDoor";
 const WINDOW_ACTION: &str = "ISOpenCloseWindow";
@@ -84,6 +87,10 @@ pub struct NetTimedActionPacket {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TimedAction {
     Medical(MedicalAction),
+    Vehicle {
+        character_id: i16,
+        action: VehicleTimedAction,
+    },
     Maintenance(MaintenanceAction),
     Handcraft(HandcraftAction),
     House(HouseAction),
@@ -177,6 +184,8 @@ enum ArgVal {
     Object(SquareCoord, i16),
     Character(i16, u8),
     BodyPart(i16, u8, u8),
+    Vehicle(i16),
+    VehiclePart(i16, String),
     Null,
     Table(super::LuaTable),
     Other,
@@ -267,6 +276,17 @@ fn read_arg_table(
                 let index = r.read_i32_be()?;
                 require(id >= 0 && (0..17).contains(&index), "action body part")?;
                 ArgVal::BodyPart(id, slot, index as u8)
+            }
+            11 => {
+                let id = r.read_i16_be()?;
+                let part = r.read_string_limited(MAX_NAME)?;
+                require(id >= 0 && !part.is_empty(), "vehicle action part")?;
+                ArgVal::VehiclePart(id, part)
+            }
+            12 => {
+                let id = r.read_i16_be()?;
+                require(id >= 0, "vehicle action id")?;
+                ArgVal::Vehicle(id)
             }
             13 => {
                 let _x = r.read_i32_be()?;
@@ -382,6 +402,10 @@ fn parse_named_action(
     let strict_door = name == DOOR_ACTION;
     let (_ctor, pairs) = read_arg_table(args, player_ref, strict_door)?;
     let parsed = match name {
+        name if vehicle::known(name) => {
+            require(_ctor.is_empty(), "vehicle constructor")?;
+            Some(vehicle::parse(name, &pairs, player_ref)?)
+        }
         name if house::known(name) => {
             require(_ctor.is_empty(), "house constructor")?;
             Some(TimedAction::House(house::parse(name, &pairs, player_ref)?))
@@ -581,6 +605,7 @@ impl NetTimedActionPacket {
             | TimedAction::Unequip { .. }
             | TimedAction::WearClothing { .. }
             | TimedAction::ClothingExtra { .. }
+            | TimedAction::Vehicle { .. }
             | TimedAction::Maintenance(_)
             | TimedAction::Handcraft(_)
             | TimedAction::EatFood { .. }
@@ -850,6 +875,10 @@ impl NetTimedActionPacket {
                 w.write_u8(2);
                 w.write_f64_be(*percentage);
             }
+            TimedAction::Vehicle {
+                character_id,
+                action,
+            } => action.write(&mut w, self.player_ref as u8, *character_id)?,
             TimedAction::Maintenance(a) => a.write(&mut w, self.player_ref as u8)?,
             TimedAction::Handcraft(a) => a.write(&mut w, self.player_ref)?,
             TimedAction::House(action) => action.write(&mut w, self.player_ref as u8)?,
@@ -859,7 +888,8 @@ impl NetTimedActionPacket {
                     !name.is_empty()
                         && !medical::known(name)
                         && !house::known(name)
-                        && !firearms::known(name),
+                        && !firearms::known(name)
+                        && !vehicle::known(name),
                     "other action name",
                 )?;
                 require(
