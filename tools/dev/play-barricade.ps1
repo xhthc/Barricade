@@ -15,6 +15,8 @@ param(
     [switch]$ResetWorld,
     [switch]$Release,
     [switch]$Zombies,
+    [switch]$NoVehicles,
+    [string]$AdminUsers = '',
     [string]$SandboxPreset = '',
     [string]$SandboxDir = '',
     [string]$LogLevel = 'info,barricade_server=info'
@@ -192,8 +194,17 @@ if ($PSVersionTable.PSEdition -eq 'Core' -and (Get-Command pwsh -ErrorAction Sil
     $psExe = (Get-Command pwsh).Source
 }
 
+$trimmedAdminUsers = $AdminUsers.Trim()
+if ($trimmedAdminUsers -match '[\r\n\0]') {
+    throw 'AdminUsers contains invalid control characters.'
+}
+
 $zombiesFlag = if ($Zombies) { ' --zombies' } else { '' }
 $zombiesLabel = if ($Zombies) { 'enabled (--zombies)' } else { 'disabled (pass -Zombies to enable)' }
+$noVehiclesFlag = if ($NoVehicles) { ' --no-vehicles' } else { '' }
+$vehiclesLabel = if ($NoVehicles) { 'disabled (--no-vehicles)' } else { 'default (pass -NoVehicles to disable)' }
+$adminUsersFlag = if (-not [string]::IsNullOrWhiteSpace($trimmedAdminUsers)) { " --admin-users '$(Escape-PsSingleQuoted $trimmedAdminUsers)'" } else { '' }
+$adminUsersLabel = if (-not [string]::IsNullOrWhiteSpace($trimmedAdminUsers)) { $trimmedAdminUsers } else { '(none; pass -AdminUsers <list> to enable)' }
 $presetFlag = if (-not [string]::IsNullOrWhiteSpace($trimmedSandboxPreset)) { " --sandbox-preset '$(Escape-PsSingleQuoted $trimmedSandboxPreset)'" } else { '' }
 $presetLabel = if (-not [string]::IsNullOrWhiteSpace($trimmedSandboxPreset)) { $trimmedSandboxPreset } else { 'Apocalypse (default)' }
 
@@ -204,14 +215,16 @@ Set-Location -LiteralPath '$(Escape-PsSingleQuoted $repoRoot)'
 Write-Host '=====================================================================' -ForegroundColor Cyan
 Write-Host 'Barricade Rust Server (barricade-server) | Press Ctrl+C to save & stop' -ForegroundColor Cyan
 Write-Host '=====================================================================' -ForegroundColor Cyan
-Write-Host '  Bind Addr : $(Escape-PsSingleQuoted $bindAddr)'
-Write-Host '  Save Dir  : $(Escape-PsSingleQuoted $worldDir)'
-Write-Host '  Game Dir  : $(Escape-PsSingleQuoted $resolvedGameDir)'
-Write-Host '  Profile   : $(Escape-PsSingleQuoted $buildProfile)'
-Write-Host '  Zombies   : $(Escape-PsSingleQuoted $zombiesLabel)'
-Write-Host '  Preset    : $(Escape-PsSingleQuoted $presetLabel)'
+Write-Host '  Bind Addr   : $(Escape-PsSingleQuoted $bindAddr)'
+Write-Host '  Save Dir    : $(Escape-PsSingleQuoted $worldDir)'
+Write-Host '  Game Dir    : $(Escape-PsSingleQuoted $resolvedGameDir)'
+Write-Host '  Profile     : $(Escape-PsSingleQuoted $buildProfile)'
+Write-Host '  Zombies     : $(Escape-PsSingleQuoted $zombiesLabel)'
+Write-Host '  Vehicles    : $(Escape-PsSingleQuoted $vehiclesLabel)'
+Write-Host '  AdminUsers  : $(Escape-PsSingleQuoted $adminUsersLabel)'
+Write-Host '  Preset      : $(Escape-PsSingleQuoted $presetLabel)'
 Write-Host ''
-& '$(Escape-PsSingleQuoted $serverExe)' --config '$(Escape-PsSingleQuoted $configPath)' --game-dir '$(Escape-PsSingleQuoted $resolvedGameDir)' --log-level '$(Escape-PsSingleQuoted $LogLevel)'$zombiesFlag$presetFlag
+& '$(Escape-PsSingleQuoted $serverExe)' --config '$(Escape-PsSingleQuoted $configPath)' --game-dir '$(Escape-PsSingleQuoted $resolvedGameDir)' --log-level '$(Escape-PsSingleQuoted $LogLevel)'$zombiesFlag$noVehiclesFlag$adminUsersFlag$presetFlag
 Write-Host ''
 Write-Host ("barricade-server exited with code {0}. Close this window or re-run play-barricade.ps1." -f `$LASTEXITCODE) -ForegroundColor Yellow
 "@
@@ -248,12 +261,16 @@ for ($slot = 1; $slot -le $Players; $slot++) {
 $userHint = if ($Players -eq 2) { 'dev1 (Slot 1) and dev2 (Slot 2)' } else { 'dev1' }
 $rerunRelease = if ($Release) { ' -Release' } else { '' }
 $rerunZombies = if ($Zombies) { ' -Zombies' } else { '' }
+$rerunNoVehicles = if ($NoVehicles) { ' -NoVehicles' } else { '' }
+$rerunAdminUsers = if (-not [string]::IsNullOrWhiteSpace($trimmedAdminUsers)) {
+    if ($trimmedAdminUsers -match '\s') { " -AdminUsers '$(Escape-PsSingleQuoted $trimmedAdminUsers)'" } else { " -AdminUsers $trimmedAdminUsers" }
+} else { '' }
 $rerunPreset = if (-not [string]::IsNullOrWhiteSpace($trimmedSandboxPreset)) {
     if ($trimmedSandboxPreset -match '\s') { " -SandboxPreset '$(Escape-PsSingleQuoted $trimmedSandboxPreset)'" } else { " -SandboxPreset $trimmedSandboxPreset" }
 } else { '' }
 $rerunPlayers = if ($Players -eq 2) { ' -Players 2' } else { '' }
 $rerunPort = if ($Port -ne 16261) { " -Port $Port" } else { '' }
-$rerunCmd = ".\tools\dev\play-barricade.ps1$rerunPlayers$rerunPort$rerunRelease$rerunZombies$rerunPreset"
+$rerunCmd = ".\tools\dev\play-barricade.ps1$rerunPlayers$rerunPort$rerunRelease$rerunZombies$rerunNoVehicles$rerunAdminUsers$rerunPreset"
 
 Write-Host ''
 Write-Host '=====================================================================' -ForegroundColor Green
@@ -262,6 +279,8 @@ Write-Host '====================================================================
 Write-Host "  JOIN -> IP: 127.0.0.1 | Port: $Port | Username: $userHint" -ForegroundColor Yellow
 Write-Host "  Save -> $worldDir\world.barricadedb"
 Write-Host "  Zombies -> $zombiesLabel"
+Write-Host "  Vehicles -> $vehiclesLabel"
+Write-Host "  AdminUsers -> $adminUsersLabel"
 Write-Host "  Preset -> $presetLabel"
 Write-Host ''
 Write-Host '  Restart Persistence Test / Проверка сохранения после рестарта:' -ForegroundColor Cyan
@@ -272,6 +291,6 @@ Write-Host '       Нажмите Ctrl+C в окне barricade-server, чтоб�
 Write-Host "    3) Re-run: $rerunCmd (WITHOUT -ResetWorld) and reconnect!"
 Write-Host "       Запустите снова: $rerunCmd (БЕЗ -ResetWorld) и подключитесь заново!"
 Write-Host ''
-Write-Host "  Fresh world / Новый мир : .\tools\dev\play-barricade.ps1$rerunPlayers$rerunPort$rerunRelease$rerunZombies$rerunPreset -ResetWorld"
-Write-Host "  Fast release / Релиз    : .\tools\dev\play-barricade.ps1$rerunPlayers$rerunPort$rerunZombies$rerunPreset -Release"
+Write-Host "  Fresh world / Новый мир : .\tools\dev\play-barricade.ps1$rerunPlayers$rerunPort$rerunRelease$rerunZombies$rerunNoVehicles$rerunAdminUsers$rerunPreset -ResetWorld"
+Write-Host "  Fast release / Релиз    : .\tools\dev\play-barricade.ps1$rerunPlayers$rerunPort$rerunZombies$rerunNoVehicles$rerunAdminUsers$rerunPreset -Release"
 Write-Host '=====================================================================' -ForegroundColor Green

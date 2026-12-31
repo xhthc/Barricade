@@ -25,7 +25,7 @@ body:
         Output of `git rev-parse --short HEAD` and whether you ran `--release` or debug.
 
         Вывод `git rev-parse --short HEAD` и режим запуска (`--release` или debug).
-      placeholder: "6b98305 (--release)"
+      placeholder: "f25eeb1 (--release)"
     validations:
       required: true
   - type: dropdown

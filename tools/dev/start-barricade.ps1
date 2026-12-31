@@ -13,6 +13,8 @@ param(
     [string]$GameDir = '',
     [switch]$NoGameDir,
     [switch]$Zombies,
+    [switch]$NoVehicles,
+    [string]$AdminUsers = '',
     [string]$SandboxPreset = ''
 )
 
@@ -101,6 +103,11 @@ if (-not [string]::IsNullOrWhiteSpace($trimmedSandboxPreset)) {
     }
 }
 
+$trimmedAdminUsers = $AdminUsers.Trim()
+if ($trimmedAdminUsers -match '[\r\n\0]') {
+    throw 'AdminUsers contains invalid control characters.'
+}
+
 $cargoArgs = @(
     'run', '-p', 'barricade-server', '--',
     '--bind', $Bind,
@@ -111,6 +118,12 @@ if (-not [string]::IsNullOrWhiteSpace($resolvedGameDir)) {
 }
 if ($Zombies) {
     $cargoArgs += '--zombies'
+}
+if ($NoVehicles) {
+    $cargoArgs += '--no-vehicles'
+}
+if (-not [string]::IsNullOrWhiteSpace($trimmedAdminUsers)) {
+    $cargoArgs += @('--admin-users', $trimmedAdminUsers)
 }
 if (-not [string]::IsNullOrWhiteSpace($trimmedSandboxPreset)) {
     $cargoArgs += @('--sandbox-preset', $trimmedSandboxPreset)
@@ -123,6 +136,8 @@ Write-Host "  Bind Addr  : $Bind"
 Write-Host "  Log Level  : $LogLevel"
 Write-Host ("  Game Dir   : {0}" -f $(if ($NoGameDir) { '(disabled via -NoGameDir)' } elseif ($resolvedGameDir) { $resolvedGameDir } else { '(not detected; run setup-clean-pz.ps1 or pass -GameDir)' }))
 Write-Host ("  Zombies    : {0}" -f $(if ($Zombies) { 'enabled (--zombies)' } else { 'disabled (pass -Zombies to enable)' }))
+Write-Host ("  Vehicles   : {0}" -f $(if ($NoVehicles) { 'disabled (--no-vehicles)' } else { 'default (pass -NoVehicles to disable)' }))
+Write-Host ("  AdminUsers : {0}" -f $(if (-not [string]::IsNullOrWhiteSpace($trimmedAdminUsers)) { $trimmedAdminUsers } else { '(none; pass -AdminUsers <list> to enable)' }))
 Write-Host ("  Preset     : {0}" -f $(if (-not [string]::IsNullOrWhiteSpace($trimmedSandboxPreset)) { $trimmedSandboxPreset } else { 'Apocalypse (default)' }))
 Write-Host "  Join Steps : Clean PZ client -> JOIN -> IP $joinHost, Port $joinPort (Direct/UDP Port $joinPort)." -ForegroundColor Yellow
 Write-Host '               Launch clients with .\tools\dev\start-client.ps1 -Slot 1 (and -Slot 2). Press Ctrl+C to stop.' -ForegroundColor Yellow

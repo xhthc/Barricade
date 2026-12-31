@@ -368,7 +368,7 @@ fn u24_wraparound_across_datagram_reliable_ordered_and_sequenced_indices() {
     // 4. Split ID wraparound across 0xFFFE -> 0xFFFF -> 0x0000 -> 0x0001.
     let mut split_ids = Vec::new();
     let mut asm = SplitReassembler::with_max_bytes(64 * 1024);
-    let now = Instant::now();
+    let now = Duration::ZERO;
     for i in 0u8..4 {
         let payload = Bytes::from(vec![i; 2000]);
         let dgs = tx
@@ -680,4 +680,205 @@ fn exact_mtu_fit_vs_one_byte_spill_and_split_tail_coalescing() {
     let v6_dgs = v6.drain_pending_tx(64 * 1024, t0, WindowMode::RespectWindow);
     assert!(v6_dgs.len() >= 3);
     assert!(v6_dgs.iter().all(|dg| dg.len() <= 1280 - 48));
+}
+
+#[test]
+fn wan_10pct_loss_and_reorder_drains_in_flight_and_reassembly_to_zero() {
+    struct Xorshift64(u64);
+    impl Xorshift64 {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+    }
+
+    const CHANNELS: usize = 4;
+    const MSGS_PER_CHANNEL: u16 = 60;
+    const TOTAL_RELIABLE: usize = CHANNELS * MSGS_PER_CHANNEL as usize;
+    const FILLER_COUNT: u16 = 120;
+
+    let mut now = Duration::ZERO;
+    let mut tx = test_session(now);
+    let mut rx = test_session(now);
+    tx.mtu = 1400;
+    rx.mtu = 1400;
+
+    let mut filler_idx = 0u16;
+    for seq in 0..MSGS_PER_CHANNEL {
+        for ch in 0u8..(CHANNELS as u8) {
+            let len = if ch == 0 && seq % 12 == 0 { 2400 } else { 52 };
+            let mut body = vec![seq as u8 ^ ch.wrapping_mul(31); len];
+            body[0] = 0x86;
+            body[1] = 0x40;
+            body[2] = ch;
+            let [hi, lo] = seq.to_be_bytes();
+            body[3] = hi;
+            body[4] = lo;
+            tx.enqueue_outbound(
+                WireReliability::ReliableOrdered,
+                ChannelId(ch),
+                Bytes::from(body),
+                64 * 1024,
+            )
+            .unwrap();
+        }
+        for _ in 0..2 {
+            if filler_idx < FILLER_COUNT {
+                let mut filler = vec![0xA5; 48];
+                filler[0] = 0x86;
+                filler[1] = 0x41;
+                let [hi, lo] = filler_idx.to_be_bytes();
+                filler[2] = hi;
+                filler[3] = lo;
+                tx.enqueue_outbound(
+                    WireReliability::UnreliableSequenced,
+                    ChannelId(5),
+                    Bytes::from(filler),
+                    64 * 1024,
+                )
+                .unwrap();
+                filler_idx += 1;
+            }
+        }
+    }
+
+    let mut rng = Xorshift64(0xD1B5_4A32_D192_ED03);
+    let mut reorder_queue: Vec<Bytes> = Vec::new();
+    let mut dropped_unreliable = std::collections::HashSet::new();
+    let mut delivered_unreliable = std::collections::HashSet::new();
+    let mut delivered_reliable: [Vec<u16>; CHANNELS] = std::array::from_fn(|_| Vec::new());
+    let mut duplicate_reliable = 0usize;
+    let mut total_dgs = 0usize;
+    let mut dropped_dgs = 0usize;
+    let mut reordered_dgs = 0usize;
+    let mut coalesced_dgs = 0usize;
+    let mut mixed_dgs = 0usize;
+
+    for _round in 0..64 {
+        let mut outbound = tx.drain_pending_tx(64 * 1024, now, WindowMode::RespectWindow);
+        if outbound.is_empty() && reorder_queue.is_empty() && tx.in_flight.is_empty() {
+            break;
+        }
+        for wire in outbound.drain(..) {
+            assert!(wire.len() <= tx.max_datagram_bytes());
+            let dg = DataDatagram::decode(&wire).unwrap();
+            total_dgs += 1;
+            if dg.frames.len() >= 2 {
+                coalesced_dgs += 1;
+            }
+            let has_rel = dg.frames.iter().any(|f| f.reliability.is_reliable());
+            let has_unrel = dg.frames.iter().any(|f| !f.reliability.is_reliable());
+            if has_rel && has_unrel {
+                mixed_dgs += 1;
+            }
+            if rng.next_u64() % 10 == 0 {
+                dropped_dgs += 1;
+                for f in &dg.frames {
+                    if !f.reliability.is_reliable() && f.payload.len() >= 4 && f.payload[1] == 0x41
+                    {
+                        dropped_unreliable.insert(u16::from_be_bytes([f.payload[2], f.payload[3]]));
+                    }
+                }
+                continue;
+            }
+            reorder_queue.push(wire);
+        }
+
+        // Reverse delivery order to simulate jitter/reordering before draining.
+        if reorder_queue.len() > 1 {
+            reordered_dgs += reorder_queue.len();
+            reorder_queue.reverse();
+        }
+        let batch = std::mem::take(&mut reorder_queue);
+        for wire in batch {
+            let dg = DataDatagram::decode(&wire).unwrap();
+            rx.record_rx_datagram(dg.sequence);
+            for frame in dg.frames {
+                if let Some(rel_idx) = frame.reliable_index
+                    && !rx.accept_reliable_index(rel_idx)
+                {
+                    duplicate_reliable += 1;
+                    continue;
+                }
+                let payload = match frame.split {
+                    Some(split_hdr) => {
+                        match rx.split.push(split_hdr, frame.payload, now).unwrap() {
+                            Some(full) => full,
+                            None => continue,
+                        }
+                    }
+                    None => frame.payload,
+                };
+                let ch = frame.ordering_channel.unwrap_or(ChannelId(0));
+                for (_, out_ch, msg) in rx.deliver_ordered_frame(
+                    frame.reliability,
+                    frame.sequencing_index,
+                    frame.ordering_index,
+                    ch,
+                    payload,
+                ) {
+                    if msg.len() >= 4 && msg[1] == 0x41 {
+                        let fseq = u16::from_be_bytes([msg[2], msg[3]]);
+                        assert!(
+                            delivered_unreliable.insert(fseq),
+                            "unreliable filler {fseq} delivered twice"
+                        );
+                    } else if msg.len() >= 5 && msg[1] == 0x40 {
+                        let rseq = u16::from_be_bytes([msg[3], msg[4]]);
+                        delivered_reliable[usize::from(out_ch.0)].push(rseq);
+                    }
+                }
+            }
+        }
+
+        // Exchange ACK and NACK datagrams using the same wire codecs.
+        for ack_wire in rx.take_ack_datagrams() {
+            let (ranges, _) = decode_ack_ranges(&ack_wire[1..]).unwrap();
+            tx.apply_ack(&ranges);
+        }
+        now += NACK_RETRY_COOLDOWN;
+        for nack_wire in rx.take_nack_datagrams() {
+            let (ranges, _) = decode_ack_ranges(&nack_wire[1..]).unwrap();
+            tx.collect_nack_retransmits(&ranges, now);
+        }
+        now += MAX_RTO;
+        tx.collect_rto_retransmits(now);
+        assert_in_flight_accounting(&tx);
+    }
+
+    assert!(total_dgs > 0);
+    assert!(dropped_dgs > 0);
+    assert!(reordered_dgs > 0);
+    assert!(coalesced_dgs > 0);
+    assert!(mixed_dgs > 0);
+    assert_eq!(duplicate_reliable, 0);
+    assert_eq!(
+        delivered_reliable.iter().map(Vec::len).sum::<usize>(),
+        TOTAL_RELIABLE
+    );
+    for (ch, seqs) in delivered_reliable.iter().enumerate() {
+        let expected: Vec<u16> = (0..MSGS_PER_CHANNEL).collect();
+        assert_eq!(seqs, &expected, "channel {ch} order mismatch");
+    }
+    for dropped_seq in &dropped_unreliable {
+        assert!(
+            !delivered_unreliable.contains(dropped_seq),
+            "dropped unreliable filler {dropped_seq} was retransmitted"
+        );
+    }
+    assert!(tx.in_flight.is_empty());
+    assert_eq!(tx.in_flight_reliable_frames, 0);
+    assert!(tx.retransmit_tx.is_empty());
+    assert!(tx.ready_frames.is_empty());
+    assert!(tx.pending_tx.is_empty());
+    assert_eq!(rx.split.in_flight_count(), 0);
+    assert!(rx.reliable_rx_seen.is_empty());
+    for ch in &rx.rx_channels {
+        assert!(ch.reorder_buf.is_empty());
+        assert!(ch.sequenced_reorder_buf.is_empty());
+    }
 }

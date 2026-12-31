@@ -101,6 +101,26 @@ Measured directly on `c884cab` via the ignored local Build `42.23.0` release smo
 | `NativeMapLoader::load_chunk_rooms` | `169` Muldraugh chunks (`42` chunks with `97` room entries across `12` room types) | **8.93 ms** | 100% exact per-square match |
 | Full item wire roundtrip + 169-chunk loot roll + `world.barricadedb` v4 save/reload (`all_items_muldraugh`) | `5,092 / 5,092` non-`Animal` items (`12–74 B` blobs), `194 / 243` containers (`524` items, `300` types) | **0.32 s** (full test wall time) | `0` errors, `0` NPE traps, `0` re-seeded on reload |
 
+## Comparison vs. Stock Java Build 42.23.0 Dedicated Server (Cold Boot & Idle)
+
+Measured sequentially on this host with [tools/dev/bench-compare.ps1](../tools/dev/bench-compare.ps1) against clean, disposable temporary save/cache directories deleted after each run (`-IdleSecs 30`, no concurrent builds, no players connected). Both servers targeted Project Zomboid Build `42.23.0 bda9fe80f6`.
+
+| Metric | Barricade (`f25eeb1`, Rust `--release`) | Stock Java Dedicated Server (`42.23.0`) | Delta |
+| --- | ---: | ---: | ---: |
+| Cold boot to ready log | **342.2 ms** (`0.342 s`) | 34,322.2 ms (`34.322 s`) | `100.3x` faster |
+| Steady idle `PrivateMemorySize64` (`30 s`) | **73.72 MiB** (`77,303,808 B`) | 464.59 MiB (`487,153,664 B`) | `6.3x` lower (`-84.1%`) |
+| Steady idle `WorkingSet64` (`30 s`) | **77.32 MiB** (`81,076,224 B`) | 4,191.86 MiB (`4,395,483,136 B`)* | `54.2x` lower* |
+| Peak `WorkingSet64` | **82.84 MiB** (`86,859,776 B`) | 4,851.30 MiB (`5,086,961,664 B`)* | `58.6x` lower* |
+| Release binary on disk | **5.79 MiB** (`6,075,904 B`) | n/a (full JRE + server distribution) | n/a |
+
+*\*ZGC caveat on Windows: stock Java launched with `-XX:+UseZGC -Xms2g -Xmx4g -nosteam -servername=benchref` (matching `tools/dev/start-ref-server.ps1`; the stock `StartServer64_nosteam.bat` ships with `-Xms16g -Xmx16g`). ZGC backs the Java heap in shared section mappings and multi-maps heap views into multiple virtual address ranges, which inflates `WorkingSet64` (`4,191.86 MiB`) and keeps part of the `-Xms2g` heap outside `PrivateMemorySize64` (`464.59 MiB`).*
+
+Scope and limits of this comparison:
+
+- Measures **cold startup and 30 s idle footprints only**, not active-player simulation, combat, chunk streaming under WAN loss, or JVM steady-state GC behavior.
+- Barricade boot/RAM on `f25eeb1` (`342.2 ms`, `73.72 MiB` private) is higher than historical `c884cab` (`194 ms`, `58.16 MiB`) because `f25eeb1` loads the Build `42.23.0` character, zone, entity, vehicle, outfit, and recipe catalogs at startup, and `bench-compare.ps1` polls stdout/stderr every `25 ms` from process spawn through `barricade-server listening on UDP`.
+- Java boot (`34.322 s`) ran against a fresh `-cachedir` (`-servername=benchref`), waiting for `"SERVER STARTED"`, then holding `30 s` steady idle before termination and temp cleanup.
+
 ## Pending benchmarks
 
 The following measurements do not exist yet and will be added once the relevant test harnesses and gameplay systems land:
@@ -137,6 +157,15 @@ Start-Sleep -Seconds 3
 Get-Process -Id $p.Id | Select-Object ProcessName, PrivateMemorySize64, WorkingSet64, PeakWorkingSet64
 Stop-Process -Id $p.Id
 Remove-Item -Recurse -Force $tmp
+```
+
+Run the side-by-side cold boot and idle benchmark against a local licensed install:
+
+```powershell
+.\tools\dev\bench-compare.ps1 `
+  -GameDir "<path-to-ProjectZomboid>" `
+  -JavaServerDir "<path-to-ProjectZomboidDedicatedServer>" `
+  -IdleSecs 30
 ```
 
 Run the local Build `42.23.0` format and item throughput tests (requires setting `PZ_GAME_DIR`):

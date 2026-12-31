@@ -817,7 +817,7 @@ impl ServerRuntime {
                 }
 
                 let payload = match frame.split {
-                    Some(split_hdr) => match peer.split.push(split_hdr, frame.payload, now) {
+                    Some(split_hdr) => match peer.split.push(split_hdr, frame.payload, elapsed) {
                         Ok(Some(assembled)) => assembled,
                         Ok(None) => continue,
                         Err(err) => {
@@ -1025,7 +1025,7 @@ impl ServerRuntime {
                 continue;
             }
 
-            peer.split.expire(now);
+            peer.split.expire(elapsed);
 
             for ack in peer.take_ack_datagrams() {
                 control_outbound.push((peer.addr, ack));

@@ -76,6 +76,7 @@ pub struct PassiveDecoderStats {
 #[derive(Debug)]
 pub struct PassiveRakNetDecoder {
     split: SplitReassembler,
+    split_origin: Option<Instant>,
     datagrams_decoded: u64,
     decode_errors: u64,
     ack_datagrams: u64,
@@ -107,6 +108,7 @@ impl PassiveRakNetDecoder {
     ) -> Self {
         Self {
             split: SplitReassembler::new(max_split_packet_bytes, max_inflight, split_timeout),
+            split_origin: None,
             datagrams_decoded: 0,
             decode_errors: 0,
             ack_datagrams: 0,
@@ -150,9 +152,15 @@ impl PassiveRakNetDecoder {
         result
     }
 
+    fn split_elapsed(&mut self, now: Instant) -> Duration {
+        let origin = *self.split_origin.get_or_insert(now);
+        now.saturating_duration_since(origin)
+    }
+
     /// Expires incomplete split groups older than the configured timeout.
     pub fn expire_splits(&mut self, now: Instant) -> usize {
-        self.split.expire(now)
+        let elapsed = self.split_elapsed(now);
+        self.split.expire(elapsed)
     }
 
     #[must_use]
@@ -208,7 +216,9 @@ impl PassiveRakNetDecoder {
                 for frame in parsed.frames {
                     let (payload, was_split, split_parts) = match frame.split {
                         Some(split_hdr) => {
-                            let Some(assembled) = self.split.push(split_hdr, frame.payload, now)?
+                            let elapsed = self.split_elapsed(now);
+                            let Some(assembled) =
+                                self.split.push(split_hdr, frame.payload, elapsed)?
                             else {
                                 continue;
                             };

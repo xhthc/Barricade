@@ -2,8 +2,11 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use barricade_core::{ChannelId, Reliability};
 use barricade_raknet::{
@@ -16,6 +19,7 @@ use barricade_raknet::{
 };
 use bytes::{BufMut, Bytes, BytesMut};
 use tokio::net::UdpSocket;
+use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 #[test]
@@ -143,7 +147,7 @@ fn u24_wraparound_ack_and_nack_ranges_roundtrip() {
 fn split_reassembler_survives_dos_bombs_and_exact_limit_boundary() {
     let max_bytes = 32usize;
     let mut asm = SplitReassembler::new(max_bytes, 4, Duration::from_secs(5));
-    let t0 = Instant::now();
+    let t0 = Duration::ZERO;
 
     // 1. Zero-length fragment rejected.
     assert!(matches!(
@@ -382,6 +386,7 @@ struct MiniClient {
     next_dg_seq: U24,
     next_reliable: U24,
     next_order: U24,
+    rx_ch0_next_order: U24,
     decoder: PassiveRakNetDecoder,
 }
 
@@ -395,6 +400,7 @@ impl MiniClient {
             next_dg_seq: U24::ZERO,
             next_reliable: U24::ZERO,
             next_order: U24::ZERO,
+            rx_ch0_next_order: U24::ZERO,
             decoder: PassiveRakNetDecoder::new(256 * 1024),
         };
 
@@ -441,6 +447,12 @@ impl MiniClient {
             {
                 client.send_ack(sequence).await;
                 for frame in frames {
+                    if frame.reliability.is_ordered()
+                        && frame.ordering_channel == Some(ChannelId(0))
+                        && let Some(ord) = frame.ordering_index
+                    {
+                        client.rx_ch0_next_order = ord.next();
+                    }
                     if let DecodedMessage::Control(
                         ConnectedControlPacket::ConnectionRequestAccepted {
                             request_time,
@@ -777,5 +789,503 @@ async fn fair_flush_prevents_chunk_burst_peer_from_starving_movement_peer() {
 
     send_heavy.await.unwrap();
     send_light.await.unwrap();
+    assert!(handle.shutdown_and_wait(Duration::from_secs(2)).await);
+}
+
+struct Xorshift64(u64);
+
+impl Xorshift64 {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+}
+
+fn make_reliable_payload(ch: u8, seq: u16) -> Bytes {
+    let len = if ch == 0 && seq % 12 == 0 { 2400 } else { 52 };
+    let mut buf = vec![seq as u8 ^ ch.wrapping_mul(31); len];
+    buf[0] = ID_USER_PACKET_ENUM;
+    buf[1] = 0x00;
+    buf[2] = 0x40;
+    buf[3] = ch;
+    let [hi, lo] = seq.to_be_bytes();
+    buf[4] = hi;
+    buf[5] = lo;
+    Bytes::from(buf)
+}
+
+fn make_unreliable_filler(seq: u16) -> Bytes {
+    let mut buf = vec![0xA5; 48];
+    buf[0] = ID_USER_PACKET_ENUM;
+    buf[1] = 0x00;
+    buf[2] = 0x41;
+    let [hi, lo] = seq.to_be_bytes();
+    buf[3] = hi;
+    buf[4] = lo;
+    Bytes::from(buf)
+}
+
+#[derive(Default)]
+struct WanRelayStats {
+    total_data_dgs: usize,
+    dropped_dgs: usize,
+    reordered_dgs: usize,
+    dropped_unreliable_seqs: HashSet<u16>,
+    dropped_datagrams_with_mixed: usize,
+}
+
+#[tokio::test]
+async fn wan_10pct_loss_and_reorder_preserves_coalesced_reliable_order_and_never_retransmits_unreliable()
+ {
+    const CHANNELS: usize = 4;
+    const MSGS_PER_CHANNEL: u16 = 60;
+    const TOTAL_RELIABLE: usize = CHANNELS * MSGS_PER_CHANNEL as usize;
+    const FILLER_COUNT: u16 = 120;
+
+    let config = RakNetConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        server_guid: 0x00AA_10CC,
+        max_connections: 4,
+        max_mtu: 1400,
+        max_packets_per_sec_per_peer: 4000,
+        max_split_packet_bytes: 256 * 1024,
+        idle_timeout: Duration::from_secs(15),
+    };
+    let server = RakNetServer::bind(config).await.unwrap();
+    let server_addr = server.local_addr();
+    let (handle, mut events) = server.spawn();
+
+    let relay_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let relay_addr = relay_sock.local_addr().unwrap();
+    let impair_enabled = Arc::new(AtomicBool::new(false));
+    let client_addr_slot = Arc::new(Mutex::new(None::<SocketAddr>));
+    let relay_stats = Arc::new(Mutex::new(WanRelayStats::default()));
+    let relay_stop = Arc::new(AtomicBool::new(false));
+    let pending_reorder_len = Arc::new(AtomicUsize::new(0));
+
+    let relay_task = {
+        let sock = Arc::clone(&relay_sock);
+        let impair = Arc::clone(&impair_enabled);
+        let client_slot = Arc::clone(&client_addr_slot);
+        let stats = Arc::clone(&relay_stats);
+        let stop = Arc::clone(&relay_stop);
+        let pending_len = Arc::clone(&pending_reorder_len);
+        tokio::spawn(async move {
+            let mut rng = Xorshift64(0x9E37_79B9_7F4A_7C15);
+            let mut buf = vec![0u8; 4096];
+            let mut reorder_buf: Vec<Vec<u8>> = Vec::with_capacity(4);
+
+            loop {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let wait = if reorder_buf.is_empty() {
+                    Duration::from_millis(20)
+                } else {
+                    Duration::from_millis(8)
+                };
+                let Ok(recv) = timeout(wait, sock.recv_from(&mut buf)).await else {
+                    if !reorder_buf.is_empty()
+                        && let Some(client_addr) = *client_slot.lock().await
+                    {
+                        if reorder_buf.len() > 1 {
+                            stats.lock().await.reordered_dgs += reorder_buf.len();
+                        }
+                        while let Some(held) = reorder_buf.pop() {
+                            let _ = sock.send_to(&held, client_addr).await;
+                        }
+                        pending_len.store(0, Ordering::Release);
+                    }
+                    continue;
+                };
+                let Ok((len, from)) = recv else {
+                    break;
+                };
+                let pkt = buf[..len].to_vec();
+                if from == server_addr {
+                    let Some(client_addr) = *client_slot.lock().await else {
+                        continue;
+                    };
+                    if !impair.load(Ordering::Acquire) {
+                        let _ = sock.send_to(&pkt, client_addr).await;
+                        continue;
+                    }
+                    let Ok(dg) = DataDatagram::decode(&pkt) else {
+                        let _ = sock.send_to(&pkt, client_addr).await;
+                        continue;
+                    };
+                    let mut st = stats.lock().await;
+                    st.total_data_dgs += 1;
+                    if rng.next_u64() % 10 == 0 {
+                        st.dropped_dgs += 1;
+                        let mut has_rel = false;
+                        let mut has_unrel = false;
+                        for f in &dg.frames {
+                            if f.reliability.is_reliable() {
+                                has_rel = true;
+                            } else {
+                                has_unrel = true;
+                                if f.payload.len() >= 5 && f.payload[2] == 0x41 {
+                                    let seq = u16::from_be_bytes([f.payload[3], f.payload[4]]);
+                                    st.dropped_unreliable_seqs.insert(seq);
+                                }
+                            }
+                        }
+                        if has_rel && has_unrel {
+                            st.dropped_datagrams_with_mixed += 1;
+                        }
+                        continue;
+                    }
+                    if rng.next_u64() % 3 != 0 {
+                        reorder_buf.push(pkt);
+                        pending_len.store(reorder_buf.len(), Ordering::Release);
+                        if reorder_buf.len() >= 4 {
+                            st.reordered_dgs += reorder_buf.len();
+                            drop(st);
+                            while let Some(held) = reorder_buf.pop() {
+                                let _ = sock.send_to(&held, client_addr).await;
+                            }
+                            pending_len.store(0, Ordering::Release);
+                        }
+                    } else {
+                        drop(st);
+                        let _ = sock.send_to(&pkt, client_addr).await;
+                    }
+                } else {
+                    let mut slot = client_slot.lock().await;
+                    *slot = Some(from);
+                    drop(slot);
+                    let _ = sock.send_to(&pkt, server_addr).await;
+                }
+            }
+        })
+    };
+
+    let client = MiniClient::connect(relay_addr, 0xCA11_10CC, 1400).await;
+    let peer_id = match timeout(Duration::from_secs(3), events.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        PeerEvent::Connected { peer, .. } => peer,
+        other => panic!("expected Connected, got {other:?}"),
+    };
+    impair_enabled.store(true, Ordering::Release);
+
+    // Send across 4 ReliableOrdered channels and 1 UnreliableSequenced filler channel concurrently
+    // so ServerRuntime drains and coalesces mixed datagrams while keeping per-channel FIFO order.
+    let mut send_tasks = Vec::with_capacity(CHANNELS + 1);
+    for ch in 0u8..(CHANNELS as u8) {
+        let h = handle.clone();
+        send_tasks.push(tokio::spawn(async move {
+            for seq in 0..MSGS_PER_CHANNEL {
+                h.send(OutboundPacket {
+                    peer: peer_id,
+                    reliability: Reliability::ReliableOrdered,
+                    channel: ChannelId(ch),
+                    payload: make_reliable_payload(ch, seq),
+                })
+                .await
+                .unwrap();
+            }
+        }));
+    }
+    {
+        let h = handle.clone();
+        send_tasks.push(tokio::spawn(async move {
+            for fseq in 0..FILLER_COUNT {
+                h.send(OutboundPacket {
+                    peer: peer_id,
+                    reliability: Reliability::UnreliableSequenced,
+                    channel: ChannelId(5),
+                    payload: make_unreliable_filler(fseq),
+                })
+                .await
+                .unwrap();
+            }
+        }));
+    }
+
+    let mut delivered: [Vec<u16>; CHANNELS] = std::array::from_fn(|_| Vec::new());
+    let mut next_order: [U24; CHANNELS] = [U24::ZERO; CHANNELS];
+    next_order[0] = client.rx_ch0_next_order;
+    let mut reorder_ch: [HashMap<U24, Bytes>; CHANNELS] = std::array::from_fn(|_| HashMap::new());
+    let mut seen_reliable_idx: HashSet<U24> = HashSet::new();
+    let mut seen_order_idx: [HashSet<U24>; CHANNELS] = std::array::from_fn(|_| HashSet::new());
+    let mut rx_split = SplitReassembler::with_max_bytes(256 * 1024);
+    let mut unreliable_seen = HashSet::new();
+    let mut duplicate_reliable = 0usize;
+    let mut coalesced_dgs = 0usize;
+    let mut mixed_dgs = 0usize;
+    let mut highest_seq: Option<U24> = None;
+    let mut missing_seqs: HashMap<U24, u8> = HashMap::new();
+
+    let recv_res = timeout(Duration::from_secs(5), async {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let delivered_total: usize = delivered.iter().map(Vec::len).sum();
+            if delivered_total == TOTAL_RELIABLE {
+                break;
+            }
+            let Ok(Ok((len, _))) =
+                timeout(Duration::from_millis(20), client.socket.recv_from(&mut buf)).await
+            else {
+                if !missing_seqs.is_empty() {
+                    let nack_list: Vec<U24> = missing_seqs.keys().copied().collect();
+                    missing_seqs.retain(|_, rounds| {
+                        *rounds = rounds.saturating_add(1);
+                        *rounds < 4
+                    });
+                    let ranges = coalesce_sequences(&nack_list);
+                    if let Ok(nack) = encode_nack(&ranges) {
+                        let _ = client.socket.send_to(&nack, relay_addr).await;
+                    }
+                }
+                continue;
+            };
+            let raw = &buf[..len];
+            assert!(
+                raw.len() <= 1400 - 28,
+                "datagram {} exceeded IPv4 MTU-28",
+                raw.len()
+            );
+            let Ok(dg) = DataDatagram::decode(raw) else {
+                continue;
+            };
+            if dg.frames.len() >= 2 {
+                coalesced_dgs += 1;
+            }
+            let has_rel = dg.frames.iter().any(|f| f.reliability.is_reliable());
+            let has_unrel = dg.frames.iter().any(|f| !f.reliability.is_reliable());
+            if has_rel && has_unrel {
+                mixed_dgs += 1;
+            }
+            client.send_ack(dg.sequence).await;
+            missing_seqs.remove(&dg.sequence);
+            match highest_seq {
+                None => highest_seq = Some(dg.sequence),
+                Some(prev) => {
+                    let diff = dg.sequence.seq_diff(prev);
+                    if diff > 1 {
+                        for off in 1..diff.min(128) {
+                            missing_seqs
+                                .entry(prev.wrapping_add(off as u32))
+                                .or_insert(0);
+                        }
+                    }
+                    if diff > 0 {
+                        highest_seq = Some(dg.sequence);
+                    }
+                }
+            }
+            if !missing_seqs.is_empty() {
+                let nack_list: Vec<U24> = missing_seqs.keys().copied().collect();
+                missing_seqs.retain(|_, rounds| {
+                    *rounds = rounds.saturating_add(1);
+                    *rounds < 4
+                });
+                let ranges = coalesce_sequences(&nack_list);
+                if let Ok(nack) = encode_nack(&ranges) {
+                    let _ = client.socket.send_to(&nack, relay_addr).await;
+                }
+            }
+
+            for frame in dg.frames {
+                if let Some(rel_idx) = frame.reliable_index
+                    && !seen_reliable_idx.insert(rel_idx)
+                {
+                    duplicate_reliable += 1;
+                    continue;
+                }
+                let payload = match frame.split {
+                    Some(split_hdr) => {
+                        match rx_split
+                            .push(split_hdr, frame.payload, Duration::ZERO)
+                            .unwrap()
+                        {
+                            Some(assembled) => assembled,
+                            None => continue,
+                        }
+                    }
+                    None => frame.payload,
+                };
+                if payload.len() >= 5 && payload[0] == ID_USER_PACKET_ENUM && payload[2] == 0x41 {
+                    assert!(
+                        !frame.reliability.is_reliable(),
+                        "unreliable filler arrived as reliable: {:?}",
+                        frame.reliability
+                    );
+                    let fseq = u16::from_be_bytes([payload[3], payload[4]]);
+                    assert!(
+                        unreliable_seen.insert(fseq),
+                        "unreliable filler {fseq} arrived more than once (retransmitted)"
+                    );
+                    continue;
+                }
+                if payload.len() >= 6 && payload[0] == ID_USER_PACKET_ENUM && payload[2] == 0x40 {
+                    let ch = usize::from(frame.ordering_channel.unwrap().0);
+                    let ord = frame.ordering_index.unwrap();
+                    assert!(
+                        seen_order_idx[ch].insert(ord),
+                        "duplicate ordering_index {ord:?} on channel {ch}"
+                    );
+                    if ord == next_order[ch] {
+                        let seq_num = u16::from_be_bytes([payload[4], payload[5]]);
+                        assert_eq!(payload, make_reliable_payload(ch as u8, seq_num));
+                        delivered[ch].push(seq_num);
+                        next_order[ch] = next_order[ch].next();
+                        while let Some(queued) = reorder_ch[ch].remove(&next_order[ch]) {
+                            let qseq = u16::from_be_bytes([queued[4], queued[5]]);
+                            assert_eq!(queued, make_reliable_payload(ch as u8, qseq));
+                            delivered[ch].push(qseq);
+                            next_order[ch] = next_order[ch].next();
+                        }
+                    } else {
+                        reorder_ch[ch].insert(ord, payload);
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    if recv_res.is_err() {
+        let st = relay_stats.lock().await;
+        let lens: Vec<usize> = delivered.iter().map(Vec::len).collect();
+        let reord: Vec<usize> = reorder_ch.iter().map(HashMap::len).collect();
+        panic!(
+            "timed out: delivered={lens:?} reorder_ch={reord:?} dupes={duplicate_reliable} unrel_rx={} total_dgs={} dropped_dgs={} reordered_dgs={} coalesced_dgs={coalesced_dgs} mixed_dgs={mixed_dgs} missing_seqs={} split_stats={:?}",
+            unreliable_seen.len(),
+            st.total_data_dgs,
+            st.dropped_dgs,
+            st.reordered_dgs,
+            missing_seqs.len(),
+            rx_split.stats(),
+        );
+    }
+
+    // Finish all sender tasks, disable relay drops, and ACK any previously-dropped duplicate
+    // retries still awaiting RTO (verifying no dropped unreliable filler ever reappears).
+    for task in send_tasks {
+        task.await.unwrap();
+    }
+    impair_enabled.store(false, Ordering::Release);
+    let _ = timeout(Duration::from_millis(1200), async {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let Ok(Ok((len, _))) = timeout(
+                Duration::from_millis(900),
+                client.socket.recv_from(&mut buf),
+            )
+            .await
+            else {
+                break;
+            };
+            if let Ok(dg) = DataDatagram::decode(&buf[..len]) {
+                client.send_ack(dg.sequence).await;
+                for f in dg.frames {
+                    if f.payload.len() >= 5
+                        && f.payload[0] == ID_USER_PACKET_ENUM
+                        && f.payload[2] == 0x41
+                    {
+                        assert!(!f.reliability.is_reliable());
+                        let fseq = u16::from_be_bytes([f.payload[3], f.payload[4]]);
+                        assert!(
+                            unreliable_seen.insert(fseq),
+                            "unreliable filler {fseq} arrived more than once in tail"
+                        );
+                    }
+                }
+            }
+        }
+    })
+    .await;
+
+    // Wait past BASE_RTO after draining and ACKing backed-off retries to prove 0 stray frames.
+    let mut stray_retransmits = 0usize;
+    let _ = timeout(Duration::from_millis(350), async {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let (len, _) = client.socket.recv_from(&mut buf).await.unwrap();
+            if let Ok(dg) = DataDatagram::decode(&buf[..len]) {
+                stray_retransmits += dg
+                    .frames
+                    .iter()
+                    .filter(|f| f.payload.first() == Some(&ID_USER_PACKET_ENUM))
+                    .count();
+            }
+        }
+    })
+    .await;
+
+    relay_stop.store(true, Ordering::Release);
+    let _ = timeout(Duration::from_secs(1), relay_task).await;
+    assert_eq!(pending_reorder_len.load(Ordering::Acquire), 0);
+
+    let st = relay_stats.lock().await;
+    assert!(st.total_data_dgs > 0);
+    assert!(
+        st.dropped_dgs > 0,
+        "expected deterministic 10% loss to drop datagrams"
+    );
+    assert!(
+        st.reordered_dgs > 0,
+        "expected deterministic relay to reorder datagrams"
+    );
+    assert!(
+        coalesced_dgs > 0,
+        "expected coalesced multi-frame datagrams"
+    );
+    assert!(
+        mixed_dgs > 0,
+        "expected mixed reliable + unreliable datagrams (total_dgs={} dropped_dgs={} reordered_dgs={} coalesced_dgs={coalesced_dgs} mixed_dropped={})",
+        st.total_data_dgs,
+        st.dropped_dgs,
+        st.reordered_dgs,
+        st.dropped_datagrams_with_mixed,
+    );
+
+    for (ch, seqs) in delivered.iter().enumerate() {
+        let expected: Vec<u16> = (0..MSGS_PER_CHANNEL).collect();
+        assert_eq!(seqs, &expected, "channel {ch} delivered out of order");
+        assert!(
+            reorder_ch[ch].is_empty(),
+            "channel {ch} reorder buffer leaked"
+        );
+    }
+    assert_eq!(
+        stray_retransmits, 0,
+        "unexpected reliable retransmits after final ACKs"
+    );
+    assert_eq!(rx_split.in_flight_count(), 0);
+
+    for dropped_seq in &st.dropped_unreliable_seqs {
+        assert!(
+            !unreliable_seen.contains(dropped_seq),
+            "dropped unreliable filler {dropped_seq} was retransmitted"
+        );
+    }
+
+    eprintln!(
+        "WAN 10% UDP stats: total_dgs={} dropped_dgs={} ({:.1}%) mixed_dropped={} reordered_dgs={} coalesced_dgs={} mixed_dgs={} reliable={}/{} wire_dupes_filtered={} unrel_rx={} unrel_dropped={} split_inflight={}",
+        st.total_data_dgs,
+        st.dropped_dgs,
+        (st.dropped_dgs as f64 * 100.0) / st.total_data_dgs as f64,
+        st.dropped_datagrams_with_mixed,
+        st.reordered_dgs,
+        coalesced_dgs,
+        mixed_dgs,
+        delivered.iter().map(Vec::len).sum::<usize>(),
+        TOTAL_RELIABLE,
+        duplicate_reliable,
+        unreliable_seen.len(),
+        st.dropped_unreliable_seqs.len(),
+        rx_split.in_flight_count(),
+    );
+
+    drop(st);
     assert!(handle.shutdown_and_wait(Duration::from_secs(2)).await);
 }

@@ -1,0 +1,62 @@
+name: Protocol parity / Совместимость протокола
+description: Report a missing Build 42.23.0 opcode, timed action, or vanilla server behavior difference
+labels: [protocol]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check [docs/protocol/README.md](https://github.com/xhthc/Barricade/blob/main/docs/protocol/README.md) and [docs/KNOWN_ISSUES.md](https://github.com/xhthc/Barricade/blob/main/docs/KNOWN_ISSUES.md) before opening a report.
+        Keep reports clean-room: never paste decompiled Java or Lua code, copyrighted game assets, raw captures with credentials, or personal paths.
+  - type: input
+    id: pz_build
+    attributes:
+      label: Project Zomboid build
+      placeholder: "42.23.0 bda9fe80f6"
+    validations:
+      required: true
+  - type: input
+    id: server_commit
+    attributes:
+      label: Barricade commit
+      description: Output of `git rev-parse --short HEAD`.
+      placeholder: "f25eeb1"
+    validations:
+      required: true
+  - type: dropdown
+    id: gap_kind
+    attributes:
+      label: Parity gap type
+      options:
+        - Missing opcode (0x0000..=0x0131)
+        - Payload layout or field mismatch
+        - Missing or mismatched NetTimedAction
+        - Vanilla gameplay/state difference
+        - World or format synthesis mismatch
+    validations:
+      required: true
+  - type: input
+    id: identifier
+    attributes:
+      label: Opcode, packet name, or timed action
+      placeholder: "0x012D GameEntity / ISHandcraftAction"
+    validations:
+      required: true
+  - type: textarea
+    id: vanilla_behavior
+    attributes:
+      label: Observed vanilla Build 42.23.0 behavior
+      description: Describe the black-box client/server behavior, direction (C->S / S->C), channel/reliability, and visible result.
+    validations:
+      required: true
+  - type: textarea
+    id: barricade_behavior
+    attributes:
+      label: Current Barricade behavior
+      description: What happens today (ignored packet, disconnect, desync, missing reply, or error log).
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Redacted evidence or repro steps
+      description: Minimal repro steps, redacted `barricade-proxy inspect` or `diff` summary, or client `console.txt` error lines. Redact personal paths, usernames, and IPs.
