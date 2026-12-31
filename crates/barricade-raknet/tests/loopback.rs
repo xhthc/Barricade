@@ -1209,13 +1209,22 @@ async fn retry_exhaustion_evicts_unacked_peer_while_healthy_peer_continues() {
         }
     };
 
-    // Repeatedly NACK `target_seq` past MAX_RETRIES while keeping the peer alive with pings.
-    let nack_wire = barricade_raknet::encode_nack(&[AckRange::single(target_seq)]).unwrap();
+    // Repeatedly NACK each retransmitted datagram past MAX_RETRIES while keeping the peer alive
+    // with pings (matches RakNet 4.x, where re-packed retransmits receive new datagram sequences).
+    let mut active_seq = target_seq;
     let ping_wire = ConnectedControlPacket::ConnectedPing { ping_time: 1234 }
         .encode()
         .unwrap();
     let disconnected = timeout(Duration::from_secs(3), async {
         loop {
+            while let Ok(len) = bad_client.socket.try_recv(&mut raw_buf) {
+                if let Ok(dg) = DataDatagram::decode(&raw_buf[..len])
+                    && dg.frames.iter().any(|f| f.reliability.is_reliable())
+                {
+                    active_seq = dg.sequence;
+                }
+            }
+            let nack_wire = barricade_raknet::encode_nack(&[AckRange::single(active_seq)]).unwrap();
             let _ = bad_client.socket.send(&nack_wire).await;
             bad_client.send_unreliable(ping_wire.clone()).await;
             match timeout(Duration::from_millis(25), events.recv()).await {
