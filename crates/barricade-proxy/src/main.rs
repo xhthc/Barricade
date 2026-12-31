@@ -130,6 +130,15 @@ enum Command {
         /// Request 169 Muldraugh chunks (13x13 around 10695, 9383) per client.
         #[arg(long)]
         chunk_burst: bool,
+        /// Periodically sample server Private RAM, Working Set, and CPU% every N seconds (0 = disabled).
+        #[arg(long, default_value_t = 0)]
+        sample_interval_secs: u64,
+        /// Deterministic client-side UDP packet loss percentage (0.0..=50.0, 0.0 = disabled).
+        #[arg(long, default_value_t = 0.0)]
+        wan_loss_pct: f64,
+        /// Deterministic client-side UDP jitter bound in milliseconds (0..=500, 0 = disabled).
+        #[arg(long, default_value_t = 0)]
+        wan_jitter_ms: u64,
         /// Print metrics as JSON instead of plain text.
         #[arg(long)]
         json: bool,
@@ -248,6 +257,9 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             clients,
             duration_secs,
             chunk_burst,
+            sample_interval_secs,
+            wan_loss_pct,
+            wan_jitter_ms,
             json,
         } => {
             let config = BenchConfig {
@@ -255,6 +267,9 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 clients,
                 duration: Duration::from_secs(duration_secs),
                 chunk_burst,
+                sample_interval_secs,
+                wan_loss_pct,
+                wan_jitter_ms,
             };
             let report = run_bench(&config).await?;
             let rendered = if json {
