@@ -123,6 +123,12 @@ fn sync(
 }
 
 impl Replication {
+    pub(super) fn overlaps_safehouse(&self, bounds: crate::world::SafehouseBounds) -> bool {
+        self.authority
+            .snapshots()
+            .any(|z| bounds.contains_pos(z.pos))
+    }
+
     pub(super) fn reanimate(&mut self, body: i16, pos: WorldPos, outfit: i32) -> bool {
         self.remaining_capacity() > 0 && self.authority.reanimate(body, pos, outfit).is_some()
     }

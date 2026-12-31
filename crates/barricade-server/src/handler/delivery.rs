@@ -8,6 +8,9 @@ pub(super) fn packet_delivery_policy(id: PacketId) -> (Reliability, ChannelId) {
     use Reliability::{Reliable, ReliableOrdered, Unreliable, UnreliableSequenced};
     use barricade_protocol::packet_id::*;
     match id {
+        PacketId(0x00f5..=0x00fe | 0x0105..=0x0107 | 0x0117..=0x011e | 0x0120) => {
+            (Reliable, ChannelId(0))
+        }
         FORAGE_REQUEST_ZONE
         | FORAGE_POOL
         | FORAGE_SPOT

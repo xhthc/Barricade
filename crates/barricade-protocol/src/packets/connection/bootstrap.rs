@@ -233,6 +233,7 @@ pub fn connection_details_for_server<'a>(
             role: &super::WireRole::user(),
             safety_system: true,
             safety_disconnect_delay: 60,
+            server_options: &[],
         },
     )
 }
@@ -267,6 +268,7 @@ pub struct ConnectionOptions<'a> {
     pub role: &'a super::WireRole,
     pub safety_system: bool,
     pub safety_disconnect_delay: u8,
+    pub server_options: &'a [(&'a str, &'a str)],
 }
 
 pub fn connection_details_with_options<'a>(
@@ -340,7 +342,10 @@ pub fn connection_details_with_options<'a>(
             ("VoiceMaxDistance", "100.0"),
             ("VoiceMinDistance", "10.0"),
             ("WorkshopItems", ""),
-        ],
+        ]
+        .into_iter()
+        .chain(settings.server_options.iter().copied())
+        .collect::<Vec<_>>(),
     )?;
     w.write_bytes(b"SAND");
     w.write_i32_be(253);

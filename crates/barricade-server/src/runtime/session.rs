@@ -176,7 +176,15 @@ impl PeerSession {
         self.username
             .as_deref()
             .and_then(|name| world.profile(name))
-            .map_or(spawn, |profile| profile.last_pos)
+            .map_or(spawn, |profile| {
+                if profile.health == 0.0 {
+                    world
+                        .safehouse_respawn_position(&profile.username)
+                        .unwrap_or(profile.last_pos)
+                } else {
+                    profile.last_pos
+                }
+            })
     }
 
     pub(crate) fn player_stats_packet(&self) -> PlayerStatsPacket {
@@ -194,6 +202,7 @@ impl PeerSession {
         {
             stats.stats[5] = f32::from(level) / 5.0 - 1.0;
         }
+        self.character.apply_physiology(&mut stats);
         stats
     }
 }

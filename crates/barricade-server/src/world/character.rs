@@ -72,7 +72,14 @@ impl CharacterSnapshot {
         self.health_from_food_timer = (self.health_from_food_timer - elapsed).max(0.0);
         if self.hunger < 1.0 {
             let rate = 0.000_009_6 * (1.0 - self.hunger) * (1800.0 / day_length_seconds as f32);
-            self.hunger = (self.hunger + hungry * rate * stats_decrease).min(1.0);
+            let appetite = if self.has_trait("heartyappetite") {
+                1.5
+            } else if self.has_trait("lighteater") {
+                0.75
+            } else {
+                1.0
+            };
+            self.hunger = (self.hunger + hungry * rate * stats_decrease * appetite).min(1.0);
         }
         before != (self.hunger, self.health_from_food_timer)
     }
@@ -189,7 +196,7 @@ impl CharacterSnapshot {
             || !(0.0..=100.0).contains(&self.boredom)
             || [self.proteins, self.lipids, self.carbohydrates]
                 .into_iter()
-                .any(|v| !v.is_finite() || v < 0.0)
+                .any(|v| !(-500.0..=1000.0).contains(&v))
             || self.worn_items.len() > i8::MAX as usize
         {
             return Err(WorldError::InvalidCharacter);

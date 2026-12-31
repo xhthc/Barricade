@@ -29,6 +29,34 @@ pub enum ConfigError {
 /// Deterministic non-zero default seed for fresh worlds (`<= i64::MAX` for TOML compatibility).
 pub const DEFAULT_WORLD_SEED: u64 = 0x4B4E_4F58_4234_3233;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SafehouseSettings {
+    pub player_safehouse: bool,
+    pub admin_safehouse: bool,
+    pub allow_trespass: bool,
+    pub allow_loot: bool,
+    pub allow_respawn: bool,
+    pub allow_non_residential: bool,
+    pub removal_time_hours: u32,
+    pub hit_points: u16,
+}
+
+impl Default for SafehouseSettings {
+    fn default() -> Self {
+        Self {
+            player_safehouse: false,
+            admin_safehouse: false,
+            allow_trespass: true,
+            allow_loot: true,
+            allow_respawn: false,
+            allow_non_residential: false,
+            removal_time_hours: 144,
+            hit_points: 3,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
@@ -76,6 +104,7 @@ pub struct ServerConfig {
     pub strict_unknown_packets: bool,
     pub rate_limit_burst: u32,
     pub rate_limit_disconnect_strikes: u32,
+    pub safehouses: SafehouseSettings,
 }
 
 impl Default for ServerConfig {
@@ -114,6 +143,7 @@ impl Default for ServerConfig {
             strict_unknown_packets: false,
             rate_limit_burst: 512,
             rate_limit_disconnect_strikes: 20,
+            safehouses: Default::default(),
         }
     }
 }
@@ -366,6 +396,11 @@ impl ServerConfig {
             return Err(ConfigError::Invalid("invalid administrator account name"));
         }
         validate_max_players(self.max_players)?;
+        if self.safehouses.hit_points == 0 {
+            return Err(ConfigError::Invalid(
+                "safehouse hit_points must be positive",
+            ));
+        }
         if self.safety_disconnect_delay > 60 {
             return Err(ConfigError::Invalid(
                 "safety_disconnect_delay must be in 0..=60",

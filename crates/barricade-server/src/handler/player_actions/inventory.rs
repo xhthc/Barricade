@@ -47,7 +47,11 @@ impl ProtocolHandler {
         if let Some(actor) = sessions.get(pending.peer) {
             world.remember_worn(&actor.character);
         }
-        if !self.items.bags_fit(world, &pending.moves) {
+        if !self.items.bags_fit_for(
+            world,
+            &pending.moves,
+            sessions.get(pending.peer).map(|s| &s.character),
+        ) {
             return reject(out);
         }
         let mut checked_bags = std::collections::HashSet::new();
@@ -182,10 +186,10 @@ impl ProtocolHandler {
                                 && !matches!(to, ContainerKey::GroundSquare(_)),
                     )
                 };
-                if remove_visible {
+                if remove_visible && world.safehouse_can_access(session.online_id, from) {
                     out.push(game(session.peer_id, remove.clone()));
                 }
-                if add_visible {
+                if add_visible && world.safehouse_can_access(session.online_id, to) {
                     // Item hydration depends on the new root-inventory item already existing.
                     if to == ContainerKey::PlayerInventory(session.online_id)
                         && let Some(record) = world.get_item(id)
@@ -403,8 +407,15 @@ impl ProtocolHandler {
             }
             moves.push((id, from, to));
         }
-        if world.validate_batch(&moves, actor).is_err() || !self.items.bags_fit(world, &moves) {
+        if world.validate_batch(&moves, actor).is_err()
+            || !self
+                .items
+                .bags_fit_for(world, &moves, sessions.get(peer).map(|s| &s.character))
+        {
             return reject();
+        }
+        if let Some(session) = sessions.get(peer) {
+            duration_ms = session.character.transfer_duration_ms(duration_ms);
         }
         batch.packet = ItemTransactionPacket::AcceptBatch {
             transfers: entries.clone(),
@@ -432,6 +443,9 @@ impl ProtocolHandler {
 }
 
 fn container_update_visible(world: &WorldState, player: OnlineId, key: ContainerKey) -> bool {
+    if !world.safehouse_can_access(player, key) {
+        return false;
+    }
     if let Some(ContainerKey::VehiclePart { square, .. }) = world.container_root(key) {
         return world
             .subscribers_for_chunk(square.chunk_coord())

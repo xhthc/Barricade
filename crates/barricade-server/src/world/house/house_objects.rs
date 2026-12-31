@@ -14,6 +14,7 @@ pub(crate) enum HouseObjectKey {
     Rope(ObjectKey, SquareCoord),
     Barricade(ObjectKey, bool),
     Stump(ObjectKey),
+    Construction(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -116,6 +117,10 @@ impl HouseObjects {
                             w.write_u8(4);
                             write_key(w, k);
                         }
+                        HouseObjectKey::Construction(id) => {
+                            w.write_u8(5);
+                            w.write_u64_be(id);
+                        }
                     },
                 }
             }
@@ -156,6 +161,7 @@ impl HouseObjects {
                         r.read_bool()?,
                     )),
                     4 => AppendedObject::House(HouseObjectKey::Stump(read_key(r)?)),
+                    5 => AppendedObject::House(HouseObjectKey::Construction(r.read_u64_be()?)),
                     _ => return Err(ProtocolError::InvalidField("unknown append object")),
                 };
                 if !seen.insert(entry) {

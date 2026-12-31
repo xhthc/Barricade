@@ -1004,3 +1004,43 @@ fn profile_lookup_and_spawn_are_ascii_case_insensitive() {
     assert_eq!(loaded.profile("ALICE").unwrap().last_pos, moved);
     loaded.assert_invariants();
 }
+
+impl WorldState {
+    pub fn assert_invariants(&self) {
+        let mut seen = BTreeSet::new();
+        for (&key, ids) in &self.container_index {
+            assert!(!ids.is_empty());
+            for &id in ids {
+                assert!(seen.insert(id));
+                assert_eq!(self.items[&id].id, id);
+                assert_eq!(self.items[&id].location, key);
+                assert!(id.0 > 0 && id.0 < self.next_item_id);
+            }
+            if matches!(
+                key,
+                ContainerKey::PlayerInventory(_) | ContainerKey::OfflinePlayer(_)
+            ) {
+                let owner = self.inventory_owner(key).unwrap();
+                assert_eq!(&self.profile(owner).unwrap().inventory_items, ids);
+            }
+        }
+        assert_eq!(seen.len(), self.items().len());
+        for corpse in self.corpses.iter().flatten() {
+            let items = self
+                .container_items(corpse.key())
+                .map(|i| i.id)
+                .collect::<BTreeSet<_>>();
+            assert_eq!(items.len(), corpse.container_items.len());
+            assert_eq!(items, corpse.container_items.iter().copied().collect());
+        }
+        for (key, profile) in &self.profiles {
+            assert_eq!(key, &profile_key(&profile.username));
+            for id in &profile.inventory_items {
+                assert_eq!(
+                    self.inventory_owner(self.items[id].location),
+                    Some(profile.username.as_str())
+                );
+            }
+        }
+    }
+}

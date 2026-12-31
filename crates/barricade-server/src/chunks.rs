@@ -4,16 +4,17 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use barricade_core::{CHUNK_SIZE_SQUARES, ChunkCoord, SquareCoord, WorldPos};
+use barricade_core::{CELL_SIZE_SQUARES, CHUNK_SIZE_SQUARES, ChunkCoord, SquareCoord, WorldPos};
 use barricade_formats::{
     ExtractedContainer, ExtractedDoor, ExtractedLightSwitch, ExtractedRoom, ExtractedStove,
     ExtractedWindow, FormatError, LootTables, LotChunkTiles, LotHeaderFull, NativeMapLoader,
     SynthesizedChunk, TileDefinitions, WALL_EDGE_NORTH, WALL_EDGE_SE, WALL_EDGE_WEST,
-    load_spawnpoints_file,
+    load_spawnpoints_file, room_index_for_square,
 };
 use tracing::{debug, info, warn};
 
 use crate::storage::crc32;
+use crate::world::{SafehouseBounds, SafehouseBuilding};
 
 const CHUNK_CACHE_LIMIT: usize = 512;
 const HOUSE_SPAWN: SquareCoord = SquareCoord {
@@ -86,6 +87,10 @@ pub trait ChunkProvider: Send + Sync {
 
     /// Identity of the authored building containing this interior square, by cell and building index.
     fn building_at(&self, _square: SquareCoord) -> Option<u64> {
+        None
+    }
+
+    fn safehouse_building(&self, _square: SquareCoord) -> Option<crate::world::SafehouseBuilding> {
         None
     }
 
@@ -375,6 +380,54 @@ pub(super) fn building_key(cell: barricade_core::CellCoord, index: usize) -> u64
     barricade_formats::loot::mix64(packed) ^ index as u64
 }
 
+/// Derive the entire authored building from the map's cell header, not client bounds
+/// or the rooms visible in a single streamed chunk.
+fn building_from_map(
+    square: SquareCoord,
+    tiles: &LotChunkTiles,
+    header: &LotHeaderFull,
+) -> Option<SafehouseBuilding> {
+    let room_id = room_index_for_square(
+        header,
+        tiles,
+        square.x.rem_euclid(CHUNK_SIZE_SQUARES) as u8,
+        square.y.rem_euclid(CHUNK_SIZE_SQUARES) as u8,
+        square.z,
+    )?;
+    let building = header
+        .buildings
+        .iter()
+        .find(|building| building.room_ids.contains(&room_id))?;
+    let cell = square.cell_coord();
+    let origin_x = cell.x.checked_mul(CELL_SIZE_SQUARES)?;
+    let origin_y = cell.y.checked_mul(CELL_SIZE_SQUARES)?;
+    let mut names = Vec::new();
+    let (mut left, mut top, mut right, mut bottom) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for id in &building.room_ids {
+        let room = header.rooms.get(usize::try_from(*id).ok()?)?;
+        names.push(room.name.clone());
+        for rect in &room.rects {
+            if rect.width <= 0 || rect.height <= 0 {
+                return None;
+            }
+            left = left.min(rect.x);
+            top = top.min(rect.y);
+            right = right.max(rect.x.checked_add(rect.width)?);
+            bottom = bottom.max(rect.y.checked_add(rect.height)?);
+        }
+    }
+    let bounds = SafehouseBounds {
+        x: origin_x.checked_add(left)?,
+        y: origin_y.checked_add(top)?,
+        w: right.checked_sub(left)?,
+        h: bottom.checked_sub(top)?,
+    };
+    (bounds.valid() && bounds.contains_square(square)).then_some(SafehouseBuilding {
+        bounds,
+        room_names: names,
+    })
+}
+
 impl ChunkProvider for NativeMapChunkProvider {
     fn native_population(&self) -> bool {
         true
@@ -526,6 +579,15 @@ impl ChunkProvider for NativeMapChunkProvider {
         .ok()
         .flatten()
         .unwrap_or_default()
+    }
+
+    fn safehouse_building(&self, square: SquareCoord) -> Option<crate::world::SafehouseBuilding> {
+        self.with_tiles(square.chunk_coord(), |tiles, header, _, _| {
+            building_from_map(square, tiles, header)
+        })
+        .ok()
+        .flatten()
+        .flatten()
     }
 
     fn building_at(&self, square: SquareCoord) -> Option<u64> {

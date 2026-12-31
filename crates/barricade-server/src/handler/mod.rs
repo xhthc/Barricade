@@ -12,11 +12,15 @@ mod chunks;
 mod clothing;
 #[path = "simulation/combat.rs"]
 mod combat;
+#[path = "house_actions/construction.rs"]
+mod construction;
 #[path = "player_actions/crafting.rs"]
 mod crafting;
 #[path = "house_actions/curtains.rs"]
 mod curtains;
 mod delivery;
+#[path = "player_actions/factions.rs"]
+mod factions;
 #[path = "player_actions/firearms.rs"]
 mod firearms;
 #[path = "player_actions/fitness.rs"]
@@ -36,8 +40,12 @@ mod inventory;
 #[path = "player_actions/medical.rs"]
 mod medical;
 mod player_sync;
+#[path = "player_actions/safehouses.rs"]
+mod safehouses;
 #[path = "house_actions/survival.rs"]
 mod survival;
+#[path = "player_actions/trading.rs"]
+mod trading;
 #[path = "simulation/utilities.rs"]
 mod utilities;
 #[path = "simulation/vehicle_controls.rs"]
@@ -126,6 +134,7 @@ pub(crate) struct ProtocolHandler {
     accounts: crate::auth::AccountStore,
     admin_users: Vec<String>,
     crafting: crafting::CraftingState,
+    construction: construction::ConstructionState,
     corpse_views: combat::CorpseViews,
     auth_policy: crate::auth::AuthPolicy,
     login_jobs: crate::auth::LoginJobs,
@@ -153,6 +162,8 @@ pub(crate) struct ProtocolHandler {
     pending_house: Vec<house::PendingHouse>,
     clothing_rules: clothing::ClothingRules,
     reserved_items: HashSet<ItemId>,
+    trades: trading::Trades,
+    pub(super) character_catalog: Option<barricade_formats::CharacterCatalog>,
     pm_chats: HashMap<i32, PmChatRoom>,
     next_pm_chat_id: i32,
     zombies: Option<zombies::Replication>,
@@ -308,6 +319,7 @@ impl ProtocolHandler {
                 .load_clothing_choices(game)
                 .map_err(StorageError::from)?;
         }
+        world.configure_safehouses(config.safehouses);
         let (sandbox, pvp) = world.configure_sandbox(config)?;
         let minutes_per_page = sandbox
             .get_f32("MinutesPerPage")
@@ -346,6 +358,47 @@ impl ProtocolHandler {
         };
         info!(preset = %sandbox.preset, options = sandbox.wire_entries().len(), day_seconds, stats_decrease, "loaded sandbox");
         let wire_sandbox: Vec<_> = sandbox.wire_entries().collect();
+        let safehouse_options = [
+            ("Faction", "true".to_owned()),
+            ("FactionDaySurvivedToCreate", "0".to_owned()),
+            ("FactionPlayersRequiredForTag", "1".to_owned()),
+            (
+                "PlayerSafehouse",
+                config.safehouses.player_safehouse.to_string(),
+            ),
+            (
+                "AdminSafehouse",
+                config.safehouses.admin_safehouse.to_string(),
+            ),
+            (
+                "SafehouseAllowTrepass",
+                config.safehouses.allow_trespass.to_string(),
+            ),
+            (
+                "SafehouseAllowLoot",
+                config.safehouses.allow_loot.to_string(),
+            ),
+            (
+                "SafehouseAllowRespawn",
+                config.safehouses.allow_respawn.to_string(),
+            ),
+            (
+                "SafehouseAllowNonResidential",
+                config.safehouses.allow_non_residential.to_string(),
+            ),
+            (
+                "SafeHouseRemovalTime",
+                config.safehouses.removal_time_hours.to_string(),
+            ),
+            (
+                "WarSafehouseHitPoints",
+                config.safehouses.hit_points.to_string(),
+            ),
+        ];
+        let server_options: Vec<_> = safehouse_options
+            .iter()
+            .map(|(key, value)| (*key, value.as_str()))
+            .collect();
         let details_for = |role: &WireRole| {
             connection_details_with_options(
                 &config.server_name,
@@ -360,6 +413,7 @@ impl ProtocolHandler {
                     role,
                     safety_system: pvp.safety,
                     safety_disconnect_delay: pvp.disconnect_delay,
+                    server_options: &server_options,
                 },
             )
         };
@@ -416,6 +470,7 @@ impl ProtocolHandler {
             accounts,
             admin_users: config.admin_users.clone(),
             crafting: crafting::CraftingState::load(config.game_dir.as_deref())?,
+            construction: construction::ConstructionState::load(config.game_dir.as_deref())?,
             corpse_views: Default::default(),
             auth_policy,
             login_jobs: Default::default(),
@@ -443,6 +498,16 @@ impl ProtocolHandler {
             pending_house: Vec::new(),
             clothing_rules: clothing::ClothingRules::load(config.game_dir.as_deref())?,
             reserved_items: HashSet::new(),
+            trades: Default::default(),
+            character_catalog: config
+                .game_dir
+                .as_deref()
+                .filter(|dir| {
+                    dir.join("media/scripts/generated/characters/character_professions.txt")
+                        .is_file()
+                })
+                .map(barricade_formats::CharacterCatalog::load_from_game_dir)
+                .transpose()?,
             pm_chats: HashMap::new(),
             next_pm_chat_id: FIRST_PM_CHAT_ID,
             zombies: config
@@ -507,6 +572,7 @@ impl ProtocolHandler {
         self.pending_data.remove(&peer);
         self.pending_chunks.remove(&peer);
         self.disconnect_house(peer);
+        self.cancel_construction(peer, None);
         self.corpse_views.disconnect(peer);
         self.cancel_craft(peer, None);
         for tx in self
@@ -529,6 +595,7 @@ impl ProtocolHandler {
             self.foraging.disconnect(session.online_id);
         }
         let mut out = self.close_chats(peer, sessions);
+        out.extend(self.disconnect_trade(peer, sessions, world));
         match self.release_peer_vehicle(sessions, world, peer) {
             Ok(commands) => out.extend(commands),
             Err(error) => warn!(?error, "vehicle disconnect sync"),
@@ -583,6 +650,11 @@ impl ProtocolHandler {
         }
 
         self.poll_crafting(now, sessions, world, &mut out);
+        self.poll_construction(now, sessions, world, &mut out);
+        self.poll_trades(now, sessions, world, &mut out);
+        if let Err(error) = self.poll_safehouses(sessions, world, &mut out) {
+            warn!(%error, "failed to sync safehouses");
+        }
         self.tick_world_life(sessions, world, &mut out);
         self.poll_cooking(now, sessions, world, &mut out);
         self.poll_house(now, sessions, world, &mut out);
@@ -629,6 +701,36 @@ impl ProtocolHandler {
             return Ok(Vec::new());
         }
         let reply = match frame.id {
+            BUILD_ACTION => return self.handle_build_action(sessions, world, peer, body),
+            REQUEST_TRADING
+            | ACCEPT_TRADING
+            | REJECT_TRADING
+            | TRADING_UI_ADD_ITEM
+            | TRADING_UI_REMOVE_ITEM
+            | TRADING_UI_UPDATE_STATE => {
+                return self.handle_trade(sessions, world, peer, frame);
+            }
+            FACTION_INVITE
+            | FACTION_ACCEPT
+            | FACTION_REMOVE_MEMBER
+            | FACTION_CHANGE_OWNER
+            | FACTION_CHANGE_TAG
+            | FACTION_CHANGE_TITLE
+            | FACTION_DISBAND
+            | FACTION_CREATE
+            | FACTION_STATS => {
+                return self.handle_faction_packet(sessions, world, peer, frame.id, body);
+            }
+            SAFEHOUSE_INVITE
+            | SAFEHOUSE_ACCEPT
+            | SAFEHOUSE_CHANGE_MEMBER
+            | SAFEHOUSE_CHANGE_OWNER
+            | SAFEHOUSE_CHANGE_RESPAWN
+            | SAFEHOUSE_CHANGE_TITLE
+            | SAFEHOUSE_RELEASE
+            | SAFEHOUSE_CLAIM => {
+                return self.handle_safehouse_packet(sessions, world, peer, frame);
+            }
             FORAGE_REQUEST_ZONE | FORAGE_SPOT | GLOBAL_MOD_DATA | GLOBAL_MOD_DATA_REQUEST => {
                 return self.handle_forage_packet(sessions, world, peer, frame);
             }
@@ -718,11 +820,15 @@ impl ProtocolHandler {
                 let cancel = GeneralActionPacket::decode(body)?;
                 if cancel.state == 0 && cancel.player_ref == 0 {
                     self.cancel_action(peer, cancel.transaction_id);
+                    self.cancel_construction(peer, Some(cancel.transaction_id));
                     return Ok(self.cancel_house(peer, cancel.transaction_id)?);
                 }
                 return Ok(Vec::new());
             }
             NET_TIMED_ACTION => {
+                if let Some(request) = MoveableActionRequest::decode(body)? {
+                    return self.handle_moveable_action(sessions, world, peer, request);
+                }
                 return self.handle_timed_action(sessions, world, peer, online_id, body);
             }
             CLIENT_COMMAND => {
@@ -829,6 +935,9 @@ fn within_reach(world: &WorldState, actor: OnlineId, key: ContainerKey) -> bool 
 }
 
 fn can_access(world: &WorldState, id: OnlineId, key: ContainerKey) -> bool {
+    if !world.safehouse_can_access(id, key) {
+        return false;
+    }
     let Some(root) = world.container_root(key) else {
         return false;
     };

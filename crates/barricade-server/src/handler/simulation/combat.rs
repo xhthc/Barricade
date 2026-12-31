@@ -294,6 +294,10 @@ impl ProtocolHandler {
                 }) else {
                     return Ok(out);
                 };
+                if let combat::Contact::Evaded { part } = injury {
+                    hit.bite.body_part = part as i8;
+                    hit.bite.flags &= 1;
+                }
                 if let combat::Contact::Blocked { part, gear } = injury {
                     hit.bite.body_part = part as i8;
                     hit.bite.flags = (hit.bite.flags & 1) | 4;
@@ -376,20 +380,30 @@ impl ProtocolHandler {
                     return Ok(out);
                 };
                 // The whole batch references the square before the first removal.
+                enum Target {
+                    Native(ObjectKey),
+                    Construction(SquareCoord, u64),
+                }
                 let original: Vec<_> = packet
                     .hits
                     .iter()
                     .map(|h| {
                         let k = object_key(h.target)?;
                         match world.house_lookup(k.square, i16::from(k.object_index)) {
-                            Some(crate::world::HouseObjectKey::Barricade(owner, _)) => Some(owner),
+                            Some(crate::world::HouseObjectKey::Barricade(owner, _)) => {
+                                Some(Target::Native(owner))
+                            }
+                            Some(crate::world::HouseObjectKey::Construction(id)) => {
+                                Some(Target::Construction(k.square, id))
+                            }
                             Some(_) => None,
-                            None => base_key(world, h.target),
+                            None => base_key(world, h.target).map(Target::Native),
                         }
                     })
                     .collect();
                 let mut targets = original.into_iter();
                 let mut barricade_changes = Vec::new();
+                let mut construction_changes = Vec::new();
                 let mut changed = Vec::new();
                 packet.hits.retain(|hit| {
                     let id = ZombieId(hit.zombie_id);
@@ -398,7 +412,20 @@ impl ProtocolHandler {
                     };
                     let Some(updates) =
                         zombies.try_contact(id, now, Some(peer), |z, surrounding| {
-                            combat::thump(world, peer, &z, key, surrounding).ok()
+                            match key {
+                                Target::Native(key) => {
+                                    combat::thump(world, peer, &z, key, surrounding)
+                                }
+                                Target::Construction(square, object) => combat::thump_construction(
+                                    world,
+                                    peer,
+                                    &z,
+                                    square,
+                                    object,
+                                    surrounding,
+                                ),
+                            }
+                            .ok()
                         })
                     else {
                         return false;
@@ -406,6 +433,9 @@ impl ProtocolHandler {
                     match updates {
                         combat::ThumpEffect::Opening(keys) => changed.extend(keys),
                         combat::ThumpEffect::Barricade(update) => barricade_changes.push(update),
+                        combat::ThumpEffect::Construction(square, frame) => {
+                            construction_changes.push((square, frame))
+                        }
                     }
                     true
                 });
@@ -432,6 +462,9 @@ impl ProtocolHandler {
                     }
                     for update in barricade_changes {
                         broadcast(sessions, world, update.square(), update.frame()?, &mut out)
+                    }
+                    for (square, frame) in construction_changes {
+                        broadcast(sessions, world, square, frame, &mut out);
                     }
                     object_updates(sessions, world, changed, &mut out)?;
                 }

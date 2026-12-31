@@ -9,12 +9,20 @@ mod bootstrap;
 mod chat;
 mod chunks;
 mod combat;
+#[path = "packets/connection/construction.rs"]
+mod construction;
 #[path = "packets/actions/doors.rs"]
 mod doors;
+#[path = "packets/connection/factions.rs"]
+mod factions;
 #[path = "packets/actions/foraging.rs"]
 mod foraging;
 #[path = "packets/actions/hotbar.rs"]
 mod hotbar;
+#[path = "packets/connection/safehouses.rs"]
+mod safehouses;
+#[path = "packets/connection/trading.rs"]
+mod trading;
 pub use foraging::*;
 mod ids;
 #[path = "packets/actions/item_fields.rs"]
@@ -47,7 +55,9 @@ pub use bootstrap::*;
 pub use chat::*;
 pub use chunks::*;
 pub use combat::*;
+pub use construction::*;
 pub use doors::*;
+pub use factions::*;
 pub use hotbar::*;
 pub use ids::packet_id;
 pub use item_codec::*;
@@ -57,7 +67,9 @@ pub use login::*;
 pub use movement::*;
 pub use player_sync::*;
 pub use roles::*;
+pub use safehouses::*;
 pub use spawn::*;
+pub use trading::*;
 pub use transfer::*;
 pub use vehicles::*;
 pub use znet::*;
@@ -122,6 +134,13 @@ fn write_xyz(w: &mut PacketWriter, xyz: [f32; 3]) -> Result<(), ProtocolError> {
     for v in xyz {
         w.write_f32_be(v);
     }
+    Ok(())
+}
+
+fn write_argument_key(w: &mut PacketWriter, key: &str, tag: u8) -> Result<(), ProtocolError> {
+    w.write_u8(1);
+    w.write_pz_string_i16(key)?;
+    w.write_u8(tag);
     Ok(())
 }
 

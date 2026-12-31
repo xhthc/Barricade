@@ -39,6 +39,7 @@ impl ProtocolHandler {
     pub(crate) fn advance_stats(
         &self,
         sessions: &mut SessionManager,
+        world: &WorldState,
         now: barricade_core::ServerTick,
         tick_rate: u32,
         out: &mut Vec<ServerCommand>,
@@ -48,15 +49,85 @@ impl ProtocolHandler {
             .filter(|s| s.state == SessionState::InWorld)
         {
             let before = player.character.food_moodles();
-            if !player.character.advance_metabolism_for_day(
-                1.0 / tick_rate as f32,
+            let metabolism_changed = player.character.advance_metabolism_for_day(
+                1.0 / tick_rate.max(1) as f32,
                 self.day_seconds,
                 self.stats_decrease,
-            ) {
+            );
+            let physiology_changed =
+                if player.appearance.is_some() && player.character.has_live_physiology() {
+                    if let Some(entity) = world.player(player.online_id) {
+                        let square = barricade_core::SquareCoord {
+                            x: entity.pos.x.floor() as i32,
+                            y: entity.pos.y.floor() as i32,
+                            z: entity.pos.z,
+                        };
+                        let indoors = self.chunks.room_name_for_square(square).is_some();
+                        let climate = world.climate_packet();
+                        let activity = player
+                            .last_movement_tx
+                            .filter(|at| at.elapsed().as_secs_f32() <= 2.0)
+                            .and(player.last_movement_packet.as_ref())
+                            .and_then(|frame| PlayerUpdateReliable::decode(&frame.payload).ok())
+                            .map_or(0.0, |p| {
+                                if p.speed >= 3.0 {
+                                    3.0
+                                } else if p.speed >= 2.0 {
+                                    2.0
+                                } else if p.speed > 0.0 {
+                                    1.0
+                                } else {
+                                    0.0
+                                }
+                            });
+                        let mut worn = std::collections::BTreeMap::new();
+                        for (id, visual) in &player.character.worn_visuals {
+                            worn.insert(*id, visual.full_type.as_str());
+                        }
+                        for (id, full_type) in player.character.worn_items.values() {
+                            worn.insert(*id, full_type.as_str());
+                        }
+                        let mut insulation = 0.0_f32;
+                        let mut water = 0.0_f32;
+                        for name in worn.values() {
+                            if let Some(def) = self.items.catalog().get(name) {
+                                let property = |name| {
+                                    def.property(name)
+                                        .and_then(|v| v.parse::<f32>().ok())
+                                        .filter(|v| v.is_finite())
+                                        .unwrap_or(0.0)
+                                        .clamp(0.0, 1.0)
+                                };
+                                let raw = property("Insulation");
+                                insulation += 2.0 * raw + 0.5 * raw.powi(3);
+                                water = water.max(property("WaterResistance"));
+                            }
+                        }
+                        player.character.advance_physiology(
+                            crate::world::survival::PhysiologyInput {
+                                seconds: 1.0 / tick_rate.max(1) as f32,
+                                game_seconds: 86_400.0
+                                    / (self.day_seconds.max(1) as f32 * tick_rate.max(1) as f32),
+                                activity,
+                                ambient: climate.variables[4],
+                                rain: climate.variables[3],
+                                wind: climate.variables[6],
+                                indoors,
+                                insulation,
+                                water_resistance: water,
+                            },
+                        )
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+            if !metabolism_changed && !physiology_changed {
                 continue;
             }
             if (before != player.character.food_moodles()
-                || player.character.hunger == 1.0
+                || (metabolism_changed && player.character.hunger == 1.0)
                 || now.0.saturating_sub(player.last_stats_tick.0) >= 10 * u64::from(tick_rate))
                 && let Ok(frame) = player.player_stats_packet().encode()
             {
@@ -157,7 +228,10 @@ impl ProtocolHandler {
                 };
                 let authoritative_frame = appearance.player_xp_frame(online_id)?;
                 let authoritative = PlayerXpPacket::decode(&authoritative_frame.payload)?;
-                for perk in ["Fitness", "Strength", "PlantScavenging"] {
+                for perk in barricade_formats::CharacterCatalog::perks()
+                    .iter()
+                    .map(|p| p.id)
+                {
                     if (reported.perk_xp(perk)? - authoritative.perk_xp(perk)?).abs() > 0.0001
                         || reported.perk_level(perk)? != authoritative.perk_level(perk)?
                     {
@@ -230,6 +304,13 @@ impl ProtocolHandler {
             }
             SYNC_CLOTHING => {
                 let pkt = SyncClothingPacket::decode(body)?;
+                if pkt
+                    .items
+                    .iter()
+                    .any(|i| i.item_id > 0 && world.trade_item_reserved(ItemId(i.item_id as u64)))
+                {
+                    return Ok(out);
+                }
                 let order = pkt.items.iter().map(|i| i.item_id).collect();
                 let sync = self.accept_clothing(session, pkt)?;
                 session.visual_order = order;
@@ -267,6 +348,12 @@ impl ProtocolHandler {
                         Err(ProtocolError::InvalidField("unowned equip item").into())
                     }
                 };
+                if [req.primary_id, req.secondary_id]
+                    .into_iter()
+                    .any(|raw| raw > 0 && world.trade_item_reserved(ItemId(raw as u64)))
+                {
+                    return Ok(out);
+                }
                 let primary = resolve_hand(req.primary_id)?;
                 let secondary = resolve_hand(req.secondary_id)?;
                 let sync = self
@@ -363,6 +450,33 @@ impl ProtocolHandler {
                     }
                     (update.pos, update.encode()?)
                 };
+                if let Some(to) = world.safehouse_trespass_destination(online_id, pos) {
+                    let before = world.player(online_id).ok_or_else(invalid)?.chunk();
+                    if !world.update_player_pos(online_id, to) {
+                        return Ok(out);
+                    }
+                    session.last_movement_tx = None;
+                    session.last_movement_packet = None;
+                    out.push(game(
+                        peer,
+                        TeleportPacket {
+                            online_id,
+                            position: [to.x, to.y, f32::from(to.z)],
+                        }
+                        .encode()?,
+                    ));
+                    if world.player(online_id).is_some_and(|p| p.chunk() != before) {
+                        world.refresh_chunk_interest(online_id);
+                        if let Some(player) = world.player(online_id) {
+                            self.corpse_views.retain(peer, &player.loaded_chunks);
+                        }
+                        out.push(game(
+                            peer,
+                            ServerMapPacket::for_grid(0, to, session.chunk_grid_width)?.encode()?,
+                        ));
+                    }
+                    return Ok(out);
+                }
                 let before = world.player(online_id).ok_or_else(invalid)?.chunk();
                 if !world.update_player_pos(online_id, pos) {
                     return Err(ProtocolError::InvalidField("movement").into());
@@ -438,7 +552,7 @@ mod tests {
             let s = sessions.get_mut(peer).unwrap();
             s.state = SessionState::InWorld;
             s.character.health_from_food_timer = 24.0;
-            handler.advance_stats(&mut sessions, world.tick(), 1, &mut Vec::new());
+            handler.advance_stats(&mut sessions, &world, world.tick(), 1, &mut Vec::new());
             let c = &sessions.get(peer).unwrap().character;
             assert_eq!(c.health_from_food_timer, 0.0);
             c.hunger

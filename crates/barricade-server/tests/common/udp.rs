@@ -346,6 +346,45 @@ impl Client {
                             "join hydration: {envelope:?}"
                         );
                     }
+                    // Stock safehouse packets are reliable and unordered. Connection
+                    // snapshots alone follow the ordered ch0 bootstrap convention.
+                    WireEnvelope::Game(GamePacketFrame {
+                        id: PacketId(279 | 280 | 285),
+                        ..
+                    }) => {
+                        assert_eq!(reliability, WireReliability::Reliable);
+                        assert_eq!(ordering_channel, None);
+                    }
+                    WireEnvelope::Game(GamePacketFrame {
+                        id: PacketId(288), ..
+                    }) => {
+                        if reliability == WireReliability::ReliableOrdered {
+                            assert_eq!(ordering_channel, Some(ChannelId(0)));
+                        } else {
+                            assert_eq!(reliability, WireReliability::Reliable);
+                            assert_eq!(ordering_channel, None);
+                        }
+                    }
+                    WireEnvelope::Game(frame)
+                        if match frame.id {
+                            packet_id::PLAYER_JOIN_CHAT => {
+                                PlayerJoinChatPacket::decode(&frame.payload)
+                                    .is_ok_and(|pkt| pkt.chat_type == CHAT_TYPE_FACTION)
+                            }
+                            packet_id::PLAYER_LEAVE_CHAT => {
+                                PlayerLeaveChatPacket::decode(&frame.payload)
+                                    .is_ok_and(|pkt| pkt.chat_type == CHAT_TYPE_FACTION)
+                            }
+                            packet_id::CHAT_MESSAGE_TO_PLAYER => {
+                                ChatMessagePacket::peek_chat_id(&frame.payload)
+                                    .is_ok_and(|id| id >= 1_000_000_000)
+                            }
+                            _ => false,
+                        } =>
+                    {
+                        assert_eq!(reliability, WireReliability::ReliableOrdered);
+                        assert_eq!(ordering_channel, Some(ChannelId(0)));
+                    }
                     WireEnvelope::Game(GamePacketFrame {
                         id:
                             PacketId(

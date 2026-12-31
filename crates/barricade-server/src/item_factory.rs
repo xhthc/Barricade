@@ -13,8 +13,8 @@ use barricade_protocol::packets::{
 use crate::ServerError;
 use crate::config::ConfigError;
 use crate::world::{
-    ContainerKey, ItemId, ItemRecord, WORLD_DICT_FLAG_OBSOLETE, WORLD_DICT_FLAG_REMOVED,
-    WORLD_DICT_FLAG_VANILLA, WorldDictEntry, WorldState,
+    CharacterSnapshot, ContainerKey, ItemId, ItemRecord, WORLD_DICT_FLAG_OBSOLETE,
+    WORLD_DICT_FLAG_REMOVED, WORLD_DICT_FLAG_VANILLA, WorldDictEntry, WorldState,
 };
 
 /// Maps all catalog items to persisted `WorldDictionary` short IDs and Build `42.23.0` wire specs.
@@ -699,10 +699,20 @@ module Base {
 
     /// Recheck the projected load of every destination bag (including its enclosing bags)
     /// at both reservation and commit. Two pending deposits cannot overbook the same gap.
+    #[cfg(test)]
     pub(crate) fn bags_fit(
         &self,
         world: &WorldState,
         moves: &[(ItemId, ContainerKey, ContainerKey)],
+    ) -> bool {
+        self.bags_fit_for(world, moves, None)
+    }
+
+    pub(crate) fn bags_fit_for(
+        &self,
+        world: &WorldState,
+        moves: &[(ItemId, ContainerKey, ContainerKey)],
+        character: Option<&CharacterSnapshot>,
     ) -> bool {
         let mut checked = std::collections::BTreeSet::new();
         for &(_, _, mut dest) in moves {
@@ -711,7 +721,11 @@ module Base {
                 let Some(bag) = world.get_item(id) else {
                     return false;
                 };
-                if checked.insert(id) && self.projected_bag_mass(world, bag, moves, 1).is_none() {
+                if checked.insert(id)
+                    && self
+                        .projected_bag_mass(world, bag, moves, 1, character)
+                        .is_none()
+                {
                     return false;
                 }
                 dest = bag.location;
@@ -720,13 +734,14 @@ module Base {
                 return false;
             }
         }
-        self.vehicle_cargo_fits(world, moves)
+        self.vehicle_cargo_fits(world, moves, character)
     }
 
     fn vehicle_cargo_fits(
         &self,
         world: &WorldState,
         moves: &[(ItemId, ContainerKey, ContainerKey)],
+        character: Option<&CharacterSnapshot>,
     ) -> bool {
         let mut checked = std::collections::BTreeSet::new();
         for &(_, _, destination) in moves {
@@ -764,7 +779,9 @@ module Base {
                     return false;
                 };
                 let mass = match stats.class {
-                    ItemClass::Container => self.projected_bag_mass(world, item, moves, 1),
+                    ItemClass::Container => {
+                        self.projected_bag_mass(world, item, moves, 1, character)
+                    }
                     ItemClass::Food => Some(stats.weight * item.food_fraction),
                     _ => Some(stats.weight),
                 };
@@ -772,7 +789,9 @@ module Base {
                     return false;
                 };
                 weight += mass;
-                if weight > capacity as f32 {
+                if weight
+                    > character.map_or(capacity as f32, |c| c.container_capacity(capacity as f32))
+                {
                     return false;
                 }
                 // Encode the projected direct item, recursively including a bag's pending contents.
@@ -807,6 +826,7 @@ module Base {
         bag: &ItemRecord,
         moves: &[(ItemId, ContainerKey, ContainerKey)],
         depth: usize,
+        character: Option<&CharacterSnapshot>,
     ) -> Option<f32> {
         if depth > 8 {
             return None;
@@ -827,7 +847,9 @@ module Base {
         for child in retained.chain(incoming) {
             let item = self.typed_stats(&child.full_type)?;
             let mass = match item.class {
-                ItemClass::Container => self.projected_bag_mass(world, child, moves, depth + 1)?,
+                ItemClass::Container => {
+                    self.projected_bag_mass(world, child, moves, depth + 1, character)?
+                }
                 ItemClass::Food => item.weight * child.food_fraction,
                 _ => item.weight,
             };
@@ -835,7 +857,11 @@ module Base {
                 return None;
             }
             contents += mass;
-            if contents > stats.capacity as f32 {
+            if contents
+                > character.map_or(stats.capacity as f32, |c| {
+                    c.container_capacity(stats.capacity as f32)
+                })
+            {
                 return None;
             }
         }
@@ -928,6 +954,9 @@ module Base {
             if visual.textures.iter().any(Option::is_some) {
                 spec.visual_textures = visual.textures;
             }
+        }
+        if let Some(sprite) = world.construction_carried_sprite(record.id) {
+            spec.world_sprite = Some(sprite.to_owned());
         }
         spec.appearance = world.item_appearance(record.id);
         spec.current_ammo = i32::from(world.ammo(record.id));

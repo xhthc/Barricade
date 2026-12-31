@@ -170,11 +170,17 @@ fn rep(
     if strength > 0.0 {
         appearance.award_perk_xp(
             "Strength",
-            strength * protein_mod * world.perk_xp_multiplier("Strength"),
+            strength
+                * protein_mod
+                * world.perk_xp_multiplier("Strength")
+                * s.character.xp_multiplier("Strength"),
         )?;
     }
     if fitness > 0.0 && !blocked {
-        appearance.award_perk_xp("Fitness", fitness * world.perk_xp_multiplier("Fitness"))?;
+        appearance.award_perk_xp(
+            "Fitness",
+            fitness * world.perk_xp_multiplier("Fitness") * s.character.xp_multiplier("Fitness"),
+        )?;
     }
     appearance.set_fitness(state.clone())?;
     out.push(game(s.peer_id, appearance.player_xp_frame(s.online_id)?));

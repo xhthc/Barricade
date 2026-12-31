@@ -75,6 +75,9 @@ impl ProtocolHandler {
                 AppendedObject::House(
                     key @ (HouseObjectKey::Curtain(_) | HouseObjectKey::Rope(_, _)),
                 ) => self.curtain_object_replay(world, square, key)?,
+                AppendedObject::House(HouseObjectKey::Construction(id)) => {
+                    world.construction_replay(square, id)?
+                }
                 AppendedObject::House(key) => world.barricade_replay(square, key)?,
             };
             if let Some(frame) = frame {

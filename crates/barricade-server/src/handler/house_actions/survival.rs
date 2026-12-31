@@ -48,6 +48,7 @@ fn owned<'a>(world: &'a WorldState, actor: OnlineId, item: &HouseItem) -> Option
 
 struct SurvivalRules<'a> {
     items: &'a crate::item_factory::ItemFactory,
+    character_catalog: Option<&'a barricade_formats::CharacterCatalog>,
     chunks: &'a dyn crate::chunks::ChunkProvider,
     day_seconds: u32,
     minutes_per_page: f32,
@@ -57,6 +58,7 @@ impl ProtocolHandler {
     fn survival_rules(&self) -> SurvivalRules<'_> {
         SurvivalRules {
             items: &self.items,
+            character_catalog: self.character_catalog.as_ref(),
             chunks: self.chunks.as_ref(),
             day_seconds: self.day_seconds,
             minutes_per_page: self.minutes_per_page,
@@ -140,7 +142,7 @@ impl SurvivalPlan {
             HouseActionKind::ReadBook(item) => {
                 let r = owned(world, actor, item)?;
                 let def = h.items.catalog().get(&r.full_type)?;
-                let b = Book::from_def(def)?;
+                let b = Book::from_catalog_def(def, h.character_catalog)?;
                 if !b.eligible(s) {
                     return None;
                 }
@@ -463,14 +465,18 @@ impl ProtocolHandler {
             return Ok(());
         };
         let state = &s.character.survival;
-        if state != &Default::default() {
+        if state.needs_legacy_hydration() {
             out.push(super::game_ordered_ch0(
                 s.peer_id,
                 state.effects.packet(actor.0).encode()?,
             ));
             out.push(super::game_ordered_ch0(s.peer_id, fields_for(s, state)?));
             for (name, pages) in &state.pages {
-                if let Some(b) = self.items.catalog().get(name).and_then(Book::from_def)
+                if let Some(b) = self
+                    .items
+                    .catalog()
+                    .get(name)
+                    .and_then(|d| Book::from_catalog_def(d, self.character_catalog.as_ref()))
                     && b.eligible(s)
                     && let Some(m) = b.multiplier(actor, *pages)
                 {
@@ -509,7 +515,7 @@ impl ProtocolHandler {
                 .items
                 .catalog()
                 .get(&r.full_type)
-                .and_then(Book::from_def)
+                .and_then(|d| Book::from_catalog_def(d, self.character_catalog.as_ref()))
         {
             let mut f = SyncItemFieldsPacket::plain(
                 actor.0,

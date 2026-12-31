@@ -258,6 +258,16 @@ impl CreatePlayerResponse {
         self.perk_level("Doctor")
     }
 
+    /// Persisted character selection and starting skill boosts from the native descriptor.
+    #[must_use]
+    pub fn saved_trait_selection(&self) -> (&str, &[String], &[(String, i32)]) {
+        (
+            &self.descriptor.profession,
+            &self.traits,
+            &self.descriptor.xp_boosts,
+        )
+    }
+
     /// Match a stock profession, not a mod's namesake in another namespace.
     #[must_use]
     pub fn has_profession(&self, base_key: &str) -> bool {

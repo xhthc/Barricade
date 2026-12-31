@@ -69,6 +69,19 @@ impl<'a> Book<'a> {
             skill,
         })
     }
+    pub(super) fn from_catalog_def(
+        d: &'a ItemDef,
+        catalog: Option<&barricade_formats::CharacterCatalog>,
+    ) -> Option<Self> {
+        let mut book = Self::from_def(d)?;
+        if let (Some(catalog), Some((name, perk, low, high, _))) = (catalog, book.skill) {
+            let series = catalog.skill_book_for_perk(name)?;
+            let index = usize::try_from((low - 1) / 2).ok()?;
+            book.skill = Some((name, perk, low, high, *series.multipliers.get(index)?));
+        }
+        Some(book)
+    }
+
     pub(super) fn eligible(&self, s: &crate::session::PeerSession) -> bool {
         if has_trait(s, "illiterate") {
             return false;
@@ -124,7 +137,12 @@ impl SurvivalAction {
         let Some(r) = owned(world, actor, item) else {
             return Ok(SurvivalTick::Reject);
         };
-        let Some(book) = h.items.catalog().get(&r.full_type).and_then(Book::from_def) else {
+        let Some(book) = h
+            .items
+            .catalog()
+            .get(&r.full_type)
+            .and_then(|d| Book::from_catalog_def(d, h.character_catalog))
+        else {
             return Ok(SurvivalTick::Reject);
         };
         if !book.eligible(s) {
@@ -155,6 +173,17 @@ impl SurvivalAction {
                 && (done || old * 10 / book.pages != pages * 10 / book.pages)
             {
                 frames.push(mult.encode()?);
+                if let Some((name, _, _, _, _)) = book.skill
+                    && mult.multiplier > 1.0
+                    && let Some(appearance) = s.appearance.as_mut()
+                {
+                    appearance.set_skill_book_multiplier(
+                        name,
+                        mult.multiplier,
+                        mult.min_level as i8,
+                        mult.max_level as i8,
+                    )?;
+                }
             }
         }
         let mut state = s.character.survival.clone();
