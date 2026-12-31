@@ -1,8 +1,25 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-labelledby="mark">
   <title id="mark">Barricade</title>
-  <rect width="128" height="128" rx="25" fill="#191d20"/>
-  <path fill="#e06c2b" d="M20 17h20v10h14V17h20v10h14V17h20v45c0 25-18 40-44 53-26-13-44-28-44-53Z"/>
-  <path fill="#191d20" d="M0 49 128 33v10L0 59Zm0 28 128-16v10L0 87Z"/>
-  <path fill="#e06c2b" d="m12 60 104-13v10L12 70Z"/>
-  <path fill="#191d20" d="m50 87 28-4-14 14Z"/>
+  <defs>
+    <linearGradient id="rim" x2=".25" y2="1">
+      <stop stop-color="#77727b"/><stop offset=".45" stop-color="#37333a"/><stop offset="1" stop-color="#211819"/>
+    </linearGradient>
+    <linearGradient id="tile" x2=".35" y2="1">
+      <stop stop-color="#292830"/><stop offset=".55" stop-color="#121216"/><stop offset="1" stop-color="#08080a"/>
+    </linearGradient>
+    <radialGradient id="glow" cy=".56">
+      <stop stop-color="#ff5428" stop-opacity=".42"/><stop offset="1" stop-color="#e0483e" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ember" x2=".65" y2="1">
+      <stop stop-color="#e0483e"/><stop offset="1" stop-color="#d96b27"/>
+    </linearGradient>
+    <linearGradient id="edge" x2="0" y2="1">
+      <stop stop-color="#ffb399"/><stop offset="1" stop-color="#ff8e37"/>
+    </linearGradient>
+    <path id="shield" fill-rule="evenodd" d="M28 24h16v8h12v-8h16v8h12v-8h4l12 12v17l-9 9 9 9v15l-36 21-36-21Zm16 20v11h35l5-5-6-6Zm0 24v10l20 12 20-12v-5l-5-5Z"/>
+  </defs>
+  <rect x="1" y="1" width="126" height="126" rx="34" fill="url(#tile)" stroke="url(#rim)" stroke-width="2"/>
+  <rect x="5" y="5" width="118" height="118" rx="30" fill="url(#glow)" stroke="#050507" stroke-opacity=".6"/>
+  <use href="#shield" y="3" fill="#76251b"/>
+  <use href="#shield" fill="url(#ember)" stroke="url(#edge)" stroke-width="1.5" stroke-linejoin="round"/>
 </svg>

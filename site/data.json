@@ -6,83 +6,111 @@
     "privateMiB": [73.72, 464.59],
     "workingSetMiB": [77.32, 4191.86],
     "binaryMiB": 5.79,
-    "steadyCpu": [134.92, 30.19],
-    "burstCpu": [151.42, 55.25],
-    "privatePeakMiB": [80.60, 82.82],
-    "chunks": 16900,
+    "peakWorkingSetMiB": [82.84, 4851.30],
+    "load": [
+      {
+        "players": 2, "burst": true, "chunks": 338,
+        "core": [1.22, 1.31], "host": [0.04, 0.05], "private": [76.54, 76.43],
+        "udp": [136.8, 136.7], "data": [120.2, 120.2], "frames": [120.2, 120.2], "density": [1, 1],
+        "p50": [2.14, 4.63], "p95": [2.28, 4.87], "ws": [79.91, 79.97], "peak": [83.26, 83.28],
+        "sent": [1.05, 1.05], "received": [0.03, 0.03]
+      },
+      {
+        "players": 32, "burst": true, "chunks": 5408,
+        "core": [19.80, 15.89], "host": [0.71, 0.57], "private": [78.75, 79.10],
+        "udp": [9997.5, 9538.2], "data": [9733.3, 9272.4], "frames": [9733.3, 9725.4], "density": [1, 1.049],
+        "p50": [22.12, 32.80], "p95": [38.80, 45.67], "ws": [82.73, 82.85], "peak": [83.59, 83.38],
+        "sent": [23.24, 23.21], "received": [0.49, 0.49]
+      },
+      {
+        "players": 100, "burst": true, "chunks": 16900,
+        "core": [151.42, 55.25], "host": [5.41, 1.97], "private": [79.98, 82.82],
+        "udp": [85542.8, 24258.8], "data": [84714.9, 23433.9], "frames": [84714.9, 84129.9], "density": [1, 3.590],
+        "p50": [88.74, 75.63], "p95": [159.28, 287.15], "ws": [84.25, 87.08], "peak": [84.25, 87.08],
+        "sent": [118.14, 114.45], "received": [2.35, 1.62]
+      },
+      {
+        "players": 100, "burst": false, "chunks": 0,
+        "core": [134.92, 30.19], "host": [4.82, 1.08], "private": [80.43, 80.60],
+        "udp": [80470.6, 20832.8], "data": [79648.3, 20007.5], "frames": [79648.3, 81119.1], "density": [1, 4.054],
+        "p50": [74.14, 77.17], "p95": [304.15, 125.34], "ws": [84.57, 84.67], "peak": [84.57, 84.67],
+        "sent": [79.78, 76.48], "received": [1.94, 1.20]
+      }
+    ],
     "reliable": 240,
     "lossPercent": 10,
     "errors": 0
   },
   "progress": [
     {
-      "title": ["RakNet 4 & coalescing", "RakNet 4 и объединение пакетов"],
+      "title": ["RakNet 4", "RakNet 4"],
       "checks": [
-        ["live", "The stock client stayed connected while driving across Muldraugh with coalescing enabled.", "Соединение с обычным клиентом оставалось стабильным во время поездки по Малдро. Пакеты объединялись по MTU."],
-        ["e2e", "The UDP relay dropped and reordered datagrams. Reliable messages arrived in order on all four channels.", "Тестовый ретранслятор терял и переставлял датаграммы. На всех четырёх каналах сообщения с гарантией доставки пришли по порядку."],
+        ["live", "The stock client stayed connected on a drive through Muldraugh with coalescing on.", "Во время поездки по Малдро с включённым объединением пакетов связь не прерывалась."],
+        ["e2e", "Reliable messages arrived in order on all four channels despite packet loss and reordering.", "Несмотря на потери и перестановку пакетов, сообщения с гарантией доставки пришли по порядку на всех четырёх каналах."],
         ["planned", "Run the 100-player load test with zombies and simulated WAN latency together.", "Повторить нагрузочный тест на 100 игроков с зомби и задержками сети."]
       ]
     },
     {
-      "title": ["Map & biome synthesis", "Карта и биомы"],
+      "title": ["World & biomes", "Мир и биомы"],
       "checks": [
-        ["live", "Seasonal trees, roadside yards and the four-lane highway streamed into the stock client.", "В клиенте видны сезонная листва, дворы и четырёхполосное шоссе. Карта подгружается на ходу."],
-        ["e2e", "A forest search yielded catalogue items. Two clients racing for one find received a single reward.", "В лесу удалось найти предметы из игрового каталога. Когда два клиента одновременно забрали находку, награду получил один."],
+        ["live", "The client loaded forest, yards and the four-lane highway as the player moved.", "По мере движения игрока клиент подгружал лес, дворы и четырёхполосное шоссе."],
+        ["e2e", "Two players tried to pick up the same forest find. Only one got the item and XP.", "Два игрока попытались забрать одну находку в лесу. Предмет и опыт получил только один."],
         ["planned", "Check night streetlights in game. Five switch records already match the reference save byte for byte.", "Проверить уличное освещение ночью в игре. Пять записей фонарей уже побайтно совпадают с эталонным сохранением."]
       ]
     },
     {
-      "title": ["Inventory & anti-dupe", "Инвентарь и защита от дублирования"],
+      "title": ["Inventory", "Инвентарь"],
       "checks": [
         ["live", "A fire axe could be carried on the back and equipped with hotkey 1. Clothed corpses could be looted.", "Пожарный топор удалось закрепить на спине и взять в руки клавишей 1. С тел можно было снять одежду и забрать вещи."],
-        ["e2e", "Two players claimed one trunk item. Only one inventory contained it after restart.", "Два игрока одновременно забрали один предмет из багажника. После перезапуска он остался только у одного из них."]
+        ["e2e", "Two players tried to take the same item from a trunk. Only one got it and kept it after restart.", "Два игрока одновременно попытались забрать вещь из багажника. Она досталась одному и осталась у него после перезапуска."]
       ]
     },
     {
-      "title": ["Zombies, outfits & director", "Зомби, одежда и численность"],
+      "title": ["Zombies", "Зомби"],
       "checks": [
         ["live", "Players encountered clothed zombies in town and zombies on the rural highway.", "Игроки встретили одетых зомби в городе и заметили зомби на загородном шоссе."],
         ["e2e", "The server streams nearby zombies and sends sound events to the hearing system.", "Сервер передаёт клиентам данные о ближайших зомби и учитывает шум при выборе их цели."]
       ]
     },
     {
-      "title": ["Combat, BodyDamage & firearms", "Бой, ранения и огнестрельное оружие"],
+      "title": ["Combat & health", "Бой и здоровье"],
       "checks": [
         ["live", "Playtests covered stomping, bites, bleeding and bandaging individual wounds.", "В игре проверили удары ногой, укусы, кровотечение и перевязку отдельных ран."],
-        ["e2e", "The server checks weapon ownership and ammunition, then spends one round per accepted shot.", "Сервер проверяет, кому принадлежит оружие и есть ли патроны. Каждый принятый выстрел расходует один патрон."]
+        ["e2e", "The server checks weapon ownership and ammunition, then spends one round per accepted shot.", "Сервер проверяет, есть ли у игрока оружие и патроны. На каждый подтверждённый выстрел уходит один патрон."],
+        ["e2e", "Burpees cost endurance, increased Fitness and Strength XP and caused stiffness later.", "После бёрпи снизилась выносливость и вырос опыт силы и фитнеса. Позже заболели мышцы рук и ног."]
       ]
     },
     {
-      "title": ["House loop, crafting & cooking", "Дом, создание предметов и готовка"],
+      "title": ["Home & crafting", "Дом и ремёсла"],
       "checks": [
-        ["e2e", "Two clients saw curtain changes and barricade damage. A sheet rope spanned two floors.", "Оба клиента видели изменения штор и повреждения баррикад. Верёвка из простыней соединила два этажа."],
-        ["e2e", "Tests covered four recipes and tracked meat from raw to cooked to burnt on a stove.", "Проверили четыре рецепта и три состояния мяса на плите: сырое, готовое и сгоревшее."],
+        ["e2e", "Both clients received updates for closed curtains and barricade damage. A sheet rope spanned two floors.", "Оба клиента получили данные о закрытии штор и повреждении баррикады. Верёвка из простыней соединила два этажа."],
+        ["e2e", "Tests covered four recipes from the 965-entry catalog. Meat cooked in the oven, then burned.", "Из 965 рецептов в каталоге проверили четыре. Мясо в духовке сначала приготовилось, затем сгорело."],
         ["planned", "Extend ingredient and tool handling beyond the tested recipes.", "Добавить обработку ингредиентов и инструментов для остальных рецептов."]
       ]
     },
     {
-      "title": ["Vehicles M4", "Транспорт M4"],
+      "title": ["Vehicles", "Транспорт"],
       "checks": [
         ["live", "The Sheriff Nyala reached fourth gear. Headlights, taillights and the Mechanics panel worked at night.", "На полицейской Nyala удалось разогнаться до четвёртой передачи. Ночью работали фары, задние фонари и панель механика."],
-        ["e2e", "UDP tests cover seat cargo, fuel, repeated door requests, horn, siren and lightbar state after restart.", "По UDP проверили вещи на сиденьях, топливо, повторные команды дверей, клаксон и сохранение режимов сирены и маячков."],
+        ["e2e", "Tests cover seat cargo, fuel, repeated door commands, the horn and saved siren and lightbar settings.", "Проверили груз на сиденьях, топливо, повторное открытие дверей, клаксон и сохранение режимов сирены и маячков."],
         ["planned", "Retest the dashboard, cargo UI and audio with a stock client. Towing and crash simulation remain open.", "Перепроверить приборы, вместимость и звук в игре. Буксировка и расчёт столкновений пока в планах."]
       ]
     },
     {
-      "title": ["Auth, RBAC & Admin Panel", "Авторизация, роли и панель администратора"],
+      "title": ["Access & roles", "Доступ и роли"],
       "checks": [
         ["live", "An administrator used NoClip, invisibility, God Mode and climate controls in the stock panel.", "В штатной панели администратор включал проход сквозь стены, невидимость и бессмертие, менял погоду."],
         ["e2e", "Local accounts retain roles after reconnect. The server rejects privileged commands from ordinary users.", "Локальные учётные записи сохраняют роли после переподключения. Сервер отклоняет административные команды обычных игроков."]
       ]
     },
     {
-      "title": ["SandboxOptions · 269/269", "Настройки песочницы · 269/269"],
+      "title": ["SandboxOptions", "Песочница"],
       "checks": [
         ["e2e", "All 269 Apocalypse keys match the reference in order and value. A UDP login verified Rising with overrides. Individual gameplay effects vary.", "Все 269 параметров Apocalypse совпали с эталоном по порядку и значениям. Подключение по UDP проверили с изменёнными настройками Rising. Часть параметров ещё не влияет на игру."]
       ]
     },
     {
-      "title": ["Planned v0.3–v1.0", "Планы на v0.3–v1.0"],
+      "title": ["Roadmap", "Планы"],
       "checks": [
         ["planned", "Verify live Steam tickets with the SteamGameServer SDK (issue #1).", "Подключить проверку билетов Steam через SteamGameServer SDK (задача № 1)."],
         ["planned", "Add safehouses and factions.", "Добавить убежища и фракции."],
