@@ -1,0 +1,94 @@
+{
+  "coverage": { "registered": 128, "total": 306, "actions": 52, "ordinary": 571, "native": 44, "unsafe": 0, "cycles": 0 },
+  "benchmarks": {
+    "commit": "f25eeb1",
+    "bootMs": [342.2, 34322.2],
+    "privateMiB": [73.72, 464.59],
+    "workingSetMiB": [77.32, 4191.86],
+    "binaryMiB": 5.79,
+    "steadyCpu": [134.92, 30.19],
+    "burstCpu": [151.42, 55.25],
+    "privatePeakMiB": [80.60, 82.82],
+    "chunks": 16900,
+    "reliable": 240,
+    "lossPercent": 10,
+    "errors": 0
+  },
+  "progress": [
+    {
+      "title": ["RakNet 4 & coalescing", "RakNet 4 и объединение пакетов"],
+      "checks": [
+        ["live", "The stock client stayed connected while driving across Muldraugh with coalescing enabled.", "Соединение с обычным клиентом оставалось стабильным во время поездки по Малдро. Пакеты объединялись по MTU."],
+        ["e2e", "The UDP relay dropped and reordered datagrams. Reliable messages arrived in order on all four channels.", "Тестовый ретранслятор терял и переставлял датаграммы. На всех четырёх каналах сообщения с гарантией доставки пришли по порядку."],
+        ["planned", "Run the 100-player load test with zombies and simulated WAN latency together.", "Повторить нагрузочный тест на 100 игроков с зомби и задержками сети."]
+      ]
+    },
+    {
+      "title": ["Map & biome synthesis", "Карта и биомы"],
+      "checks": [
+        ["live", "Seasonal trees, roadside yards and the four-lane highway streamed into the stock client.", "В клиенте видны сезонная листва, дворы и четырёхполосное шоссе. Карта подгружается на ходу."],
+        ["e2e", "A forest search yielded catalogue items. Two clients racing for one find received a single reward.", "В лесу удалось найти предметы из игрового каталога. Когда два клиента одновременно забрали находку, награду получил один."],
+        ["planned", "Check night streetlights in game. Five switch records already match the reference save byte for byte.", "Проверить уличное освещение ночью в игре. Пять записей фонарей уже побайтно совпадают с эталонным сохранением."]
+      ]
+    },
+    {
+      "title": ["Inventory & anti-dupe", "Инвентарь и защита от дублирования"],
+      "checks": [
+        ["live", "A fire axe could be carried on the back and equipped with hotkey 1. Clothed corpses could be looted.", "Пожарный топор удалось закрепить на спине и взять в руки клавишей 1. С тел можно было снять одежду и забрать вещи."],
+        ["e2e", "Two players claimed one trunk item. Only one inventory contained it after restart.", "Два игрока одновременно забрали один предмет из багажника. После перезапуска он остался только у одного из них."]
+      ]
+    },
+    {
+      "title": ["Zombies, outfits & director", "Зомби, одежда и численность"],
+      "checks": [
+        ["live", "Players encountered clothed zombies in town and zombies on the rural highway.", "Игроки встретили одетых зомби в городе и заметили зомби на загородном шоссе."],
+        ["e2e", "The server streams nearby zombies and sends sound events to the hearing system.", "Сервер передаёт клиентам данные о ближайших зомби и учитывает шум при выборе их цели."]
+      ]
+    },
+    {
+      "title": ["Combat, BodyDamage & firearms", "Бой, ранения и огнестрельное оружие"],
+      "checks": [
+        ["live", "Playtests covered stomping, bites, bleeding and bandaging individual wounds.", "В игре проверили удары ногой, укусы, кровотечение и перевязку отдельных ран."],
+        ["e2e", "The server checks weapon ownership and ammunition, then spends one round per accepted shot.", "Сервер проверяет, кому принадлежит оружие и есть ли патроны. Каждый принятый выстрел расходует один патрон."]
+      ]
+    },
+    {
+      "title": ["House loop, crafting & cooking", "Дом, создание предметов и готовка"],
+      "checks": [
+        ["e2e", "Two clients saw curtain changes and barricade damage. A sheet rope spanned two floors.", "Оба клиента видели изменения штор и повреждения баррикад. Верёвка из простыней соединила два этажа."],
+        ["e2e", "Tests covered four recipes and tracked meat from raw to cooked to burnt on a stove.", "Проверили четыре рецепта и три состояния мяса на плите: сырое, готовое и сгоревшее."],
+        ["planned", "Extend ingredient and tool handling beyond the tested recipes.", "Добавить обработку ингредиентов и инструментов для остальных рецептов."]
+      ]
+    },
+    {
+      "title": ["Vehicles M4", "Транспорт M4"],
+      "checks": [
+        ["live", "The Sheriff Nyala reached fourth gear. Headlights, taillights and the Mechanics panel worked at night.", "На полицейской Nyala удалось разогнаться до четвёртой передачи. Ночью работали фары, задние фонари и панель механика."],
+        ["e2e", "UDP tests cover seat cargo, fuel, repeated door requests, horn, siren and lightbar state after restart.", "По UDP проверили вещи на сиденьях, топливо, повторные команды дверей, клаксон и сохранение режимов сирены и маячков."],
+        ["planned", "Retest the dashboard, cargo UI and audio with a stock client. Towing and crash simulation remain open.", "Перепроверить приборы, вместимость и звук в игре. Буксировка и расчёт столкновений пока в планах."]
+      ]
+    },
+    {
+      "title": ["Auth, RBAC & Admin Panel", "Авторизация, роли и панель администратора"],
+      "checks": [
+        ["live", "An administrator used NoClip, invisibility, God Mode and climate controls in the stock panel.", "В штатной панели администратор включал проход сквозь стены, невидимость и бессмертие, менял погоду."],
+        ["e2e", "Local accounts retain roles after reconnect. The server rejects privileged commands from ordinary users.", "Локальные учётные записи сохраняют роли после переподключения. Сервер отклоняет административные команды обычных игроков."]
+      ]
+    },
+    {
+      "title": ["SandboxOptions · 269/269", "Настройки песочницы · 269/269"],
+      "checks": [
+        ["e2e", "All 269 Apocalypse keys match the reference in order and value. A UDP login verified Rising with overrides. Individual gameplay effects vary.", "Все 269 параметров Apocalypse совпали с эталоном по порядку и значениям. Подключение по UDP проверили с изменёнными настройками Rising. Часть параметров ещё не влияет на игру."]
+      ]
+    },
+    {
+      "title": ["Planned v0.3–v1.0", "Планы на v0.3–v1.0"],
+      "checks": [
+        ["planned", "Verify live Steam tickets with the SteamGameServer SDK (issue #1).", "Подключить проверку билетов Steam через SteamGameServer SDK (задача № 1)."],
+        ["planned", "Add safehouses and factions.", "Добавить убежища и фракции."],
+        ["planned", "Simulate farming and animals.", "Реализовать выращивание растений и поведение животных."],
+        ["planned", "Support server-side Lua mods through mlua.", "Поддержать серверные моды на Lua через mlua."]
+      ]
+    }
+  ]
+}

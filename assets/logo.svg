@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-labelledby="mark">
+  <title id="mark">Barricade</title>
+  <rect width="128" height="128" rx="25" fill="#191d20"/>
+  <path fill="#e06c2b" d="M20 17h20v10h14V17h20v10h14V17h20v45c0 25-18 40-44 53-26-13-44-28-44-53Z"/>
+  <path fill="#191d20" d="M0 49 128 33v10L0 59Zm0 28 128-16v10L0 87Z"/>
+  <path fill="#e06c2b" d="m12 60 104-13v10L12 70Z"/>
+  <path fill="#191d20" d="m50 87 28-4-14 14Z"/>
+</svg>

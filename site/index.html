@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0d0f12">
+  <meta name="description" content="Barricade is an unofficial clean-room Project Zomboid multiplayer server written in Rust. Build 42.23.0 compatibility, benchmarks and local setup.">
+  <title>Barricade · Project Zomboid server in Rust</title>
+  <link rel="canonical" href="https://xhthc.github.io/Barricade/">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="app.js"></script>
+</head>
+<body id="top">
+  <a class="skip" href="#main" data-ru="К содержанию">Skip to content</a>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="external" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v17m-7-7 7 7 7-7"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V3H3v12h2"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M4 12h16M12 4v16"/></symbol>
+  </svg>
+  <header>
+    <div class="wrap mast">
+      <a class="brand" href="#top"><img src="favicon.svg" alt="" width="40" height="40">Barricade</a>
+      <nav id="links">
+        <a href="#benchmarks" data-ru="Замеры">Benchmarks</a>
+        <a href="#progress" data-ru="Прогресс">Progress</a>
+        <a href="#architecture" data-ru="Архитектура">Architecture</a>
+        <a href="#quickstart" data-ru="Запуск">Quick Start</a>
+        <a href="https://github.com/xhthc/Barricade">GitHub <svg class="icon"><use href="#external"/></svg></a>
+      </nav>
+      <div class="locale" role="group" aria-label="Language / Язык">
+        <button lang="en" aria-pressed="true">EN</button><span>/</span><button lang="ru" aria-pressed="false">RU</button>
+      </div>
+      <button class="menu" aria-expanded="false" aria-controls="links"><span data-ru="Меню">Menu</span><svg class="icon"><use href="#plus"/></svg></button>
+    </div>
+  </header>
+  <main id="main">
+    <section class="hero" aria-labelledby="headline">
+      <div class="wrap intro">
+        <div class="lead">
+          <p class="build" data-ru="Неофициальный сервер на Rust · Сборка 42.23.0">unofficial clean-room Rust server · Build 42.23.0</p>
+          <h1 id="headline"><span data-ru="Сервер для">Project Zomboid</span> <span data-ru="Project Zomboid">Multiplayer Server,</span> <em data-ru="переписан на Rust.">Rewritten in Rust.</em></h1>
+          <p class="dek" data-ru="Barricade работает с обычным клиентом Project Zomboid из Steam по RakNet 4 и протоколу сборки 42.23.0. Сервер написан с нуля и читает файлы из вашей копии игры. В репозитории их нет.">Barricade speaks RakNet 4 and the Build 42.23.0 wire protocol directly to unmodified official Steam clients. It reads your installed copy of the game. No game files ship in the repository.</p>
+          <div class="actions">
+            <a class="btn primary" href="https://github.com/xhthc/Barricade"><span data-ru="Код на GitHub">View on GitHub</span><svg class="icon"><use href="#external"/></svg></a>
+            <a class="btn" href="#quickstart"><span data-ru="Как запустить">Quick Start</span><svg class="icon"><use href="#down"/></svg></a>
+            <a class="text-link" href="#benchmarks" data-ru="Замеры">Benchmarks</a>
+          </div>
+          <p class="warning"><strong data-ru="Преальфа">Pre-alpha</strong> <span data-ru="Только локально с -nosteam. Проверки билетов Steam пока нет.">Local testing with -nosteam only. Steam ticket verification is pending.</span></p>
+        </div>
+        <a class="instrument" href="#progress">
+          <svg class="map" viewBox="0 0 600 540" fill="none" aria-hidden="true">
+            <defs>
+              <pattern id="grid" width="60" height="60" patternUnits="userSpaceOnUse"><path d="M0 60V0H60" stroke="#343d3a"/><path d="M0 4V0H4" stroke="#758072"/></pattern>
+              <pattern id="plots" width="90" height="55" patternUnits="userSpaceOnUse" patternTransform="rotate(-28)">
+                <path d="M0 1h80v44H0M30 0v45M0 22h80" stroke="#38423c"/>
+                <path d="M5 6h16v10H5zM40 8h19v7H40zM33 31h10v8H33zM6 26h8v9H6z" fill="#343d38"/>
+              </pattern>
+              <path id="road" d="M-20 458 87 401Q113 389 124 369L204 234 538 56Q555 47 569 33L628-26M84 600 77 512Q73 492 88 471L166 362 588 137M434 222 575 490M511 178 603 351M24 340 187 253 77 51"/>
+              <path id="ridge" d="M-93 213Q-3 243 38 181T150 121Q245 138 218 46T320-73M285 593Q307 495 392 485T505 400Q546 311 678 396"/>
+              <path id="cross" d="M-8 0H8M0-8V8" stroke="#858b80"/>
+            </defs>
+            <g opacity=".8">
+              <path d="M0 356 197 252 578 52 600 102V392L540 421 445 229 144 391 15 504Z" fill="url(#plots)"/>
+              <g stroke="#303b34" stroke-width="1.3"><use href="#ridge"/><use href="#ridge" x="-10" y="-14"/><use href="#ridge" x="-20" y="-28"/><use href="#ridge" x="-25" y="-44"/><use href="#ridge" x="-45" y="-53"/><use href="#ridge" x="-58" y="-67"/></g>
+              <use href="#road" stroke="#475047" stroke-width="10"/><use href="#road" stroke="#151c1c" stroke-width="7"/>
+              <path d="M0 0H600V540H0Z" fill="url(#grid)"/>
+            </g>
+            <g stroke="#e06c2b" stroke-width="1.6" stroke-dasharray="5 5"><path d="M0 448 87 401Q113 389 124 369L204 234 538 56 602 0"/></g>
+            <g fill="#e06c2b"><circle cx="87" cy="401" r="5"/><circle cx="538" cy="56" r="5"/></g>
+            <g transform="translate(300 270)">
+              <use href="#cross" x="-180" y="-150"/><use href="#cross" x="180" y="-150"/><use href="#cross" x="180" y="150"/><use href="#cross" x="-180" y="150"/>
+              <circle r="193" fill="#101417" stroke="#444b47"/><circle r="182" stroke="#68706b" stroke-width="9" pathLength="120" stroke-dasharray=".12 .88"/>
+              <circle r="181" stroke="#90968f" stroke-width="14" pathLength="12" stroke-dasharray=".017 .983"/>
+              <circle r="159" stroke="#303638" stroke-width="14"/>
+              <circle id="arc" r="159" transform="rotate(-90)" stroke="#e06c2b" stroke-width="14" pathLength="100" stroke-dasharray="0 100"/>
+              <circle r="140" stroke="#383f40"/><path d="M-22 92H22M-22-92H22" stroke="#616b68"/>
+            </g>
+          </svg>
+          <div class="readout"><span data-ru="Опкоды протокола">Protocol opcodes</span><div><b id="count">…</b><span id="total"></span></div><span id="ratio"></span></div>
+          <span class="location">Muldraugh, KY <span>10695 · 9383</span></span>
+        </a>
+      </div>
+      <dl class="wrap stats">
+        <div><dt data-ru="Действий по таймеру">Timed actions</dt><dd id="actions">…</dd></div>
+        <div><dt data-ru="Тестов пройдено">Passing tests</dt><dd id="tests">…</dd></div>
+        <div><dt data-ru="Блоков unsafe">Unsafe blocks</dt><dd id="unsafe">…</dd></div>
+        <div><dt data-ru="Циклов между крейтами">Crate cycles</dt><dd id="cycles">…</dd></div>
+      </dl>
+      <div class="wrap evidence">
+        <a href="#progress" data-show="live"><span class="check-label live">Live</span> <span data-ru="Проверено в игре">Stock client</span></a>
+        <a href="#progress" data-show="e2e"><span class="check-label e2e">E2E</span> <span data-ru="Автотесты по UDP">Headless UDP tests</span></a>
+        <a href="#progress" data-show="planned"><span class="check-label planned" data-ru="В планах">Planned</span> <span data-ru="Предстоит сделать">Work ahead</span></a>
+      </div>
+    </section>
+    <div class="wrap" id="load-error" role="status" hidden><p data-ru="Не удалось прочитать data.json. В корне проекта выполните python -m http.server 8000 --directory site и откройте http://localhost:8000/.">Could not read data.json. From the repository root run python -m http.server 8000 --directory site and open http://localhost:8000/.</p></div>
+    <noscript><p class="wrap">Enable JavaScript to load measurements and progress. <a href="data.json">Raw data</a></p></noscript>
+    <section class="wrap section" id="benchmarks">
+      <div class="heading"><h2 data-ru="Замеры">Benchmarks</h2><a class="text-link" href="https://github.com/xhthc/Barricade/blob/main/docs/BENCHMARKS.md"><span data-ru="Методика и исходные данные">Method &amp; raw results</span><svg class="icon"><use href="#external"/></svg></a></div>
+      <p class="note" data-ru="Один компьютер с Windows 11, чистые сохранения, без игроков. С Java 42.23.0 сравнили только холодный запуск и память в простое.">One Windows 11 host, fresh saves, no players. The stock Java 42.23.0 comparison covers cold boot and idle memory only.</p>
+      <div id="idle" class="charts"></div>
+      <div class="binary"><span data-ru="Один исполняемый файл">Single release binary</span><b id="size"></b><code id="revision"></code></div>
+      <details class="method"><summary><span data-ru="Как ZGC влияет на замеры памяти в Windows">How ZGC affects Windows memory readings</span><svg class="icon"><use href="#plus"/></svg></summary><p id="zgc"></p></details>
+      <div class="load">
+        <h3 data-ru="100 игроков в одном месте">100 co-located players</h3>
+        <p class="note" data-ru="Два прогона Barricade с объединением пакетов по MTU и без него. Нагрузка в процентах одного логического ядра. Боты работали на localhost по 15 секунд без графики и зомби.">Barricade before and after RakNet 4 MTU coalescing. CPU use is a share of one logical core. Headless bots ran on localhost for 15 seconds per scenario with zombies disabled.</p>
+        <div id="cpu" class="charts"></div>
+        <dl class="load-stats">
+          <div><dt data-ru="Получено чанков">Chunks received</dt><dd id="chunks"></dd></div>
+          <div><dt data-ru="Пик частной памяти">Peak private RAM</dt><dd id="peak"></dd></div>
+          <div><dt data-ru="Ошибок">Errors</dt><dd id="errors"></dd></div>
+        </dl>
+        <p class="meta">barricade-proxy bench · --release · zombies_enabled = false</p>
+        <p class="wan"><a class="text-link" href="https://github.com/xhthc/Barricade/blob/main/crates/barricade-raknet/tests/adversarial.rs" data-ru="Отдельный тест WAN">Separate WAN test</a> <span id="wan"></span></p>
+      </div>
+    </section>
+    <section class="wrap section" id="progress" data-nsd-interaction="verification-filter">
+      <div class="heading"><h2 data-ru="Что уже работает">Progress &amp; parity</h2><a class="text-link" href="https://github.com/xhthc/Barricade/blob/main/docs/STATUS.md"><span data-ru="Журнал проверок">Verification log</span><svg class="icon"><use href="#external"/></svg></a></div>
+      <p class="note" data-ru="Live означает проверку в обычном клиенте, E2E — автоматический тест по UDP. Полосы показывают долю проверенных пунктов в каждой строке. Они не оценивают готовность всей игры.">Live means a stock-client playtest. E2E means an automated UDP test. Bars count verified checks among the examples listed in each row. They do not measure overall game parity.</p>
+      <div class="filters" role="group" aria-label="Verification / Проверка">
+        <button data-filter="all" aria-pressed="true" data-ru="Все">All</button>
+        <button data-filter="live" aria-pressed="false" data-ru="В игре">Live-Verified</button>
+        <button data-filter="e2e" aria-pressed="false" data-ru="E2E-тесты">E2E-Verified</button>
+        <button data-filter="planned" aria-pressed="false" data-ru="В планах">Planned</button>
+      </div>
+      <p class="meta" id="matches" role="status"></p>
+      <div id="matrix"></div>
+      <a class="text-link issue" href="https://github.com/xhthc/Barricade/issues/1"><span data-ru="Проверка билетов Steam · задача № 1">Steam ticket verification · issue #1</span><svg class="icon"><use href="#external"/></svg></a>
+    </section>
+    <section class="wrap section" id="architecture">
+      <div class="heading"><h2 data-ru="Архитектура">Architecture</h2><a class="text-link" href="https://github.com/xhthc/Barricade/tree/main/crates"><span data-ru="Исходный код">Browse the workspace</span><svg class="icon"><use href="#external"/></svg></a></div>
+      <div class="crates">
+        <article><h3>barricade-core</h3><p data-ru="Типы координат, идентификаторы игроков, версия сборки и серверные такты. Ввода-вывода нет.">Coordinates, player IDs, build version and tick types. No I/O.</p></article>
+        <article><h3>barricade-raknet</h3><p data-ru="Соединения по UDP, порядок доставки, повторная отправка и объединение пакетов по MTU.">UDP handshake, ordered delivery, retransmission and MTU coalescing.</p></article>
+        <article><h3>barricade-formats</h3><p data-ru="Читает карту, предметы и настройки песочницы из установленной игры. Собирает чанки мира.">Reads the installed map, items and sandbox presets. Builds world chunks.</p></article>
+        <article><h3>barricade-protocol</h3><p data-ru="Проверяет размеры и поля пакетов. Кодирует предметы и действия игроков для сборки 42.23.0.">Validates packet sizes and fields. Encodes items and timed actions for Build 42.23.0.</p></article>
+        <article><h3>barricade-proxy</h3><p data-ru="Записывает и сравнивает локальный трафик. Запускает ботов для нагрузочных тестов.">Records and compares local traffic. Drives the headless load tests.</p></article>
+        <article><h3>barricade-server</h3><p data-ru="Проверяет права и действия игроков, обновляет мир и сохраняет его на диске.">Checks permissions and player actions, advances the simulation and saves the world.</p></article>
+      </div>
+    </section>
+    <section class="wrap section" id="quickstart">
+      <h2 data-ru="Быстрый запуск">Quick Start</h2>
+      <p class="note" data-ru="Нужны Rust 1.101 или новее и лицензионная копия Project Zomboid 42.23.0 из Steam. Скачайте проект и соберите сервер.">Install Rust 1.101 or newer and your licensed Steam copy of Project Zomboid 42.23.0. Clone the project and build the server.</p>
+      <div class="command"><pre><code>git clone https://github.com/xhthc/Barricade.git
+cd Barricade
+cargo build --release --locked -p barricade-server</code></pre><button><svg class="icon"><use href="#copy"/></svg><span data-ru="Копировать">Copy</span></button></div>
+      <p class="note" data-ru="Замените путь в кавычках на папку с игрой. Для теста используйте отдельное сохранение.">Replace the quoted path with your installation directory. Use a separate test save.</p>
+      <div class="command"><pre><code>./target/release/barricade-server --bind 127.0.0.1:16261 --game-dir "&lt;path-to-ProjectZomboid&gt;" --save-dir ./barricade-test --zombies</code></pre><button><svg class="icon"><use href="#copy"/></svg><span data-ru="Копировать">Copy</span></button></div>
+      <p class="note" data-ru="Запустите клиент с параметром -nosteam и подключитесь к 127.0.0.1:16261. Чтобы сохранить мир и остановить сервер, нажмите Ctrl+C. Не открывайте порт в интернет.">Launch the client with -nosteam and join 127.0.0.1:16261. Press Ctrl+C to save and stop the server. Keep the port off the public internet.</p>
+      <p id="copy-result" role="status"></p>
+    </section>
+  </main>
+  <footer><div class="wrap">
+    <div class="heading"><a class="brand" href="#top"><img src="favicon.svg" width="32" height="32" alt="">Barricade</a><a class="text-link" href="https://github.com/xhthc/Barricade">GitHub <svg class="icon"><use href="#external"/></svg></a></div>
+    <p data-ru="Неофициальный проект с открытым исходным кодом. Проект не связан с The Indie Stone и не получил одобрения студии. Файлы Project Zomboid в поставку не входят и не распространяются. Скриншоты клиента служат только для подтверждения совместимости протокола. По запросу правообладателя мы их удалим.">Unofficial open-source project. Not affiliated with or endorsed by The Indie Stone. No Project Zomboid game files are included or distributed. Any client screenshots are included strictly as protocol interoperability evidence and will be removed upon rights-holder request.</p>
+    <p class="meta">MIT / Apache-2.0</p>
+  </div></footer>
+</body>
+</html>
