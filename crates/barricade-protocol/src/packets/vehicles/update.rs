@@ -147,7 +147,10 @@ pub enum VehicleChange {
         stoplights: bool,
         active: Vec<bool>,
     },
-    Horn(bool),
+    Sounds {
+        horn: bool,
+        lightbar: [u8; 2],
+    },
     Properties(VehiclePropertiesWire),
     Doors(Vec<(u8, VehicleDoorWire)>),
     Windows(Vec<(u8, (i8, bool))>),
@@ -183,7 +186,7 @@ pub struct VehicleUpdatePacket {
     pub passengers: Option<Vec<i16>>,
     sound_flags: u8,
     alarm_start: Option<f64>,
-    lightbar: [i8; 2],
+    pub lightbar: [u8; 2],
 }
 impl VehicleUpdatePacket {
     /// Ignore absent component changes (e.g. no doors on a trailer) rather
@@ -215,7 +218,10 @@ impl VehicleUpdatePacket {
                     stoplights,
                     active,
                 } => v.lights = Some((headlights, stoplights, active)),
-                VehicleChange::Horn(h) => v.horn = Some(h),
+                VehicleChange::Sounds { horn, lightbar } => {
+                    v.horn = Some(horn);
+                    v.lightbar = lightbar;
+                }
                 VehicleChange::Properties(p) => v.properties = Some(p),
                 VehicleChange::Doors(doors) if doors.is_empty() => continue,
                 VehicleChange::Doors(doors) => v.doors.extend(doors),
@@ -304,8 +310,7 @@ impl PacketEncode for VehicleUpdatePacket {
                         .ok_or(ProtocolError::InvalidField("vehicle alarm time"))?,
                 );
             }
-            b.write_i8(self.lightbar[0]);
-            b.write_i8(self.lightbar[1]);
+            b.write_bytes(&lightbar(self.lightbar)?);
         }
         if !self.content_amounts.is_empty() {
             mask |= 0x10;
@@ -421,7 +426,7 @@ impl VehicleScriptDecode for VehicleUpdatePacket {
                 require(time.is_finite(), "vehicle alarm time")?;
                 v.alarm_start = Some(time);
             }
-            v.lightbar = [b.read_i8()?, b.read_i8()?];
+            v.lightbar = lightbar([b.read_u8()?, b.read_u8()?])?;
         }
         if mask & 0x10 != 0 {
             v.content_amounts = read_parts(&mut b, |r| {

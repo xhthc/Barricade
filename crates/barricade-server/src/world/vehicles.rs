@@ -8,7 +8,7 @@ use barricade_protocol::{PacketReader, PacketWriter, ProtocolError, packets::STA
 
 use super::{ContainerKey, ItemId, WorldError, WorldState, storage_codec::count};
 
-const TAG: &[u8; 4] = b"VEH5";
+const TAG: &[u8; 4] = b"VEH6";
 const LEGACY_TAG: &[u8; 4] = b"VEH4";
 const MAX_PARTS: usize = 255;
 const MAX_SEATS: usize = 64;
@@ -96,6 +96,8 @@ pub struct VehicleState {
     pub engine_running: bool,
     pub headlights: bool,
     pub horn: bool,
+    /// Flash pattern and siren tone, in stock sound-field order.
+    pub lightbar: [u8; 2],
     /// Default lock state for doors without a per-part override.
     pub locked: bool,
     pub trunk_locked: bool,
@@ -139,6 +141,7 @@ impl VehicleState {
             && self.fuel >= 0.0
             && (0.0..=1.0).contains(&self.battery)
             && self.condition <= 100
+            && self.lightbar.iter().all(|&m| m <= 3)
             && self.key_id > 0
             && (1..=MAX_SEATS).contains(&self.seats.len())
             && (1..=MAX_PARTS).contains(&usize::from(self.part_count))
@@ -189,28 +192,42 @@ fn wheel_count(def: &VehicleDef) -> usize {
 
 fn trunk_index(def: &VehicleDef) -> Option<i16> {
     def.parts.iter().enumerate().find_map(|(i, part)| {
-        (part.id != "GloveBox" && cargo_part_capacity(def, i).is_some()).then_some(i as i16)
+        (matches!(
+            part.id.as_str(),
+            "TruckBed" | "TruckBedOpen" | "TrailerTrunk"
+        ) && cargo_part_capacity(def, i).is_some())
+        .then_some(i as i16)
     })
 }
 
 /// The same script-capacity rule is used for seeding, save validation and live transfers.
-pub(super) fn cargo_part_capacity(def: &VehicleDef, i: usize) -> Option<i32> {
+pub(crate) fn cargo_part_capacity(def: &VehicleDef, i: usize) -> Option<i32> {
     let part = def.parts.get(i)?;
-    if part.container_content_type.is_some()
-        || !matches!(
-            part.id.as_str(),
-            "TruckBed" | "TruckBedOpen" | "TrailerTrunk" | "GloveBox"
-        )
-    {
+    if part.container_content_type.is_some() {
         return None;
     }
-    let capacity = part.container_capacity.unwrap_or_else(|| {
-        if part.id == "GloveBox" {
-            3
-        } else {
-            def.trunk_capacity
+    // Stock seat and glovebox templates inherit MaxCapacity from their mechanic tier.
+    let capacity = match part.id.as_str() {
+        "TruckBed" | "TruckBedOpen" | "TrailerTrunk" => def.trunk_capacity,
+        "GloveBox" => part.container_capacity.unwrap_or(match def.mechanic_type {
+            2 => 10,
+            3 => 5,
+            _ => 3,
+        }),
+        name if name
+            .strip_prefix("Seat")
+            .is_some_and(|seat| def.passenger_ids.iter().any(|id| id == seat)) =>
+        {
+            part.container_capacity.or_else(|| {
+                part.item_types
+                    .iter()
+                    .any(|name| name == "Base.NormalCarSeat")
+                    .then_some(20)
+            })?
         }
-    });
+        "TrailerAnimalFood" | "TrailerAnimalEggs" => part.container_capacity?,
+        _ => return None,
+    };
     (capacity > 0).then_some(capacity)
 }
 
@@ -239,6 +256,12 @@ impl WorldState {
         self.sandbox_f32("CarGasConsumption")
             .unwrap_or(1.0)
             .max(0.0)
+    }
+
+    pub(crate) fn siren_attracts_zombies(&self) -> bool {
+        self.sandbox()
+            .and_then(|cfg| cfg.get_bool("SirenEffectsZombies"))
+            .unwrap_or(true)
     }
 
     pub fn vehicle(&self, id: i16) -> Option<&VehicleState> {
@@ -338,6 +361,7 @@ impl WorldState {
                     || v.seats.len() != usize::from(def.seats)
                     || v.motion.wheels.len() != wheel_count(def)
                     || v.fuel > def.gas_tank_capacity
+                    || (!def.has_lightbar && v.lightbar != [0; 2])
                     || v.door_locks.keys().any(|i| {
                         def.parts
                             .get(usize::from(*i))
@@ -478,6 +502,7 @@ impl WorldState {
             engine_running: false,
             headlights: false,
             horn: false,
+            lightbar: [0; 2],
             locked: false,
             trunk_locked: false,
             door_locks: BTreeMap::new(),
@@ -572,6 +597,7 @@ impl WorldState {
                 engine_running: false,
                 headlights: false,
                 horn: false,
+                lightbar: [0; 2],
                 locked: !starter,
                 trunk_locked: !starter,
                 door_locks: BTreeMap::new(),
@@ -794,6 +820,7 @@ impl WorldState {
                 w.write_i8(condition);
                 w.write_bool(open);
             }
+            w.write_bytes(&v.lightbar);
             if w.len() > max_bytes {
                 return Err(ProtocolError::LimitExceeded {
                     kind: "vehicle snapshot",
@@ -813,7 +840,7 @@ impl WorldState {
         let invalid = || ProtocolError::InvalidField("invalid vehicle extension");
         let tag = r.read_bytes_exact(TAG.len())?;
         let legacy = tag == LEGACY_TAG;
-        if !legacy && tag != TAG {
+        if !legacy && tag != b"VEH5" && tag != TAG {
             return Err(invalid());
         }
         let n = count(r, 69, invalid())?;
@@ -905,6 +932,11 @@ impl WorldState {
                 engine_running,
                 headlights,
                 horn: false,
+                lightbar: if tag == TAG {
+                    [r.read_u8()?, r.read_u8()?]
+                } else {
+                    [0; 2]
+                },
                 locked,
                 trunk_locked,
                 door_locks,
@@ -1022,12 +1054,19 @@ mod tests {
     }
 
     #[test]
-    fn veh4_legacy_defaults_and_veh5_accessible_parts_roundtrip() {
+    fn veh4_and_veh5_default_to_silent_and_accessible_parts_roundtrip() {
         let mut world = WorldState::default();
         seed(&mut world);
         let mut w = PacketWriter::new();
         world.write_vehicles(&mut w, 65536).unwrap();
         let mut legacy = w.finish().to_vec();
+        legacy[..4].copy_from_slice(b"VEH5");
+        legacy.truncate(legacy.len() - 2);
+        let mut restored = WorldState::default();
+        restored
+            .read_vehicles(&mut PacketReader::new(&legacy), world.next_item_id)
+            .unwrap();
+        assert_eq!(restored.vehicle(0).unwrap().lightbar, [0; 2]);
         legacy[..4].copy_from_slice(b"VEH4");
         legacy.truncate(legacy.len() - 8);
         let mut restored = WorldState::default();

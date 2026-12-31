@@ -2,14 +2,17 @@
 use super::{ProtocolHandler, ServerCommand};
 use crate::{
     session::SessionManager,
-    world::{WorldState, vehicle_authority::Control},
+    world::{
+        WorldState,
+        vehicle_authority::{Control, VehicleNoise},
+    },
 };
 use barricade_core::OnlineId;
 use barricade_protocol::{PacketReader, ProtocolError};
 
 impl ProtocolHandler {
     pub(super) fn handle_vehicle_command(
-        &self,
+        &mut self,
         sessions: &SessionManager,
         world: &mut WorldState,
         actor: OnlineId,
@@ -29,10 +32,21 @@ impl ProtocolHandler {
         let Some(command) = decode_named_command(name, reader)? else {
             return Ok(Vec::new());
         };
+        let noise = match command {
+            Control::Horn(true) => Some(VehicleNoise::Horn),
+            Control::Siren(1..=3) => Some(VehicleNoise::Siren),
+            _ => None,
+        };
         let Some((id, mask)) = world.vehicle_command(actor, command) else {
             return Ok(Vec::new());
         };
-        self.sync_vehicle_control(sessions, world, id, mask)
+        let mut out = self.sync_vehicle_control(sessions, world, id, mask)?;
+        if let Some(noise) = noise
+            && let Some(v) = world.vehicle(id)
+        {
+            self.vehicle_noise(world, v.square(), noise, &mut out)?;
+        }
+        Ok(out)
     }
 }
 
@@ -48,7 +62,14 @@ fn decode_named_command(
         r.ensure_eof()?;
         return Ok(Some(Control::Start));
     }
-    if !matches!(name, b"setHeadlightsOn" | b"onHorn" | b"setTrunkLocked") {
+    if !matches!(
+        name,
+        b"setHeadlightsOn"
+            | b"onHorn"
+            | b"setTrunkLocked"
+            | b"setLightbarLightsMode"
+            | b"setLightbarSirenMode"
+    ) {
         return Ok(None); // Admin/debug and repair actions are intentionally unsupported.
     }
     if !r.read_bool()? || r.read_i32_be()? != 1 || r.read_u8()? != 0 {
@@ -59,6 +80,17 @@ fn decode_named_command(
     let control = match (name, key, value_type) {
         (b"setHeadlightsOn", b"on", 3) => Control::Lights(r.read_bool()?),
         (b"setTrunkLocked", b"locked", 3) => Control::Trunk(r.read_bool()?),
+        (b"setLightbarLightsMode" | b"setLightbarSirenMode", b"mode", 1) => {
+            let mode = r.read_f64_be()?;
+            if !(0.0..=3.0).contains(&mode) || mode.fract() != 0. {
+                return Err(invalid());
+            }
+            if name == b"setLightbarLightsMode" {
+                Control::Lightbar(mode as u8)
+            } else {
+                Control::Siren(mode as u8)
+            }
+        }
         (b"onHorn", b"state", 0) => match r.read_bytes_u16_be()? {
             b"start" => Control::Horn(true),
             b"stop" => Control::Horn(false),
@@ -121,6 +153,22 @@ mod tests {
         let name = r.read_bytes_u16_be()?;
         decode_named_command(name, r)
     }
+    #[test]
+    fn lightbar_requires_a_single_integer_mode_in_range() {
+        for n in [0., 1., 2., 3., -1., 4., 1.5, f64::NAN] {
+            let mut args = b"\x01\x00\x00\x00\x01\x00\x00\x04mode\x01".to_vec();
+            args.extend_from_slice(&n.to_be_bytes());
+            for name in [b"setLightbarLightsMode".as_slice(), b"setLightbarSirenMode"] {
+                let result = decode_named_command(name, PacketReader::new(&args));
+                if (0.0..=3.0).contains(&n) && n.fract() == 0. {
+                    assert!(result.unwrap().is_some());
+                } else {
+                    assert!(result.is_err());
+                }
+            }
+        }
+    }
+
     #[test]
     fn stock_vehicle_commands_are_bounded_and_do_not_accept_forged_target() {
         let cases: [(&[u8], Control); 5] = [

@@ -704,7 +704,7 @@ pub(crate) fn decode(payload: &[u8], version: u16) -> Result<LoadedWorld, Storag
         if next_is(&r, b"COOK") {
             world.read_cooking(&mut r)?;
         }
-        if next_is(&r, b"VEH4") || next_is(&r, b"VEH5") {
+        if next_is(&r, b"VEH4") || next_is(&r, b"VEH5") || next_is(&r, b"VEH6") {
             world.read_vehicles(&mut r, next_item_id)?;
         }
         if next_is(&r, b"ZPOP") {

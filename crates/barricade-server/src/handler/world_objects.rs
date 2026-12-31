@@ -9,7 +9,7 @@ use crate::world::{ContainerKey, ObjectKey, WorldState};
 
 impl ProtocolHandler {
     pub(super) fn handle_client_command(
-        &self,
+        &mut self,
         sessions: &SessionManager,
         world: &mut WorldState,
         actor: OnlineId,

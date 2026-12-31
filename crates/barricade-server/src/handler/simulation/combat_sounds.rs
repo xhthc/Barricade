@@ -1,4 +1,5 @@
 use super::{ProtocolError, ProtocolHandler, ServerCommand, SquareCoord, WorldState, game};
+use crate::world::vehicle_authority::VehicleNoise;
 use barricade_protocol::packets::{CharacterId, PacketEncode, WorldSoundPacket};
 use std::time::Duration;
 
@@ -58,6 +59,29 @@ impl ProtocolHandler {
         }
         session.last_world_shout_ms = Some(now);
         self.world_noise(world, packet, now, out)
+    }
+
+    pub(in crate::handler) fn vehicle_noise(
+        &mut self,
+        world: &WorldState,
+        square: SquareCoord,
+        noise: VehicleNoise,
+        out: &mut Vec<ServerCommand>,
+    ) -> Result<(), ProtocolError> {
+        let packet = match noise {
+            VehicleNoise::Horn => sound(square, CharacterId::Unknown, 150, 150),
+            VehicleNoise::Siren => WorldSoundPacket {
+                repeating: true,
+                stress_zombies: world.siren_attracts_zombies(),
+                ..sound(square, CharacterId::Unknown, 100, 60)
+            },
+        };
+        self.world_noise(
+            world,
+            packet,
+            self.started.elapsed().as_millis() as u64,
+            out,
+        )
     }
 
     pub(in crate::handler) fn window_noise(

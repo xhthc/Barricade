@@ -16,6 +16,9 @@ Other common modes:
 # Single-player quick test
 .\tools\dev\play-barricade.ps1
 
+# Mute both clients for this session
+.\tools\dev\play-barricade.ps1 -Players 2 -NoSound
+
 # Maximum speed / minimal RAM (release build) with zombies enabled
 .\tools\dev\play-barricade.ps1 -Players 2 -Release -Zombies
 
@@ -32,6 +35,12 @@ Other common modes:
 - **Connect in-game:** `JOIN -> IP: 127.0.0.1 | Port: 16261 | Username: dev1` (and `dev2` in Slot 2).
 - **Test restart persistence:** Press `Ctrl+C` in the `barricade-server` window (flushes `world.barricadedb`), then re-run `.\tools\dev\play-barricade.ps1 -Players 2` **without** `-ResetWorld` and reconnect.
 - If `<SandboxDir>\env.json` does not exist yet, `play-barricade.ps1` automatically runs `setup-clean-pz.ps1` first.
+
+### Client audio
+
+Both launchers start Slot 1 at **10/10** for effects, music, ambience, vehicle engines, and jump scares. Each launch sets only those five levels in `<SandboxDir>\client-p1\options.ini`. This overrides the quiet setup defaults (`soundVolume=2`, `musicVolume=0`) and any later changes to those levels. Voice and display preferences stay intact.
+
+Slot 2 always starts muted to avoid duplicate audio. Use `-NoSound` with `play-barricade.ps1` or `start-client.ps1 -Slot 1` to mute Slot 1 too. Muted clients use the game's `-nosound` flag for that session and skip the volume update. [This flag can also affect voice chat.](https://pzwiki.net/wiki/Startup_parameters)
 
 ## Isolation & Safety Guarantee
 
@@ -145,12 +154,12 @@ Open separate PowerShell terminals from the repository root:
 
 | Script | Purpose | Key Parameters |
 | --- | --- | --- |
-| `play-barricade.ps1` | **One-click launcher:** auto-setup sandbox, build & launch `barricade-server` in its own window, wait for UDP bind, and launch 1-2 clean clients | `-Players` (`1` or `2`), `-Port` (`16261`), `-ResetWorld`, `-Release`, `-Zombies`, `-NoVehicles`, `-AdminUsers`, `-SandboxPreset` (`Apocalypse`, `Extinction`, `Outbreak`, `Rising`, `SixMonthsLater`), `-SandboxDir`, `-LogLevel` |
+| `play-barricade.ps1` | **One-click launcher:** auto-setup sandbox, build & launch `barricade-server` in its own window, wait for UDP bind, and launch 1-2 clean clients | `-Players` (`1` or `2`), `-Port` (`16261`), `-ResetWorld`, `-Release`, `-Zombies`, `-NoVehicles`, `-NoSound`, `-AdminUsers`, `-SandboxPreset` (`Apocalypse`, `Extinction`, `Outbreak`, `Rising`, `SixMonthsLater`), `-SandboxDir`, `-LogLevel` |
 | `bench-compare.ps1` | Cold boot and steady idle RAM comparison (`barricade-server --release` vs stock Java Dedicated Server) using disposable temp directories | `-GameDir` (`PZ_GAME_DIR`), `-JavaServerDir` (`PZ_SERVER_DIR`), `-IdleSecs` (`30`), `-Port` (`16261`), `-JavaRamGb` (`4`), `-Json` |
 | `setup-clean-pz.ps1` | Detect Steam PZ installs, create isolated sandbox, sanitize client JSON if modded | `-SandboxDir`, `-GameDir`, `-ServerDir`, `-ResetWorld` |
 | `start-ref-server.ps1` | Start clean vanilla Java PZ server (`-nosteam`, localhost, zero mods) | `-SandboxDir`, `-RamGb` (default `4`) |
 | `start-proxy.ps1` | Start `barricade-proxy` relay and record `.barricadecap` files into `<SandboxDir>\captures` | `-Name`, `-SandboxDir`, `-Listen`, `-Upstream`, `-AuxListen`, `-AuxUpstream` |
-| `start-client.ps1` | Start clean windowed PZ client in Slot 1 or 2 (`-nosteam`, isolated `-cachedir`) | `-Slot` (`1` or `2`), `-SandboxDir`, `-DirectConnect` |
+| `start-client.ps1` | Start clean windowed PZ client in Slot 1 or 2 (`-nosteam`, isolated `-cachedir`) | `-Slot` (`1` or `2`), `-SandboxDir`, `-DirectConnect`, `-NoSound` |
 | `start-barricade.ps1` | Run Rust `barricade-server` with auto `--game-dir` from `env.json` | `-Bind`, `-LogLevel`, `-SandboxDir`, `-GameDir`, `-NoGameDir`, `-Zombies`, `-NoVehicles`, `-AdminUsers`, `-SandboxPreset` |
 | `inspect-latest.ps1` | Inspect the newest `.barricadecap` capture in `<SandboxDir>\captures` | `-SandboxDir`, `-Timeline`, `-Hex`, `-PacketId` |
 | `diff-captures.ps1` | Compare Reference vs Candidate `.barricadecap` captures via `barricade-proxy diff` | `Reference`, `Candidate`, `-Direction`, `-Limit`, `-Redact` |

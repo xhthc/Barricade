@@ -6,12 +6,14 @@
     SandboxDir. When setup-clean-pz.ps1 detected mod JVM injections in the Steam
     install's ProjectZomboid64.json, passes -pzexeconfig pointing to the clean
     vanilla JSON copy inside SandboxDir without touching the Steam install.
+    Slot 1 starts at full game volume. Slot 2 and -NoSound use -nosound for this launch.
 #>
 [CmdletBinding()]
 param(
     [ValidateSet(1, 2)][int]$Slot = 1,
     [string]$SandboxDir = '',
-    [string]$DirectConnect = ''
+    [string]$DirectConnect = '',
+    [switch]$NoSound
 )
 
 Set-StrictMode -Version Latest
@@ -78,6 +80,31 @@ if ($cleanConfigPath) {
 }
 $rawArgs.Add('-nosteam')
 $rawArgs.Add("-cachedir=$clientCacheDir")
+if ($NoSound -or $Slot -eq 2) {
+    $rawArgs.Add('-nosound')
+    $soundLabel = 'muted (-nosound)'
+} else {
+    # Setup seeds quiet profiles; PZ keeps those levels across launches.
+    $optionsPath = Join-Path $clientCacheDir 'options.ini'
+    $options = if (Test-Path -LiteralPath $optionsPath) {
+        [System.IO.File]::ReadAllText($optionsPath, [System.Text.UTF8Encoding]::new($false, $true))
+    } else { '' }
+    $updated = $options
+    $eol = if ($options.Contains("`r`n")) { "`r`n" } else { "`n" }
+    foreach ($key in 'soundVolume', 'musicVolume', 'ambientVolume', 'vehicleEngineVolume', 'jumpScareVolume') {
+        $pattern = "(?m)^[ \t]*$key[ \t]*=[^\r\n]*"
+        if ($updated -match $pattern) {
+            $updated = $updated -replace $pattern, "$key=10"
+        } else {
+            if ($updated -and -not $updated.EndsWith("`n")) { $updated += $eol }
+            $updated += "$key=10$eol"
+        }
+    }
+    if ($updated -cne $options) {
+        [System.IO.File]::WriteAllText($optionsPath, $updated)
+    }
+    $soundLabel = 'full game volume (10/10)'
+}
 if (-not [string]::IsNullOrWhiteSpace($DirectConnect)) {
     $rawArgs.Add('+connect')
     $rawArgs.Add($DirectConnect)
@@ -90,6 +117,7 @@ Write-Host "Launching Clean Vanilla PZ Client (Slot $Slot) | ZERO MODS" -Foregro
 Write-Host '=====================================================================' -ForegroundColor Green
 Write-Host "  Executable  : $exePath" -ForegroundColor Cyan
 Write-Host "  Cache Dir   : $clientCacheDir" -ForegroundColor Cyan
+Write-Host "  Sound       : $soundLabel" -ForegroundColor Cyan
 if ($cleanConfigPath) {
     Write-Host "  Clean JSON  : $cleanConfigPath (via -pzexeconfig; mod agents bypassed)" -ForegroundColor Cyan
 } else {

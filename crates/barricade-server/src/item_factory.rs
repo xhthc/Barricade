@@ -661,6 +661,7 @@ module Base {
             cyclic_rate_multiplier: stats.cyclic_rate_multiplier,
             min_sight_range: stats.min_sight_range,
             max_sight_range: stats.max_sight_range,
+            part_capacity: None,
             capacity: stats.capacity,
             weight_reduction: stats.weight_reduction,
             contents: Vec::new(),

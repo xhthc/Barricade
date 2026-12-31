@@ -6,6 +6,7 @@
     writes a clean barricade.toml under <SandboxDir>\barricade-world, optionally wipes world.barricadedb* when
     -ResetWorld is passed, builds barricade-server, starts it in a dedicated visible PowerShell window,
     waits up to 15s for the UDP socket to bind, and launches 1 or 2 clean vanilla PZ clients.
+    Slot 1 starts at full game volume. Slot 2 is muted. Pass -NoSound to mute both.
     Never modifies %USERPROFILE%\Zomboid or your Steam ProjectZomboid installation.
 #>
 [CmdletBinding()]
@@ -16,6 +17,7 @@ param(
     [switch]$Release,
     [switch]$Zombies,
     [switch]$NoVehicles,
+    [switch]$NoSound,
     [string]$AdminUsers = '',
     [string]$SandboxPreset = '',
     [string]$SandboxDir = '',
@@ -252,7 +254,7 @@ Write-Host "barricade-server is listening on UDP $bindAddr (window PID $($server
 
 $startClientScript = Join-Path $PSScriptRoot 'start-client.ps1'
 for ($slot = 1; $slot -le $Players; $slot++) {
-    & $startClientScript -Slot $slot -SandboxDir $resolvedSandbox
+    & $startClientScript -Slot $slot -SandboxDir $resolvedSandbox -NoSound:$NoSound
     if ($slot -lt $Players) {
         Start-Sleep -Seconds 1
     }
@@ -262,6 +264,7 @@ $userHint = if ($Players -eq 2) { 'dev1 (Slot 1) and dev2 (Slot 2)' } else { 'de
 $rerunRelease = if ($Release) { ' -Release' } else { '' }
 $rerunZombies = if ($Zombies) { ' -Zombies' } else { '' }
 $rerunNoVehicles = if ($NoVehicles) { ' -NoVehicles' } else { '' }
+$rerunNoSound = if ($NoSound) { ' -NoSound' } else { '' }
 $rerunAdminUsers = if (-not [string]::IsNullOrWhiteSpace($trimmedAdminUsers)) {
     if ($trimmedAdminUsers -match '\s') { " -AdminUsers '$(Escape-PsSingleQuoted $trimmedAdminUsers)'" } else { " -AdminUsers $trimmedAdminUsers" }
 } else { '' }
@@ -270,7 +273,7 @@ $rerunPreset = if (-not [string]::IsNullOrWhiteSpace($trimmedSandboxPreset)) {
 } else { '' }
 $rerunPlayers = if ($Players -eq 2) { ' -Players 2' } else { '' }
 $rerunPort = if ($Port -ne 16261) { " -Port $Port" } else { '' }
-$rerunCmd = ".\tools\dev\play-barricade.ps1$rerunPlayers$rerunPort$rerunRelease$rerunZombies$rerunNoVehicles$rerunAdminUsers$rerunPreset"
+$rerunCmd = ".\tools\dev\play-barricade.ps1$rerunPlayers$rerunPort$rerunRelease$rerunZombies$rerunNoVehicles$rerunNoSound$rerunAdminUsers$rerunPreset"
 
 Write-Host ''
 Write-Host '=====================================================================' -ForegroundColor Green
@@ -291,6 +294,6 @@ Write-Host '       Нажмите Ctrl+C в окне barricade-server, чтоб�
 Write-Host "    3) Re-run: $rerunCmd (WITHOUT -ResetWorld) and reconnect!"
 Write-Host "       Запустите снова: $rerunCmd (БЕЗ -ResetWorld) и подключитесь заново!"
 Write-Host ''
-Write-Host "  Fresh world / Новый мир : .\tools\dev\play-barricade.ps1$rerunPlayers$rerunPort$rerunRelease$rerunZombies$rerunNoVehicles$rerunAdminUsers$rerunPreset -ResetWorld"
-Write-Host "  Fast release / Релиз    : .\tools\dev\play-barricade.ps1$rerunPlayers$rerunPort$rerunZombies$rerunNoVehicles$rerunAdminUsers$rerunPreset -Release"
+Write-Host "  Fresh world / Новый мир : $rerunCmd -ResetWorld"
+Write-Host "  Fast release / Релиз    : .\tools\dev\play-barricade.ps1$rerunPlayers$rerunPort$rerunZombies$rerunNoVehicles$rerunNoSound$rerunAdminUsers$rerunPreset -Release"
 Write-Host '=====================================================================' -ForegroundColor Green

@@ -232,6 +232,32 @@ fn moving_save_clamps_tile_edges_but_not_physics_or_online_ids() {
 }
 
 #[test]
+fn fuel_delta_carries_absolute_litres_in_the_part_mod_data_table() {
+    let f = VehicleUpdatePacket::encode_changes(
+        1,
+        [0.; 3],
+        vec![VehicleChange::Content {
+            index: 7,
+            amount: 2.,
+        }],
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(&f.payload[14..], b"\x00\x10\x00\x24\x01\x00\x20\x07\x00\x1d\x00\x00\x00\x01\x00\x00\x0dcontentAmount\x01\x40\0\0\0\0\0\0\0\xff\xff");
+}
+
+#[test]
+fn siren_and_lights_share_the_horn_field_and_require_valid_modes() {
+    let mut v = VehicleUpdatePacket::new(1, [0.; 3]);
+    v.horn = Some(true);
+    v.lightbar = [3, 2];
+    let mut bytes = v.encode().unwrap().payload.to_vec();
+    assert_eq!(&bytes[14..], &[4, 0, 0, 3, 4, 3, 2, 255]);
+    bytes[20] = 4;
+    assert!(VehicleUpdatePacket::decode(&bytes, 2).is_err());
+}
+
+#[test]
 fn deltas_keep_native_field_order_and_validate_nested_frames() {
     let mut v = VehicleUpdatePacket::new(0x0123, [100., 200., 0.33]);
     v.engine = Some((7, 90, 100, 4000));

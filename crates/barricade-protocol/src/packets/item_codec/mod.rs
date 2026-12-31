@@ -239,6 +239,8 @@ pub struct ItemWireSpec {
     pub min_sight_range: f32,
     pub max_sight_range: f32,
     // Container fields
+    /// Installed vehicle item: current contents and nominal maximum, independent of bag capacity.
+    pub part_capacity: Option<(f32, i32)>,
     pub capacity: i32,
     pub weight_reduction: i32,
     /// Unstacked child blobs serialized with the same world dictionary.
@@ -333,6 +335,7 @@ impl Default for ItemWireSpec {
             cyclic_rate_multiplier: 0.0,
             min_sight_range: 2.0,
             max_sight_range: 6.0,
+            part_capacity: None,
             capacity: 0,
             weight_reduction: 0,
             contents: Vec::new(),
@@ -448,6 +451,14 @@ pub fn encode_inventory_item(spec: &ItemWireSpec) -> Result<Vec<u8>, ProtocolErr
     }
 
     let mut bh2 = MANDATORY_ITEM_BH2;
+    if let Some((amount, max)) = spec.part_capacity {
+        require(
+            max > 0 && (0.0..=max as f32).contains(&amount),
+            "vehicle item capacity",
+        )?;
+        bh1 |= 0x20;
+        bh2 |= 0x0020_0000;
+    }
     if color.is_some_and(|rgba| rgba[..3] != [255; 3]) {
         bh2 |= 0x800;
     }
@@ -479,6 +490,9 @@ pub fn encode_inventory_item(spec: &ItemWireSpec) -> Result<Vec<u8>, ProtocolErr
     {
         w.write_bytes(&rgba);
     }
+    if let Some((amount, _)) = spec.part_capacity {
+        w.write_f32_be(amount);
+    }
     w.write_u32_be(bh2);
     if bh2 & 0x800 != 0
         && let Some(rgba) = color
@@ -487,6 +501,9 @@ pub fn encode_inventory_item(spec: &ItemWireSpec) -> Result<Vec<u8>, ProtocolErr
     }
     if spec.current_ammo != 0 {
         w.write_i32_be(spec.current_ammo);
+    }
+    if let Some((_, max)) = spec.part_capacity {
+        w.write_i32_be(max);
     }
     if let Some(index) = spec.model_index {
         w.write_i32_be(index);

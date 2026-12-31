@@ -8,6 +8,7 @@ pub struct VehicleRunningWire {
     pub engine_power: i32,
     pub headlights: bool,
     pub horn: bool,
+    pub lightbar: [u8; 2],
     pub hotwired: bool,
     pub keys_in_ignition: bool,
     pub ignition_key: Option<Vec<u8>>,
@@ -33,7 +34,7 @@ pub struct VehicleSave253 {
     key_spawned: i8,
     created: bool,
     reverse: bool,
-    lightbar: [i8; 2],
+    pub lightbar: [u8; 2],
     key_on_door: bool,
     hotwire_broken: bool,
     rust: f32,
@@ -67,6 +68,7 @@ impl VehicleSave253 {
             engine_power: controls.engine_power,
             headlights: controls.headlights,
             horn: controls.horn,
+            lightbar: controls.lightbar,
             hotwired: controls.hotwired,
             keys_in_ignition: controls.keys_in_ignition,
             key: controls.ignition_key,
@@ -156,9 +158,7 @@ impl VehicleSave253 {
         for b in [self.headlights, self.created, self.horn, self.reverse] {
             w.write_bool(b);
         }
-        for b in self.lightbar {
-            w.write_i8(b);
-        }
+        w.write_bytes(&lightbar(self.lightbar)?);
         put_count(w, self.parts.len(), MAX_PARTS, "vehicle parts")?;
         for part in &self.parts {
             part.write(w)?;
@@ -242,7 +242,7 @@ impl VehicleSave253 {
         v.created = r.read_bool()?;
         v.horn = r.read_bool()?;
         v.reverse = r.read_bool()?;
-        v.lightbar = [r.read_i8()?, r.read_i8()?];
+        v.lightbar = lightbar([r.read_u8()?, r.read_u8()?])?;
         let n = count16(r, MAX_PARTS, "vehicle parts")?;
         for _ in 0..n {
             v.parts.push(VehiclePartWire::read(r, src)?);

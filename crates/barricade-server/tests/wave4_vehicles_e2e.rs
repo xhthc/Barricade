@@ -251,6 +251,82 @@ async fn race(
 }
 
 #[tokio::test]
+async fn driver_signals_reach_observers_and_only_lightbar_survives_restart() {
+    let police = || {
+        let mut cfg = fixture();
+        let script = cfg.vehicle_script.as_mut().unwrap();
+        *script = script.replace("part Engine {}", "part Engine {} part lightbar {}");
+        cfg
+    };
+    let server = udp::TestServer::start(police()).await;
+    let (mut driver, _) = wave::join(&server, false, "driver").await;
+    let (mut watcher, _) = wave::join(&server, false, "watcher").await;
+    let id = discover(&mut driver, PARK, SEATS).await.vehicle_id;
+    on_foot(&mut driver, PARK).await;
+    enter(&mut driver, id).await;
+    wave::frame(&mut watcher, VEHICLE_ENTER).await;
+    for (command, arg, horn, modes) in [
+        ("onHorn", "start", true, [0, 0]),
+        ("setLightbarLightsMode", "3", true, [3, 0]),
+        ("onHorn", "stop", false, [3, 0]),
+        ("setLightbarSirenMode", "2", false, [3, 2]),
+    ] {
+        let mut w = barricade_protocol::PacketWriter::new();
+        w.write_u8(0);
+        w.write_pz_string_i16("vehicle").unwrap();
+        w.write_pz_string_i16(command).unwrap();
+        w.write_bytes(&[1, 0, 0, 0, 1, 0]);
+        if command == "onHorn" {
+            w.write_pz_string_i16("state").unwrap();
+            w.write_u8(0);
+            w.write_pz_string_i16(arg).unwrap();
+        } else {
+            w.write_pz_string_i16("mode").unwrap();
+            w.write_u8(1);
+            w.write_f64_be(arg.parse().unwrap());
+        }
+        send(
+            &mut driver,
+            barricade_protocol::GamePacketFrame {
+                id: CLIENT_COMMAND,
+                payload: w.finish(),
+            },
+        )
+        .await;
+        let update = until_update(&mut watcher, id, |v| {
+            v.horn == Some(horn) && v.lightbar == modes
+        })
+        .await;
+        assert_eq!(update.lightbar, modes);
+        if arg == "start" || arg == "2" {
+            let f = wave::frame(&mut watcher, WORLD_SOUND).await;
+            let sound = WorldSoundPacket::decode(&f.payload).unwrap();
+            assert_eq!(sound.square, PARK);
+            assert!(sound.stress_zombies);
+            assert_eq!(
+                (sound.radius, sound.volume, sound.repeating),
+                if horn {
+                    (150, 150, false)
+                } else {
+                    (100, 60, true)
+                }
+            );
+        }
+    }
+    let full = snapshot(&mut driver, id, SEATS).await;
+    assert_eq!(full.save.lightbar, [3, 2]);
+    let (_, dir) = server.shutdown_and_save().await;
+    let restart = udp::TestServer::start_in(police(), dir).await;
+    let (mut c, _) = wave::join(&restart, false, "returning").await;
+    let saved = discover(&mut c, PARK, SEATS).await.save;
+    assert_eq!(saved.lightbar, [3, 2]);
+    assert!(!saved.horn);
+    let f = wave::frame(&mut c, WORLD_SOUND).await;
+    assert!(WorldSoundPacket::decode(&f.payload).unwrap().repeating);
+    restart.stop().await;
+}
+
+#[tokio::test]
 async fn driver_crosses_a_chunk_and_two_clients_race_for_persistent_cargo() {
     let server = udp::TestServer::start(fixture()).await;
     let (mut a, aid) = wave::join(&server, false, "alice").await;
@@ -548,6 +624,37 @@ async fn move_checked(
     assert!(
         matches!(response(c).await,ItemTransactionPacket::Done{transfer,..} if transfer.transaction_id==tx)
     );
+}
+
+#[tokio::test]
+async fn seat_cargo_moves_through_the_authoritative_part_container() {
+    let (dir, items) = wave::seed(&["Base.Bandage"]);
+    let mut cfg = fixture();
+    let script = cfg.vehicle_script.as_mut().unwrap();
+    *script = script.replace(
+        "part SeatFrontRight {}",
+        "part SeatFrontRight { container { capacity = 20, } }",
+    );
+    let server = udp::TestServer::start_in(cfg, dir).await;
+    let (mut driver, player) = wave::join(&server, false, wave::NAME).await;
+    let car = discover(&mut driver, PARK, SEATS).await;
+    assert_eq!(
+        part(&car, "SeatFrontRight")
+            .1
+            .container
+            .as_ref()
+            .map(|c| c.capacity),
+        Some(20)
+    );
+    on_foot(&mut driver, PARK).await;
+    enter(&mut driver, car.vehicle_id).await;
+    let seat = container(&car, "SeatFrontRight");
+    let inventory = ContainerId::PlayerInventory(player);
+    move_checked(&mut driver, 1, &inventory, &seat, items[0]).await;
+    let loaded = snapshot(&mut driver, car.vehicle_id, SEATS).await;
+    assert_eq!(cargo_ids(&loaded, "SeatFrontRight"), items);
+    move_checked(&mut driver, 2, &seat, &inventory, items[0]).await;
+    server.stop().await;
 }
 
 #[tokio::test]

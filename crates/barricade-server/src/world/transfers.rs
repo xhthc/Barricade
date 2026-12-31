@@ -49,10 +49,16 @@ impl WorldState {
         if !self.vehicles_enabled() || square != vehicle.square() {
             return None;
         }
-        super::vehicles::cargo_part_capacity(
-            self.vehicle_def(vehicle_id)?,
-            usize::try_from(part_index).ok()?,
-        )
+        let def = self.vehicle_def(vehicle_id)?;
+        let index = usize::try_from(part_index).ok()?;
+        let capacity = super::vehicles::cargo_part_capacity(def, index)?;
+        let part = def.parts.get(index)?;
+        if matches!(part.id.as_str(), "TruckBed" | "TruckBedOpen") && !part.item_types.is_empty() {
+            // VehiclePart.getNumberByCondition rounds to hundredths before truncating.
+            let factor = 0.2 + 0.008 * f32::from(vehicle.condition);
+            return Some((((capacity as f32 * factor).max(5.) * 100.).round() / 100.) as i32);
+        }
+        Some(capacity)
     }
 
     pub(super) fn live_vehicle_part_known(&self, key: ContainerKey) -> Option<bool> {
@@ -88,10 +94,12 @@ impl WorldState {
             return false;
         };
         let seat = self.vehicle_seat(actor);
+        let passenger = part.id.strip_prefix("Seat");
         // The front occupants can reach their own glovebox; an unlocked reachable exterior
         // access point is the headless subset of the native open-door/part-area test.
         if let Some((id, seat)) = seat {
-            return id == vehicle_id && seat <= 1 && part.id == "GloveBox";
+            return id == vehicle_id
+                && (passenger.is_some() || (seat <= 1 && part.id == "GloveBox"));
         }
         if vehicle.motion.speed_kmh.abs() > 1.0 {
             return false;
@@ -103,9 +111,11 @@ impl WorldState {
         }
         match part.id.as_str() {
             "GloveBox" => self.vehicle_door_locked(vehicle_id, "DoorFrontRight") == Some(false),
-            "TruckBedOpen" | "TrailerTrunk" => true,
+            "TruckBedOpen" | "TrailerTrunk" | "TrailerAnimalFood" | "TrailerAnimalEggs" => true,
             "TruckBed" => !vehicle.trunk_locked,
-            _ => false,
+            _ => passenger.is_some_and(|name| {
+                self.vehicle_door_open(vehicle_id, &format!("Door{name}")) == Some(true)
+            }),
         }
     }
 

@@ -44,6 +44,11 @@ fn vehicle_id(v: i16) -> VResult<i16> {
     Ok(v)
 }
 
+fn lightbar(modes: [u8; 2]) -> VResult<[u8; 2]> {
+    require(modes.iter().all(|&m| m <= 3), "vehicle lightbar mode")?;
+    Ok(modes)
+}
+
 fn finite(v: f32) -> VResult<f32> {
     require(v.is_finite(), "vehicle float")?;
     Ok(v)

@@ -18,12 +18,19 @@ pub(crate) const HORN: u16 = 0x0400;
 pub(crate) const PROPERTIES: u16 = 0x1000;
 pub(crate) const AUTHORITY: u16 = 0x2000;
 
+pub(crate) enum VehicleNoise {
+    Horn,
+    Siren,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Control {
     Start,
     Stop,
     Lights(bool),
     Horn(bool),
+    Lightbar(u8),
+    Siren(u8),
     AllDoors(bool),
     Door { part: String, locked: bool },
     Trunk(bool),
@@ -163,14 +170,22 @@ impl WorldState {
                     && (v.keys_in_ignition || v.hotwired || self.vehicle_easy_use())
             }
             Control::Stop => driver && v.engine_running,
-            Control::Lights(on) | Control::Horn(on) => driver && (!on || v.battery > 0.0),
+            Control::Lights(on) => driver && (!on || v.battery > 0.0),
+            Control::Horn(on) => driver && v.horn != *on && (!on || v.battery > 0.0),
+            Control::Lightbar(mode) | Control::Siren(mode) => {
+                let index = usize::from(matches!(control, Control::Siren(_)));
+                driver
+                    && *mode <= 3
+                    && v.lightbar[index] != *mode
+                    && (*mode == 0 || (v.battery > 0.0 && v.condition > 0))
+                    && self.vehicle_def(id).is_some_and(|d| d.has_lightbar)
+            }
             Control::AllDoors(_) | Control::Trunk(_) => inside,
             Control::DoorOpen { part, open } => {
                 let accessible = inside || (seat.is_none() && self.vehicle_near(actor, v));
+                // A repeated request repairs stale client state with the same door delta.
                 accessible
-                    && self
-                        .vehicle_door_open(id, part)
-                        .is_some_and(|old| old != *open)
+                    && self.vehicle_door_index(id, part).is_some()
                     && (!*open
                         || inside
                         || !self.vehicle_door_locked(id, part).unwrap_or(true)
@@ -350,6 +365,14 @@ impl WorldState {
                 v.horn = *on;
                 HORN
             }
+            Control::Lightbar(mode) => {
+                v.lightbar[0] = *mode;
+                HORN
+            }
+            Control::Siren(mode) => {
+                v.lightbar[1] = *mode;
+                HORN
+            }
             Control::AllDoors(locked) => {
                 v.locked = *locked;
                 v.door_locks.clear();
@@ -424,7 +447,7 @@ impl WorldState {
         let consumption = self.vehicle_gas_consumption();
         let ids: Vec<_> = self
             .vehicles()
-            .filter(|v| v.engine_running || v.headlights || v.horn)
+            .filter(|v| v.engine_running || v.headlights || v.horn || v.lightbar != [0; 2])
             .map(|v| v.id)
             .collect();
         let mut changes = Vec::new();
@@ -451,6 +474,9 @@ impl WorldState {
                         settle(v);
                         mask |= ENGINE | AUTHORITY | POSITION;
                     }
+                } else if v.lightbar != [0; 2] {
+                    let active = v.lightbar.iter().filter(|&&m| m != 0).count() as f32;
+                    v.battery = (v.battery - active * 0.000025 * game_minutes).max(0.0);
                 }
                 if v.headlights {
                     v.battery = (v.battery - lights * 0.000025 * game_minutes).max(0.0);
@@ -459,8 +485,9 @@ impl WorldState {
                         mask |= LIGHTS;
                     }
                 }
-                if v.horn && v.battery <= 0.0 {
+                if (v.horn || v.lightbar != [0; 2]) && v.battery <= 0.0 {
                     v.horn = false;
+                    v.lightbar = [0; 2];
                     mask |= HORN;
                 }
                 if v.fuel != before_fuel {
@@ -576,6 +603,7 @@ module Base {
         assert_eq!(action.0, 0);
         assert_eq!(w.apply_vehicle_action(ALICE, &action.1), Some((0, DOORS)));
         assert_eq!(w.vehicle_door_open(0, "DoorFrontLeft"), Some(true));
+        assert_eq!(w.apply_vehicle_action(ALICE, &action.1), Some((0, DOORS)));
         assert!(w.set_vehicle_seat(ALICE, 0, None, Some(0)));
         let (_, action) = w.plan_vehicle_action(ALICE, &door(false)).unwrap();
         assert_eq!(w.apply_vehicle_action(ALICE, &action), Some((0, DOORS)));
@@ -592,6 +620,7 @@ module Base {
         assert!(w.apply_vehicle_action(ALICE, &lock).is_some());
         assert!(w.set_vehicle_seat(ALICE, 0, Some(0), None));
         assert!(!w.set_vehicle_seat(BOB, 0, None, Some(0)));
+        assert!(w.plan_vehicle_action(BOB, &door(true)).is_none());
         let (_, smash) = w
             .plan_vehicle_action(
                 BOB,
@@ -631,6 +660,9 @@ module Base {
         assert!(!w.set_vehicle_seat(ALICE, 0, Some(0), Some(1)));
         assert!(!w.set_vehicle_seat(BOB, 0, Some(0), None));
         assert!(w.vehicle_command(BOB, Control::Start).is_none());
+        assert!(w.vehicle_command(BOB, Control::Horn(true)).is_none());
+        assert!(w.vehicle_command(ALICE, Control::Siren(1)).is_none());
+        assert!(w.vehicle_command(ALICE, Control::Lightbar(2)).is_none());
         assert_eq!(
             w.vehicle_command(ALICE, Control::Start),
             Some((0, ENGINE | BATTERY | PROPERTIES | AUTHORITY))

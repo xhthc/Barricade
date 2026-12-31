@@ -310,6 +310,94 @@ async fn expect_door_delta(
 
 #[tokio::test]
 #[ignore = "requires installed Build 42.23.0: PZ_GAME_DIR"]
+async fn sheriff_spawn_has_stock_cargo_fuel_and_working_doors() {
+    let server = udp::TestServer::start(ServerConfig {
+        game_dir: Some(wave::game()),
+        auth_mode: AuthMode::AutoCreate,
+        admin_users: vec!["dev1".to_owned()],
+        ..Default::default()
+    })
+    .await;
+    let (mut driver, aid) = admin_join(&server, true).await;
+    let (mut observer, _) = wave::join(&server, true, "witness").await;
+    let script = "Base.CarLightsBulletinSheriff";
+    slash(&mut driver, &format!("/addvehicle {script} dev1")).await;
+    let car = tokio::time::timeout(udp::DEADLINE, async {
+        loop {
+            let f = wave::frame(&mut observer, VEHICLE_FULL_UPDATE).await;
+            if let Ok(v) = VehicleFullUpdatePacket::decode(&f.payload, 4)
+                && v.save.script == script
+            {
+                break v;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let id = car.vehicle_id;
+    for (name, max) in [
+        ("GasTank", 49),
+        ("TruckBed", 55),
+        ("GloveBox", 5),
+        ("SeatFrontLeft", 20),
+        ("SeatFrontRight", 20),
+        ("SeatRearLeft", 20),
+        ("SeatRearRight", 20),
+    ] {
+        let p = part(&car, name).1;
+        let item = p.installed.as_ref().unwrap();
+        assert_eq!(
+            item[7], 0x64,
+            "{name} condition, itemCapacity and extended header"
+        );
+        let amount = f32::from_be_bytes(item[9..13].try_into().unwrap());
+        assert_eq!(&item[13..17], &0x0220_0000u32.to_be_bytes());
+        assert_eq!(
+            i32::from_be_bytes(item[17..21].try_into().unwrap()),
+            max,
+            "{name}"
+        );
+        if name == "GasTank" {
+            assert_eq!(amount, fuel(&car));
+            assert!((amount - 34.3).abs() < 0.001);
+            assert!(p.container.is_none());
+        } else {
+            assert_eq!(amount, 0.);
+            let effective = if name == "TruckBed" { 52 } else { max };
+            assert_eq!(p.container.as_ref().unwrap().capacity, effective, "{name}");
+        }
+    }
+    on_foot(&mut driver, tile(car.interp.pose.position)).await;
+    let index = part(&car, "DoorFrontRight").0;
+    for (tx, open) in [(1, true), (2, true), (3, false), (4, false)] {
+        let (_, events) = wave::run_action(
+            &mut driver,
+            tx,
+            TimedAction::Vehicle {
+                character_id: aid,
+                action: VehicleTimedAction::DoorOpen {
+                    vehicle_id: id,
+                    part: "DoorFrontRight".into(),
+                    open,
+                },
+            },
+        )
+        .await;
+        assert!(events.iter().filter(|f| f.id == VEHICLE_UPDATE).any(|f| {
+            VehicleUpdatePacket::decode(&f.payload, 4).is_ok_and(|v| {
+                v.vehicle_id == id
+                    && v.doors.iter().any(|(i, d)| {
+                        i16::from(*i) == index && d.open == open && !d.locked && !d.broken_lock
+                    })
+            })
+        }));
+        expect_door_delta(&mut observer, id, 4, index, open).await;
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires installed Build 42.23.0: PZ_GAME_DIR"]
 async fn native_car_door_open_close_and_smash_locked_glass_enable_entry() {
     let root = wave::game();
     let catalog = barricade_formats::VehicleCatalog::load_from_game_dir(&root).unwrap();

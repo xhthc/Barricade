@@ -1,7 +1,9 @@
 //! World clock, utility actions and infection ticks run on the game thread.
 use super::{ProtocolHandler, ServerCommand, can_access, game, within_reach};
 use crate::session::{SessionManager, SessionState};
-use crate::world::{ContainerKey, ItemId, ObjectKey, WorldState, life::Generator};
+use crate::world::{
+    ContainerKey, ItemId, ObjectKey, WorldState, life::Generator, vehicle_authority::VehicleNoise,
+};
 use MaintenanceKind as K;
 use barricade_core::OnlineId;
 use barricade_protocol::{ProtocolError, packets::*};
@@ -177,6 +179,14 @@ impl ProtocolHandler {
             match self.sync_vehicle_control(sessions, world, id, mask) {
                 Ok(updates) => out.extend(updates),
                 Err(err) => tracing::warn!(%err, "vehicle resource sync"),
+            }
+        }
+        for v in world
+            .vehicles()
+            .filter(|v| v.lightbar[1] != 0 && v.battery > 0.0 && world.vehicles_enabled())
+        {
+            if let Err(err) = self.vehicle_noise(world, v.square(), VehicleNoise::Siren, out) {
+                tracing::warn!(%err, "siren sound");
             }
         }
         let clock = world.clock_packet().encode();

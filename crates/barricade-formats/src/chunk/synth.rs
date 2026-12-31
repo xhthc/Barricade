@@ -85,8 +85,8 @@ pub(super) enum SerializedObjectKind {
     LightSwitch {
         light_room: bool,
         room_id: i64,
-        can_be_modified: bool,
-        rgb: [f32; 3],
+        activated: bool,
+        bulb_rgb: Option<[u8; 3]>,
     },
     Tree {
         logs: u8,
@@ -384,32 +384,27 @@ pub(super) fn build_chunk_columns(
                 } else if def.is_stove {
                     SerializedObjectKind::Stove
                 } else if def.is_light_switch {
-                    let room_idx =
-                        room_index_for_square(header, tiles, sq.local_x, sq.local_y, sq.z);
-                    if let Some([r, g, b]) = def.light_rgb {
+                    if let Some(rgb) = def.light_rgb {
+                        // shortcut: restrict fixed lamps to verified sheets until tiles expose IsMoveAble.
+                        let streetlamp = def.is_streetlight
+                            && matches!(
+                                name.rsplit_once('_'),
+                                Some(("lighting_outdoor_01" | "appliances_com_01", _))
+                            );
                         SerializedObjectKind::LightSwitch {
                             light_room: false,
                             room_id: -1,
-                            can_be_modified: true,
-                            rgb: [
-                                f32::from(r) / 255.0,
-                                f32::from(g) / 255.0,
-                                f32::from(b) / 255.0,
-                            ],
-                        }
-                    } else if let Some(idx) = room_idx {
-                        SerializedObjectKind::LightSwitch {
-                            light_room: true,
-                            room_id: make_room_id(cell, idx),
-                            can_be_modified: false,
-                            rgb: [0.9, 0.8, 0.7],
+                            activated: streetlamp, // The client checks night and grid power.
+                            bulb_rgb: (!streetlamp).then_some(rgb),
                         }
                     } else {
+                        let room_idx =
+                            room_index_for_square(header, tiles, sq.local_x, sq.local_y, sq.z);
                         SerializedObjectKind::LightSwitch {
-                            light_room: false,
-                            room_id: -1,
-                            can_be_modified: false,
-                            rgb: [0.9, 0.8, 0.7],
+                            light_room: room_idx.is_some(),
+                            room_id: room_idx.map_or(-1, |idx| make_room_id(cell, idx)),
+                            activated: false,
+                            bulb_rgb: None,
                         }
                     }
                 } else if let Some(logs) = def.tree_logs {
@@ -884,17 +879,17 @@ fn write_iso_object_v253(
         SerializedObjectKind::LightSwitch {
             light_room,
             room_id,
-            can_be_modified,
-            rgb,
+            activated,
+            bulb_rgb,
         } => {
             // Exact Build 42.23.0 IsoLightSwitch tail (03-world-chunks-objects.md §3):
             // B lightRoom, i64 roomId, B activated, B canBeModified, [optional bulb/battery/RGB],
             // always i64 lastMinuteStamp, i32 bulbBurnMinutes.
             raw.push(u8::from(light_room));
             raw.extend_from_slice(&room_id.to_be_bytes());
-            raw.push(0x00); // activated = false
-            raw.push(u8::from(can_be_modified));
-            if can_be_modified {
+            raw.push(u8::from(activated));
+            raw.push(u8::from(bulb_rgb.is_some())); // canBeModified
+            if let Some(rgb) = bulb_rgb {
                 raw.push(0x00); // useBattery = false
                 raw.push(0x00); // hasBattery = false
                 raw.push(0x01); // hasBulb = true
@@ -904,7 +899,7 @@ fn write_iso_object_v253(
                 raw.extend_from_slice(&0.0f32.to_be_bytes()); // power
                 raw.extend_from_slice(&0.00025f32.to_be_bytes()); // delta
                 for ch in rgb {
-                    raw.extend_from_slice(&ch.to_be_bytes());
+                    raw.extend_from_slice(&(f32::from(ch) / 255.0).to_be_bytes());
                 }
             }
             raw.extend_from_slice(&(-1i64).to_be_bytes()); // lastMinuteStamp

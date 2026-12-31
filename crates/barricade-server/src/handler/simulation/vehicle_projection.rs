@@ -1,6 +1,6 @@
 use super::{DispatchError, ProtocolHandler, ServerCommand, game};
 use crate::session::SessionManager;
-use crate::world::vehicles::VehicleState;
+use crate::world::vehicles::{VehicleState, cargo_part_capacity};
 use crate::world::{ContainerKey, WorldState};
 use barricade_core::{ChunkCoord, OnlineId, PeerId};
 use barricade_formats::{VehicleDef, VehiclePartDef};
@@ -89,10 +89,8 @@ impl ProtocolHandler {
         def: &VehicleDef,
         v: &VehicleState,
         index: usize,
-    ) -> Result<Option<(String, Vec<u8>)>, ProtocolError> {
-        let Some(id) = v.part_item_id(index).and_then(|id| i32::try_from(id).ok()) else {
-            return Ok(None);
-        };
+    ) -> Option<ItemWireSpec> {
+        let id = i32::try_from(v.part_item_id(index)?).ok()?;
         let target_capacity = if part.id == "GasTank" {
             Some(def.gas_tank_capacity)
         } else if matches!(
@@ -103,14 +101,7 @@ impl ProtocolHandler {
         } else {
             part.container_capacity.map(|n| n as f32)
         };
-        // The three seeded stock script families declare mechanicType 1/2/2.
-        // Prefer that exact suffixed item; unsuffixed (specificItem=false) items
-        // such as Base.LightBulb remain valid dictionary entries.
-        let family = if matches!(v.script.as_str(), "Base.PickUpVan" | "Base.StepVan") {
-            2
-        } else {
-            1
-        };
+        let family = def.mechanic_type;
         let mut candidates = Vec::new();
         for name in &part.item_types {
             candidates.push(format!("{name}{family}"));
@@ -131,20 +122,14 @@ impl ProtocolHandler {
                     target_capacity.map_or(0.0, |target| (cap - target).abs())
                 };
                 score(a).total_cmp(&score(b))
-            });
-        let Some(chosen) = chosen else {
-            return Ok(None);
-        };
-        let Some(mut spec) = self
+            })?;
+        let mut spec = self
             .items
-            .build_wire_spec(&chosen, id, u16::from(v.condition))
-        else {
-            return Ok(None);
-        };
+            .build_wire_spec(&chosen, id, u16::from(v.condition))?;
         if part.id == "Battery" && spec.use_delta > 0.0 {
             spec.remaining_uses = Some((v.battery.clamp(0.0, 1.0) / spec.use_delta).round() as i32);
         }
-        Ok(Some((chosen, encode_inventory_item(&spec)?)))
+        Some(spec)
     }
 
     fn vehicle_part(
@@ -156,14 +141,15 @@ impl ProtocolHandler {
         index: usize,
     ) -> Result<VehiclePartWire, ProtocolError> {
         let window = world.vehicle_window(v.id, &part.id);
-        let installed = if window.is_some_and(|(condition, _)| condition == 0) {
+        let mut installed = if window.is_some_and(|(condition, _)| condition == 0) {
             None
         } else {
-            self.installed_vehicle_item(part, def, v, index)?
+            self.installed_vehicle_item(part, def, v, index)
         };
         let item = installed
             .as_ref()
-            .and_then(|(name, _)| self.items.catalog().get(name));
+            .and_then(|spec| spec.full_type.as_deref())
+            .and_then(|name| self.items.catalog().get(name));
         let installed_cap = item
             .and_then(|i| i.property("MaxCapacity"))
             .and_then(|p| p.parse::<i32>().ok());
@@ -184,16 +170,18 @@ impl ProtocolHandler {
             vehicle_id: v.id,
             part_index: index as i16,
         };
-        let content_amount = if part.id == "GasTank" {
-            Some(f64::from(v.fuel))
-        } else if part.id.starts_with("Tire")
-            && part.container_content_type.as_deref() == Some("Air")
-            && installed.is_some()
-        {
-            Some(f64::from(installed_cap.or(part.container_capacity).unwrap_or(35)) * 0.9)
+        let capacity = if part.id == "GasTank" {
+            Some((v.fuel, def.gas_tank_capacity as i32))
+        } else if part.container_content_type.as_deref() == Some("Air") && installed.is_some() {
+            let max = part.container_capacity.or(installed_cap).unwrap_or(35);
+            Some((max as f32 * 0.9, max))
         } else {
-            None
+            cargo_part_capacity(def, index).map(|max| (0., max))
         };
+        // The client re-applies the installed item after loading the container and mod data.
+        if let Some(spec) = &mut installed {
+            spec.part_capacity = capacity;
+        }
         let container = if let Some(capacity) = world.vehicle_cargo_capacity(key) {
             let mut items = Vec::new();
             for record in world.container_items(key) {
@@ -206,12 +194,6 @@ impl ProtocolHandler {
                 capacity,
                 items,
             })
-        } else if part.id.starts_with("Seat") && installed.is_some() {
-            Some(VehicleContainerWire {
-                kind: part.id.clone(),
-                capacity: installed_cap.or(part.container_capacity).unwrap_or(0),
-                items: Vec::new(),
-            })
         } else {
             None
         };
@@ -219,9 +201,9 @@ impl ProtocolHandler {
             door: door(world, v.id, &part.id),
             window,
             light: light(&part.id).then_some(v.headlights && v.battery > 0. && installed.is_some()),
-            installed: installed.map(|(_, blob)| blob),
+            installed: installed.as_ref().map(encode_inventory_item).transpose()?,
             container,
-            content_amount,
+            content_amount: capacity.map(|(amount, _)| f64::from(amount)),
             mechanics,
         };
         VehiclePartWire::from_installed(
@@ -260,6 +242,7 @@ impl ProtocolHandler {
             engine_power: def.engine_force as i32,
             headlights: v.headlights,
             horn: v.horn,
+            lightbar: v.lightbar,
             hotwired: v.hotwired,
             keys_in_ignition: v.keys_in_ignition,
             ignition_key,
@@ -317,7 +300,7 @@ impl ProtocolHandler {
                 active.push(
                     v.headlights
                         && v.battery > 0.
-                        && self.installed_vehicle_item(p, def, v, i)?.is_some(),
+                        && self.installed_vehicle_item(p, def, v, i).is_some(),
                 );
             }
             changes.push(VehicleChange::Lights {
@@ -327,7 +310,10 @@ impl ProtocolHandler {
             });
         }
         if mask & HORN != 0 {
-            changes.push(VehicleChange::Horn(v.horn));
+            changes.push(VehicleChange::Sounds {
+                horn: v.horn,
+                lightbar: v.lightbar,
+            });
         }
         if mask & DOORS != 0 {
             changes.push(VehicleChange::Doors(

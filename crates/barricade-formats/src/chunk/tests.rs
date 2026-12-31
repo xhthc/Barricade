@@ -981,6 +981,75 @@ fn synthesizes_iso_stove_light_switch_double_and_garage_doors_and_verifies() {
     assert_eq!(chunk.doors[1].garage_door_index, Some(2));
 }
 
+fn light_switch_record(raw: &[u8], sprite: i32) -> &[u8] {
+    let start = raw
+        .windows(7)
+        .position(|w| w[..3] == [0, 1, 29] && w[3..] == sprite.to_be_bytes())
+        .expect("serialized IsoLightSwitch");
+    let mut end = start;
+    verify_iso_object_v253(raw, &mut end, &mut VerifiedObjectCounts::default()).unwrap();
+    &raw[start..end]
+}
+
+#[test]
+fn streetlight_uses_an_active_fixed_switch_without_changing_other_lights() {
+    let fixed = &[
+        ("lightswitch", ""),
+        ("streetlight", ""),
+        ("lightR", "255"),
+        ("lightG", "80"),
+        ("lightB", "20"),
+        ("LightRadius", "60"),
+    ];
+    let bulb = &[("lightswitch", ""), ("lightR", "255"), ("IsMoveAble", "")];
+    let sign = &[("streetlight", ""), ("lightR", "255")];
+    let tiles = build_synthetic_tiles(&[("lighting_outdoor_01", 3, 1, 36, &[fixed, bulb, sign])]);
+    let defs = TileDefinitions::parse_tiles_bytes(&tiles).unwrap();
+    let names = [
+        "lighting_outdoor_01_0",
+        "lighting_outdoor_01_1",
+        "lighting_outdoor_01_2",
+    ];
+    let raw = vegetation_chunk(&names, Some(&defs));
+    assert_eq!(verify_iso_chunk_42_23(&raw).unwrap().light_switch_count, 2);
+    let lamp = light_switch_record(&raw, 35840);
+    assert_eq!(lamp[8], 0); // lightRoom
+    assert_eq!(&lamp[9..17], &(-1_i64).to_be_bytes());
+    assert_eq!(&lamp[17..19], &[1, 0]);
+    assert_eq!(&lamp[19..], &[0xff; 12]);
+    assert_eq!(&light_switch_record(&raw, 35841)[17..19], &[0, 1]);
+}
+
+#[test]
+#[ignore = "requires 42.23 PZ_GAME_DIR and the server-ref save in BARRICADE_SANDBOX_DIR"]
+fn muldraugh_streetlights_match_reference_switch_records() {
+    let game = PathBuf::from(std::env::var_os("PZ_GAME_DIR").unwrap());
+    let save = PathBuf::from(std::env::var_os("BARRICADE_SANDBOX_DIR").unwrap())
+        .join("server-ref/Saves/Multiplayer/barricade_ref");
+    let mut loader = NativeMapLoader::from_game_dir(&game, "Muldraugh, KY").unwrap();
+    for (x, y, sprite) in [
+        (1332, 1167, 35848),
+        (1333, 1170, 35849),
+        (1333, 1178, 35849),
+        (1334, 1175, 35851),
+        (1329, 1188, 183437),
+    ] {
+        let coord = ChunkCoord { x, y };
+        let reference = NativeMapLoader::load_save_chunk_blob(&save, coord)
+            .unwrap()
+            .unwrap();
+        verify_iso_chunk_42_23(&reference).unwrap();
+        let chunk = loader.load_chunk(coord).unwrap().unwrap();
+        let raw = decode_zlib_stored(&chunk.wire_compressed).unwrap();
+        verify_iso_chunk_42_23(&raw).unwrap();
+        assert_eq!(
+            light_switch_record(&raw, sprite),
+            light_switch_record(&reference, sprite),
+            "{coord:?}"
+        );
+    }
+}
+
 fn finalize_synthetic_chunk(body: Vec<u8>) -> Vec<u8> {
     let total_len = (ISO_CHUNK_OUTER_HEADER_LEN + body.len()) as i32;
     let crc = i64::from(crc32_ieee(&body));
