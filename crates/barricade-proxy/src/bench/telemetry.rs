@@ -136,6 +136,7 @@ impl TelemetryAggregator {
 }
 
 /// Parses one pipe-delimited Windows sampler line: `<pid>|<private_bytes>|<ws_bytes>|<cpu_secs>`.
+#[cfg(any(windows, test))]
 pub(super) fn parse_sampler_line(line: &str, elapsed_secs: f64) -> Option<RawProcessSnapshot> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
